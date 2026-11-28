@@ -280,8 +280,9 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localSyncState = nextSync"));
   assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localPendingExclusions.clear()"));
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
-  assert.match(initializeFlow, /setLocalSaveTarget\(await localFs\.getConfig/);
-  assert.match(selectFlow, /await setLocalSaveTarget\(handle\)/);
+  assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
+  assert.match(initializeFlow, /readConfig\("directoryHandle"\)/);
+  assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
 });
@@ -1117,7 +1118,7 @@ test("初回フォルダ選択の復元候補は保存せず既存Markdownを維
 
 test("再接続は権限だけを回復し、走査も保存も自動実行しない", () => {
   const reconnectFlow = extractFunction(app, "reconnectLocalSaveFolder");
-  assert.match(reconnectFlow, /requestPermission\(localDirectoryHandle, "readwrite"\)/);
+  assert.match(reconnectFlow, /requestPermission\(request\.directoryHandle, "readwrite"\)/);
   assert.doesNotMatch(reconnectFlow, /scanExternalLocalMarkdown|queueLocalWorkspaceSave|localSaveQueue\.flush|ensureWorkspaceLayout/);
   assert.match(reconnectFlow, /外部変更の確認または保存は、対応するボタンを押したときに実行します/);
 });
