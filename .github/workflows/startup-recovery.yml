@@ -35,3 +35,23 @@ jobs:
       - name: Synthetic unit failure controls
         if: ${{ !cancelled() }}
         run: node --test startup-resilience.test.cjs
+  edge-windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      STARTUP_EDGE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Windows Microsoft Edge (native browser, synthetic permission faults)
+        run: npm run test:e2e:startup-recovery
+      - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
+        run: node startup-edge-native.e2e.cjs

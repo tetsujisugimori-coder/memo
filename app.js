@@ -1136,6 +1136,7 @@ let localFolderInitEpoch = 0;
 let localSavePermissionApprovedGeneration = -1;
 let localSaveAttemptEpoch = 0;
 let localSaveOutcomeUnknown = false;
+let localSaveConfigVerified = false;
 let localSaveSettings = { enabled: false };
 let localSaveState = createLocalSaveState();
 let localSyncState = normalizeSyncState();
@@ -2907,7 +2908,7 @@ function setLocalSaveState(status, patch = {}) {
       errorMessage: "保存結果を確認できません。照合が終わるまで再保存しません。", requiresUserAction: true };
   }
   localSaveState = transitionLocalSaveState(localSaveState, status, patch);
-  if (db) void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState).catch((error) => console.warn("Local save state persistence failed", error));
+  if (db && localSaveConfigVerified && !startupRecoveryActive) void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState).catch((error) => console.warn("Local save state persistence failed", error));
   renderSaveStatus();
   renderLocalFolderSettings();
   renderLocalSaveWarning();
@@ -2971,7 +2972,7 @@ function localSaveRequestIsCurrent(request) {
     && !localSaveOutcomeUnknown);
 }
 function localSavePermissionIsApproved() {
-  return localSaveSettings.enabled && Boolean(localDirectoryHandle)
+  return localSaveConfigVerified && localSaveSettings.enabled && Boolean(localDirectoryHandle)
     && localSavePermissionApprovedGeneration === localSaveTargetGeneration
     && !startupRecoveryActive && !localSaveOutcomeUnknown
     && localSaveState.status !== "save-unknown";
@@ -3007,6 +3008,7 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
     () => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, key),
     startupResilience.LIMITS.localConfig, "localConfig:" + key
   );
+  localSaveConfigVerified = false;
   const support = localSupport();
   const settings = await readConfig("settings");
   const handle = await readConfig("directoryHandle");
@@ -3021,7 +3023,9 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
     ...storedState, directoryName: localDirectoryHandle?.name || storedState?.directoryName || "",
     pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
   });
-  if (storedState?.status === "save-unknown") {
+  localSaveConfigVerified = true;
+  // A browser closed during a previous write has no confirmed outcome either.
+  if (["save-unknown", "saving"].includes(storedState?.status)) {
     localSaveOutcomeUnknown = true;
     setLocalSaveState("save-unknown", {
       pendingChanges: true, errorCode: "write-outcome-unknown",
@@ -3258,9 +3262,25 @@ async function performLocalWorkspaceSave(reason = "change") {
     throw new Error("ローカル保存には再接続が必要です");
   }
 
-  if (localSaveRequestIsCurrent(request)) {
-    setLocalSaveState("saving", { directoryName: request.directoryName, errorCode: "", errorMessage: "", requiresUserAction: false });
+  if (!localSaveRequestIsCurrent(request)) return false;
+  setLocalSaveState("saving", { directoryName: request.directoryName, pendingChanges: true, errorCode: "", errorMessage: "", requiresUserAction: false });
+  // Commit the write intent before any external file operation. If this
+  // IndexedDB transaction fails or hangs, no file may be opened for writing.
+  try {
+    await startupResilience.withDeadline(
+      () => localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { ...localSaveState }),
+      startupResilience.LIMITS.localConfig, "localWriteIntent"
+    );
+  } catch (error) {
+    if (localSaveRequestIsCurrent(request)) {
+      localSaveOutcomeUnknown = true;
+      localSavePermissionApprovedGeneration = -1;
+      setLocalSaveState("save-unknown", { pendingChanges: true, errorCode: "write-intent-unconfirmed",
+        errorMessage: "保存開始の記録を確認できません。再保存を停止しました。", requiresUserAction: true });
+    }
+    throw error;
   }
+  if (!localSaveRequestIsCurrent(request)) return false;
   normalizeEditorFigureIdsBeforeSave();
   const savedAt = new Date().toISOString();
   const savedChangeVersion = localWorkspaceChangeVersion;
@@ -3387,7 +3407,7 @@ async function performLocalWorkspaceSave(reason = "change") {
 }
 
 async function selectLocalSaveFolder() {
-  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
   ++localFolderInitEpoch;
   const selectionEpoch = ++localFolderSelectionEpoch;
   const support = localSupport();
@@ -3425,7 +3445,7 @@ async function selectLocalSaveFolder() {
 }
 
 async function reconnectLocalSaveFolder() {
-  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
   if (!localDirectoryHandle) return selectLocalSaveFolder();
   const epoch = ++localFolderInitEpoch;
   localSavePermissionApprovedGeneration = -1;
@@ -3463,7 +3483,7 @@ async function reconnectLocalSaveFolder() {
 }
 
 async function disconnectLocalSaveFolder() {
-  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
   localSavePermissionApprovedGeneration = -1;
   ++localFolderInitEpoch;
   ++localFolderSelectionEpoch;
@@ -3481,7 +3501,7 @@ async function disconnectLocalSaveFolder() {
 }
 
 async function setLocalSaveEnabled(enabled) {
-  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
   const epoch = ++localFolderInitEpoch;
   ++localFolderSelectionEpoch;
   localSavePermissionApprovedGeneration = -1;
@@ -3881,7 +3901,7 @@ function renderLocalScanResults() {
 function renderLocalFolderSettings() {
   if (!localFolderDetails) return;
   const support = localSupport();
-  const blocked = startupRecoveryActive || localSaveOutcomeUnknown;
+  const blocked = !localSaveConfigVerified || startupRecoveryActive || localSaveOutcomeUnknown;
   const permissionLabel = localSaveState.status === "permission-required" ? "再接続が必要"
     : localSaveState.status === "permission-timeout" ? "権限確認タイムアウト"
     : localSaveState.status === "permission-checking" ? "権限確認中"

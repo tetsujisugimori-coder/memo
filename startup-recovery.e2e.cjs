@@ -12,7 +12,7 @@ const fixture = [
   "const fsAdapter = window.MemoNexusLocalFsAdapter;",
   "const originalGetConfig = fsAdapter.getConfig;",
   "const syntheticHandle = { name: 'fixture-only', kind: 'directory', isSameEntry: async (other) => other === syntheticHandle };",
-  "fsAdapter.getConfig = (db, store, key) => key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
+  "fsAdapter.getConfig = (db, store, key) => window.__permissionFixture === 'config-stall' && key === 'state' ? new Promise(() => {}) : key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
   "fsAdapter.supportStatus = () => ({ supported: true, reason: '' });",
   "fsAdapter.queryPermission = () => new Promise((resolve, reject) => {",
   "  const mode = window.__permissionFixture || 'never';",
@@ -73,6 +73,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
     const source = fs.readFileSync(path.join(root, "startup-resilience.js"), "utf8")
       .replace("localInit: 12000", "localInit: 1500")
       .replace("permission: 4000", "permission: 250")
+      .replace("localConfig: 3000", "localConfig: 300")
       .replace("tags: 10000", "tags: 600");
     await route.fulfill({ status: 200, contentType: "application/javascript", body: source });
   });
@@ -94,8 +95,10 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const url = "http://127.0.0.1:" + server.address().port;
   try {
-    for (const [engineName, browserType] of [["chromium", chromium], ["webkit", webkit]]) {
-      const browser = await browserType.launch({ headless: true });
+    const engines = process.env.STARTUP_EDGE_ONLY === "1" ? [["msedge", chromium]] : [["chromium", chromium], ["webkit", webkit]];
+    for (const [engineName, browserType] of engines) {
+      const browser = await browserType.launch({ headless: true, ...(engineName === "msedge" ? {channel:"msedge"} : {}) });
+      console.log("browser", engineName, browser.version(), process.platform);
       const context = await browser.newContext({ acceptDownloads: true });
       try {
         const seedPage = await context.newPage();
@@ -142,9 +145,42 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         });
         assert.deepEqual(blockedState, { status: "save-unknown", pending: true, allowed: false });
         await sticky.evaluate(async () => {
-          await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { status: "pending", pendingChanges: true });
+          await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { status: "save-unknown", pendingChanges: true });
         });
         await sticky.close();
+        const stalled = await context.newPage();
+        await configure(stalled, "config-stall");
+        await stalled.goto(url, {waitUntil:"domcontentloaded"});
+        await stalled.locator("#appStartupGuard").waitFor({state:"hidden",timeout:25000});
+        await stalled.waitForFunction(() => localSaveState.status === "permission-timeout");
+        const blocked = await stalled.evaluate(async () => {
+          await reconnectLocalSaveFolder();
+          await selectLocalSaveFolder();
+          await setLocalSaveEnabled(false);
+          const record = await new Promise((resolve,reject) => {
+            const tx = db.transaction(LOCAL_CONFIG_STORE_NAME, "readonly");
+            const request = tx.objectStore(LOCAL_CONFIG_STORE_NAME).get("state");
+            tx.oncomplete = () => resolve(request.result.value);
+            tx.onabort = () => reject(tx.error);
+          });
+          return {record,approved:localSavePermissionIsApproved(),verified:localSaveConfigVerified};
+        });
+        assert.equal(blocked.record.status,"save-unknown");
+        assert.equal(blocked.record.pendingChanges,true);
+        assert.equal(blocked.approved,false);
+        assert.equal(blocked.verified,false);
+        await stalled.close();
+        // A later page which can read the state must retain the unknown outcome.
+        const reload = await context.newPage();
+        await configure(reload,"granted");
+        await reload.goto(url,{waitUntil:"domcontentloaded"});
+        await reload.locator("#appStartupGuard").waitFor({state:"hidden",timeout:25000});
+        await reload.waitForFunction(() => localSaveState.status === "save-unknown");
+        assert.equal(await reload.evaluate(()=>localSavePermissionIsApproved()),false);
+        await reload.evaluate(async () => {
+          await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { status: "pending", pendingChanges: true });
+        });
+        await reload.close();
         const recovery = await context.newPage();
         await configure(recovery, "never", { stalledTags: true });
         await recovery.goto(url, { waitUntil: "domcontentloaded" });
