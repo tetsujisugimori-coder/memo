@@ -14,12 +14,13 @@
   }
 
   async function queryPermission(handle, mode = "readwrite") {
-    if (!handle?.queryPermission) return "granted";
+    // Missing permission API is UNKNOWN, never implicit authorization to write.
+    if (!handle?.queryPermission) return "prompt";
     return handle.queryPermission({ mode });
   }
 
   async function requestPermission(handle, mode = "readwrite") {
-    if (!handle?.requestPermission) return "granted";
+    if (!handle?.requestPermission) return "denied";
     return handle.requestPermission({ mode });
   }
 
