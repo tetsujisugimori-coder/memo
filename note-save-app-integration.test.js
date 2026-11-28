@@ -414,6 +414,8 @@ function createHarness({
     let localSaveTargetGeneration = 0;
     let localTargetOperationEpoch = 0;
     let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
+    let localSaveAttemptEpoch = 0;
+    let localSaveOutcomeUnknown = false;
     let startupRecoveryActive = false;
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
