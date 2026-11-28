@@ -58,7 +58,8 @@ async function seed(page) {
       transaction.oncomplete = resolve;
       transaction.onabort = () => reject(transaction.error);
     });
-    localStorage.setItem("memo-nexus-current-draft", JSON.stringify({ id: "synthetic-20261129-0", body: "SYNTHETIC 0", draftSavedAt: Date.now() }));
+    const matchingNote = (await getStoredNotes()).find((n) => n.id === "synthetic-20261129-0");
+    localStorage.setItem("memo-nexus-current-draft", JSON.stringify({ ...matchingNote, draftSavedAt: Date.now() }));
     return (await getStoredNotes()).length;
   });
 }
@@ -129,7 +130,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         await recovery.locator("#memoStartupRecovery").waitFor({ state: "visible", timeout: 25000 });
         assert.equal(await recovery.locator("#editor").isVisible(), false);
         await recovery.locator("#memoStartupRecovery input").fill("Synthetic 1");
-        await recovery.locator("#memoStartupRecovery select").selectOption("1");
+        await recovery.locator("#memoStartupRecovery select").selectOption({ label: "Synthetic 1" });
         assert.match(await recovery.locator("#memoStartupRecovery textarea").inputValue(), /SYNTHETIC 1/);
         const downloadPromise = recovery.waitForEvent("download");
         await recovery.getByRole("button", { name: /緊急JSONを書き出す/ }).click();
