@@ -1408,6 +1408,10 @@ function showStartupFailure(error) {
   console.error("Memo Nexus startup failed", error?.code || error?.name || "unknown");
   if (startupRecoverySnapshot && !dbConnectionClosedForUpgrade) {
     startupRecoveryActive = true;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    scheduledSaveNoteId = null;
+    globalThis.MemoNexusTypingDerivedUiScheduler?.cancelAll();
     localSavePermissionApprovedGeneration = -1;
     ++localFolderInitEpoch; // Invalidate any delayed permission/config callback.
     startupJournal.record("recovery", "readonly");
@@ -2895,6 +2899,13 @@ function deleteCollectionRecord(id) {
 }
 
 function setLocalSaveState(status, patch = {}) {
+  // An unresolved write is a stronger state than a permission or UI status.
+  // Do not persist a weaker status which would authorize retry after reload.
+  if (localSaveOutcomeUnknown && status !== "save-unknown") {
+    status = "save-unknown";
+    patch = { ...patch, pendingChanges: true, errorCode: "write-outcome-unknown",
+      errorMessage: "保存結果を確認できません。照合が終わるまで再保存しません。", requiresUserAction: true };
+  }
   localSaveState = transitionLocalSaveState(localSaveState, status, patch);
   if (db) void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState).catch((error) => console.warn("Local save state persistence failed", error));
   renderSaveStatus();
@@ -3059,8 +3070,11 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
 
 function queueLocalWorkspaceSave(reason = "change") {
   if (suppressLocalSaveQueue || !localSaveSettings.enabled || !localDirectoryHandle) return Promise.resolve(false);
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return Promise.resolve(false);
   if (!localSavePermissionIsApproved()) {
-    setLocalSaveState("permission-checking", {
+    const status = ["permission-timeout", "permission-required", "unsupported", "error"].includes(localSaveState.status)
+      ? localSaveState.status : "permission-checking";
+    setLocalSaveState(status, {
       pendingChanges: true, directoryName: localDirectoryHandle.name,
       errorMessage: "保存先への権限確認が完了していません。書き込みを停止しています。"
     });
@@ -3373,6 +3387,7 @@ async function performLocalWorkspaceSave(reason = "change") {
 }
 
 async function selectLocalSaveFolder() {
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
   ++localFolderInitEpoch;
   const selectionEpoch = ++localFolderSelectionEpoch;
   const support = localSupport();
@@ -3404,21 +3419,23 @@ async function selectLocalSaveFolder() {
     localFolderStatus.textContent = "保存先を選択しました。「ローカルへ保存」を押すまでファイルは変更しません。";
     return true;
   } catch (error) {
-    if (error?.name === "AbortError") return;
+    if (selectionEpoch !== localFolderSelectionEpoch || error?.name === "AbortError") return;
     setLocalSaveState("error", { errorCode: error?.name || "select", errorMessage: error?.message || String(error) });
   }
 }
 
 async function reconnectLocalSaveFolder() {
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
   if (!localDirectoryHandle) return selectLocalSaveFolder();
-  ++localFolderInitEpoch;
+  const epoch = ++localFolderInitEpoch;
+  localSavePermissionApprovedGeneration = -1;
+  const request = createLocalSaveRequest("reconnect");
   try {
-    const request = createLocalSaveRequest("reconnect");
     const permission = await startupResilience.withDeadline(
       () => localFs.requestPermission(request.directoryHandle, "readwrite"),
       startupResilience.LIMITS.permission, "reconnectPermission"
     );
-    if (!localSaveRequestIsCurrent(request)) return false;
+    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
     if (permission !== "granted") {
       const denied = Object.assign(new Error("保存先への読み書き権限が許可されませんでした"), { code: "permission" });
       const failure = classifyLocalSaveFailure(denied);
@@ -3437,14 +3454,16 @@ async function reconnectLocalSaveFolder() {
     localFolderStatus.textContent = "再接続しました。外部変更の確認または保存は、対応するボタンを押したときに実行します。";
     return true;
   } catch (error) {
+    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
     if (error?.localSaveStage === "save" && ["conflict", "permission-required", "error"].includes(localSaveState.status)) return false;
     const failure = classifyLocalSaveFailure(error);
-    setLocalSaveState(failure.status, { directoryName: localDirectoryHandle.name, ...failure });
+    setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : failure.status, { directoryName: request.directoryName, ...failure });
     return false;
   }
 }
 
 async function disconnectLocalSaveFolder() {
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
   localSavePermissionApprovedGeneration = -1;
   ++localFolderInitEpoch;
   ++localFolderSelectionEpoch;
@@ -3462,13 +3481,15 @@ async function disconnectLocalSaveFolder() {
 }
 
 async function setLocalSaveEnabled(enabled) {
-  ++localFolderInitEpoch;
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  const epoch = ++localFolderInitEpoch;
   ++localFolderSelectionEpoch;
   localSavePermissionApprovedGeneration = -1;
   localSaveSettings = { enabled: Boolean(enabled) };
   await persistLocalSaveSettings();
+  if (epoch !== localFolderInitEpoch) return false;
   if (!enabled) {
-    setLocalSaveState("unconfigured", { directoryName: localDirectoryHandle?.name || "", pendingChanges: false, requiresUserAction: false });
+    setLocalSaveState("unconfigured", { directoryName: localDirectoryHandle?.name || "", pendingChanges: localSaveState.pendingChanges, requiresUserAction: false });
     return;
   }
   if (!localDirectoryHandle) {
@@ -3483,7 +3504,7 @@ async function setLocalSaveEnabled(enabled) {
       startupResilience.LIMITS.permission, "enablePermission"
     );
   } catch (error) {
-    if (localSaveRequestIsCurrent(request)) {
+    if (epoch === localFolderInitEpoch && localSaveRequestIsCurrent(request)) {
       setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : "error", {
         pendingChanges: localSaveState.pendingChanges,
         errorCode: error?.code || error?.name || "permission",
@@ -3492,7 +3513,7 @@ async function setLocalSaveEnabled(enabled) {
     }
     return;
   }
-  if (!localSaveRequestIsCurrent(request)) return;
+  if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return;
   if (permission !== "granted") {
     setLocalSaveState("permission-required", { directoryName: localDirectoryHandle.name, errorCode: "permission", errorMessage: "再接続を押して権限を許可してください。" });
     return;
@@ -3603,6 +3624,7 @@ async function scanExternalLocalMarkdownAfterSaves({ automatic = false, reason =
 }
 
 async function saveLocalWorkspaceNow(reason = "manual") {
+  if (localSaveOutcomeUnknown || startupRecoveryActive) return false;
   if (!localSaveSettings.enabled || !localDirectoryHandle) {
     setLocalSaveState("unconfigured", { errorMessage: "先にローカル保存先を選択してください。", requiresUserAction: true });
     return false;
@@ -3859,20 +3881,26 @@ function renderLocalScanResults() {
 function renderLocalFolderSettings() {
   if (!localFolderDetails) return;
   const support = localSupport();
-  const permissionLabel = localSaveState.status === "permission-required" ? "再接続が必要" : localDirectoryHandle ? (localSaveState.status === "unsupported" ? "非対応" : "接続済み") : "未接続";
+  const blocked = startupRecoveryActive || localSaveOutcomeUnknown;
+  const permissionLabel = localSaveState.status === "permission-required" ? "再接続が必要"
+    : localSaveState.status === "permission-timeout" ? "権限確認タイムアウト"
+    : localSaveState.status === "permission-checking" ? "権限確認中"
+    : localSaveState.status === "save-unknown" ? "保存結果不明（照合が必要）"
+    : !support.supported ? "非対応"
+    : localSavePermissionIsApproved() ? "接続済み" : "未確認・未接続";
   localSaveEnabled.checked = Boolean(localSaveSettings.enabled);
-  localSaveEnabled.disabled = !support.supported;
-  selectLocalFolderBtn.disabled = !support.supported;
-  reconnectLocalFolderBtn.disabled = !support.supported || !localDirectoryHandle;
-  saveLocalNowBtn.disabled = !support.supported || !localSaveSettings.enabled || !localDirectoryHandle;
+  localSaveEnabled.disabled = blocked || !support.supported;
+  selectLocalFolderBtn.disabled = blocked || !support.supported;
+  reconnectLocalFolderBtn.disabled = blocked || !support.supported || !localDirectoryHandle;
+  saveLocalNowBtn.disabled = blocked || !support.supported || !localSavePermissionIsApproved();
   if (saveLocalQuickBtn) {
-    saveLocalQuickBtn.disabled = !support.supported || localSaveState.status === "saving";
+    saveLocalQuickBtn.disabled = blocked || !support.supported || localSaveState.status === "saving";
     saveLocalQuickBtn.textContent = localSaveState.status === "saving" ? "ローカル 保存中" : "ローカルへ保存";
     saveLocalQuickBtn.setAttribute("aria-label", localSaveSettings.enabled && localDirectoryHandle ? "現在の内容をローカルへ保存" : "ローカル保存設定を開く");
   }
-  rescanLocalMarkdownBtn.disabled = !support.supported || !localDirectoryHandle;
-  restoreFromLocalBtn.disabled = !support.supported || !localDirectoryHandle;
-  disconnectLocalFolderBtn.disabled = !localDirectoryHandle;
+  rescanLocalMarkdownBtn.disabled = blocked || !support.supported || !localDirectoryHandle;
+  restoreFromLocalBtn.disabled = blocked || !support.supported || !localDirectoryHandle;
+  disconnectLocalFolderBtn.disabled = blocked || !localDirectoryHandle;
   localFolderDetails.innerHTML = [
     ["選択中のフォルダ", localDirectoryHandle?.name || "未選択"],
     ["権限状態", permissionLabel],
@@ -3886,7 +3914,7 @@ function renderLocalFolderSettings() {
 
 function renderLocalSaveWarning() {
   if (!storageWarning) return;
-  const warning = localSaveSettings.enabled && ["permission-required", "conflict", "error"].includes(localSaveState.status);
+  const warning = localSaveOutcomeUnknown || (localSaveSettings.enabled && ["permission-required", "permission-timeout", "conflict", "error", "save-unknown"].includes(localSaveState.status));
   if (warning) {
     storageWarning.dataset.localSaveWarning = "true";
     storageWarning.textContent = `ローカル保存: ${localSaveLabel(localSaveState.status)}。${localSaveState.errorMessage || "設定を確認してください。"}`;
@@ -6985,12 +7013,14 @@ function openNote(id) {
 // ポップアウトは本体のペイン・AI・モーダルを初期化せず、同じメモの編集だけを起動します。
 async function initPopout() {
   restoreGlobalFontSettings();
-  db = await openDb();
-  collections = await getAllCollections();
-  notes = await getAllNotes();
+  db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);
+  notes = await startupStage("getAllNotes", () => getAllNotes());
+  captureStartupRecoverySnapshot();
+  collections = await startupStage("getAllCollections", () => getAllCollections());
+  captureStartupRecoverySnapshot();
   notes.forEach((note) => registerNoteSaveState(note));
-  registeredTags = await getAllTagDefinitions();
-  await ensureRegisteredTagsForNotes();
+  registeredTags = await startupStage("getAllTagDefinitions", () => getAllTagDefinitions());
+  await startupStage("synchronizeRegisteredTags", () => ensureRegisteredTagsForNotes(), startupResilience.LIMITS.tags);
   startLocalFolderInitialization();
   const note = notes.find((item) => item.id === popoutMemoId && !item.deletedAt);
   if (!note) {
@@ -8301,7 +8331,7 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
 }
 
 async function handleMemoSyncMessage(message) {
-  if (!message) return;
+  if (!message || startupRecoveryActive) return;
   if (message.type === "memo-link-renamed") {
     await applyMemoLinkRenameSync(message);
     return;
@@ -8345,6 +8375,7 @@ function loadPendingMemoSync() {
 
 // 入力のたびに即保存すると重いので、少し待ってから保存する予約をします。
 function scheduleSave({ render = true, typingPerformanceMeasurement: performanceMeasurement = null } = {}) {
+  if (startupRecoveryActive) return;
   const note = currentNote();
   if (!note) return;
   if (noteSaveFoundation.isTerminal(note.id)) return;
@@ -8586,6 +8617,7 @@ async function flushSave() {
 
 // 現在のDOMから同期的にsnapshotを確定し、共通保存基盤へ渡す薄い入口です。
 async function saveCurrentNote() {
+  if (startupRecoveryActive) return;
   const note = currentNote();
   if (!note) return;
   applyCurrentEditorDraft(note);
@@ -15784,7 +15816,7 @@ function renderSaveStatus() {
   renderTimestamp(localSaveSuccessTime, local.savedAt, formatSaveSuccessTime);
   renderTimestamp(browserSaveSuccessTime, browser.savedAt, formatSaveSuccessTime);
   if (combinedSaveStatusBtn) {
-    const localNeedsAttention = ["error", "conflict", "permission-required", "pending", "saving"].includes(local.state);
+    const localNeedsAttention = ["error", "conflict", "permission-required", "permission-checking", "permission-timeout", "save-unknown", "pending", "saving"].includes(local.state);
     const combinedState = localNeedsAttention ? local.state : browser.state;
     const combinedLabel = localNeedsAttention ? local.label : browser.label;
     combinedSaveStatusBtn.dataset.state = combinedState;

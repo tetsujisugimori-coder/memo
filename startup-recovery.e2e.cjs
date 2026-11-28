@@ -19,6 +19,7 @@ const fixture = [
   "  if (mode === 'never') return;",
   "  if (mode === 'exception') return reject(new Error('fixture permission exception'));",
   "  if (mode === 'late-granted') return setTimeout(() => resolve('granted'), 900);",
+  "  if (mode === 'late-rejected') return setTimeout(() => reject(new Error('late fixture rejection')), 900);",
   "  resolve(mode);",
   "});"
 ].join("\n");
@@ -110,7 +111,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.equal(await legacy.locator("#appStartupGuard").isVisible(), true, engineName + ": legacy must hang");
         assert.match(await legacy.locator("#appStartupTitle").innerText(), /メモを読み込んでいます/);
         await legacy.close();
-        for (const mode of ["never", "denied", "prompt", "exception", "late-granted"]) {
+        for (const mode of ["never", "denied", "prompt", "exception", "late-granted", "late-rejected"]) {
           const page = await context.newPage();
           await configure(page, mode);
           await page.goto(url, { waitUntil: "domcontentloaded" });
@@ -120,10 +121,30 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
           assert.equal(observed.guard, true);
           await page.waitForFunction(() => ["permission-timeout", "permission-required", "error"].includes(localSaveState.status), null, { timeout: 5000 });
           assert.notEqual(await page.evaluate(() => localSaveState.status), "saved");
-          await page.waitForTimeout(mode === "late-granted" ? 1000 : 50);
+          await page.waitForTimeout(mode.startsWith("late-") ? 1000 : 50);
           assert.notEqual(await page.evaluate(() => localSavePermissionApprovedGeneration), await page.evaluate(() => localSaveTargetGeneration), "late approval must be ignored");
           await page.close();
         }
+        const sticky = await context.newPage();
+        await configure(sticky, "granted");
+        await sticky.goto(url, { waitUntil: "domcontentloaded" });
+        await sticky.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+        await sticky.waitForFunction(() => localSavePermissionIsApproved());
+        const blockedState = await sticky.evaluate(async () => {
+          localSaveOutcomeUnknown = true;
+          setLocalSaveState("save-unknown", { pendingChanges: true });
+          await queueLocalWorkspaceSave("fixture-retry");
+          await setLocalSaveEnabled(false);
+          await disconnectLocalSaveFolder();
+          await reconnectLocalSaveFolder();
+          setLocalSaveState("saved", { pendingChanges: false });
+          return { status: localSaveState.status, pending: localSaveState.pendingChanges, allowed: localSavePermissionIsApproved() };
+        });
+        assert.deepEqual(blockedState, { status: "save-unknown", pending: true, allowed: false });
+        await sticky.evaluate(async () => {
+          await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { status: "pending", pendingChanges: true });
+        });
+        await sticky.close();
         const recovery = await context.newPage();
         await configure(recovery, "never", { stalledTags: true });
         await recovery.goto(url, { waitUntil: "domcontentloaded" });

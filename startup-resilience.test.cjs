@@ -43,3 +43,12 @@ test("partial recovery export describes unavailable stores without claiming comp
   assert.equal(payload.statuses.draft, "collected");
   assert.equal(STORE_NAMES.length, 7);
 });
+
+test("unavailable DB still exports readable memory snapshot without claiming completeness", async () => {
+  const data = await collectEmergencyBackup({ db: null, notes: [{id:"fixture",body:"synthetic"}], collections: [{id:"c"}], getDraft: () => null });
+  assert.equal(data.statuses.notes, "memory_snapshot_only");
+  assert.equal(data.stores.notes[0].body, "synthetic");
+  assert.equal(data.statuses.collections, "memory_snapshot_only");
+  assert.equal(data.consistency, "PER_STORE_NOT_ATOMIC");
+  assert.equal(data.complete, false);
+});

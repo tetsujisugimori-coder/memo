@@ -118,6 +118,7 @@
       version: 1,
       exportedAt: new Date().toISOString(),
       restoreCompatibility: "NOT_VERIFIED",
+      consistency: "PER_STORE_NOT_ATOMIC",
       complete: false,
       statuses: {},
       stores: {},
@@ -126,6 +127,11 @@
     for (const name of STORE_NAMES) {
       if (!db || !db.objectStoreNames?.contains(name)) {
         result.statuses[name] = "not_available";
+        const fallback = name === "notes" ? notes : name === "collections" ? collections : [];
+        if (fallback.length) {
+          result.stores[name] = await serialize(snapshot(fallback));
+          result.statuses[name] = "memory_snapshot_only";
+        }
         continue;
       }
       try {
@@ -133,7 +139,7 @@
         if (name === "local-config") {
           // Remove stored directory handles. Their names and access grants do not
           // constitute portable backup settings.
-          result.stores[name] = await serialize(records.filter((r) => r?.key !== "directoryHandle"));
+          result.stores[name] = await withDeadline(() => serialize(records.filter((r) => r?.key !== "directoryHandle")), perStoreMs, "encode:" + name);
           result.statuses[name] = "partial_directory_handle_excluded";
         } else {
           result.stores[name] = await withDeadline(() => serialize(records), perStoreMs, "encode:" + name);
