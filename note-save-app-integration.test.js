@@ -411,6 +411,10 @@ function createHarness({
     let localSaveSettings = { enabled: true };
     let localDirectoryHandle = localFs;
     let localSaveTargetGeneration = 0;
+    let localTargetOperationEpoch = 0;
+    let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
+    let startupRecoveryActive = false;
+    const startupResilience = require("./startup-resilience.js");
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
@@ -636,6 +640,8 @@ function createHarness({
       },
       async switchLocalSaveTarget(handle) {
         await setLocalSaveTarget(handle);
+        // Synthetic test grants only the newly selected fixture handle.
+        localSavePermissionApprovedGeneration = localSaveTargetGeneration;
         setLocalSaveState(handle ? "pending" : "unconfigured", {
           directoryName: handle?.name || "",
           pendingChanges: Boolean(handle),
