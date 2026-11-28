@@ -233,6 +233,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         });
         await interrupted.close();
         const recovery = await context.newPage();
+        await recovery.setViewportSize({ width: 390, height: 620 });
         await configure(recovery, "never", { stalledTags: true });
         await recovery.goto(url, { waitUntil: "domcontentloaded" });
         await recovery.locator("#memoStartupRecovery").waitFor({ state: "visible", timeout: 25000 });
@@ -245,9 +246,10 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.match(await recovery.locator("#memoStartupRecovery textarea").inputValue(), /SYNTHETIC 1/);
         const draftFixture = JSON.stringify({ id: "synthetic-export-draft", body: "SYNTHETIC READONLY DRAFT", savedAt: Date.now() });
         await recovery.evaluate((draft) => localStorage.setItem("memo-nexus-current-draft", draft), draftFixture);
-        const downloadPromise = recovery.waitForEvent("download");
-        await recovery.getByRole("button", { name: /緊急JSONを書き出す/ }).click();
-        const download = await downloadPromise;
+        const [download] = await Promise.all([
+          recovery.waitForEvent("download"),
+          recovery.getByRole("button", { name: /緊急JSONを書き出す/ }).click()
+        ]);
         const backup = JSON.parse(fs.readFileSync(await download.path(), "utf8"));
         assert.equal(backup.restoreCompatibility, "NOT_VERIFIED");
         assert.equal(backup.complete, false);

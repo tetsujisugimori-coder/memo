@@ -173,7 +173,7 @@
     if (!container) {
       container = doc.createElement("section");
       container.id = "memoStartupRecovery";
-      container.style.cssText = "margin-top:16px;max-height:65vh;overflow:auto;border-top:1px solid currentColor;padding-top:12px";
+      container.style.cssText = "margin-top:16px;border-top:1px solid currentColor;padding-top:12px";
       guard.querySelector(".app-startup-card")?.appendChild(container);
     }
     const safeNotes = snapshot(notes);

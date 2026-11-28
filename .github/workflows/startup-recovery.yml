@@ -5,6 +5,7 @@ on:
     paths:
       - app.js
       - index.html
+      - style.css
       - startup-resilience.js
       - startup-resilience.test.cjs
       - startup-recovery.e2e.cjs
