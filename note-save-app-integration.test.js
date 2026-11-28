@@ -289,6 +289,7 @@ function createHarness({
     memoLinkRenameNotifications,
     memoLinkRenameRepairWrites,
     createDraftMirrorScheduler,
+    startupResilience: require("./startup-resilience.js"),
     removeDuplicateFigureIds: (...args) => { figureNormalizationCalls += 1; return removeDuplicateFigureIds(...args); },
     figureNormalizationCallsForHarness: () => figureNormalizationCalls,
     createNoteSaveFoundation,
@@ -414,7 +415,6 @@ function createHarness({
     let localTargetOperationEpoch = 0;
     let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
     let startupRecoveryActive = false;
-    const startupResilience = require("./startup-resilience.js");
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
