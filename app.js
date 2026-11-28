@@ -1134,6 +1134,8 @@ let localTargetOperationEpoch = 0;
 let localFolderSelectionEpoch = 0;
 let localFolderInitEpoch = 0;
 let localSavePermissionApprovedGeneration = -1;
+let localSaveAttemptEpoch = 0;
+let localSaveOutcomeUnknown = false;
 let localSaveSettings = { enabled: false };
 let localSaveState = createLocalSaveState();
 let localSyncState = normalizeSyncState();
@@ -2945,19 +2947,23 @@ function createLocalSaveRequest(reason = "change") {
     reason,
     directoryHandle,
     directoryName: directoryHandle?.name || "",
-    localSaveTargetGeneration
+    localSaveTargetGeneration,
+    localSaveAttemptEpoch
   });
 }
 
 function localSaveRequestIsCurrent(request) {
   return Boolean(request && localSaveSettings.enabled
     && request.directoryHandle === localDirectoryHandle
-    && request.localSaveTargetGeneration === localSaveTargetGeneration);
+    && request.localSaveTargetGeneration === localSaveTargetGeneration
+    && request.localSaveAttemptEpoch === localSaveAttemptEpoch
+    && !localSaveOutcomeUnknown);
 }
 function localSavePermissionIsApproved() {
   return localSaveSettings.enabled && Boolean(localDirectoryHandle)
     && localSavePermissionApprovedGeneration === localSaveTargetGeneration
-    && !startupRecoveryActive;
+    && !startupRecoveryActive && !localSaveOutcomeUnknown
+    && localSaveState.status !== "save-unknown";
 }
 function startLocalFolderInitialization() {
   const epoch = ++localFolderInitEpoch;
@@ -3004,6 +3010,15 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
     ...storedState, directoryName: localDirectoryHandle?.name || storedState?.directoryName || "",
     pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
   });
+  if (storedState?.status === "save-unknown") {
+    localSaveOutcomeUnknown = true;
+    setLocalSaveState("save-unknown", {
+      pendingChanges: true, errorCode: "write-outcome-unknown",
+      errorMessage: "前回のローカル保存の完了が確認できません。照合が終わるまで再保存しません。",
+      requiresUserAction: true
+    });
+    return true;
+  }
   if (!support.supported) {
     setLocalSaveState("unsupported", { errorCode: "unsupported", errorMessage: support.reason, requiresUserAction: false });
     return true;
@@ -3074,8 +3089,22 @@ function queueLocalWorkspaceSave(reason = "change") {
     return Promise.resolve(false);
   }
   setLocalSaveState("pending", { directoryName: localDirectoryHandle.name, errorCode: "", errorMessage: "", requiresUserAction: false });
-  const queued = localSaveQueue.enqueue(reason);
-  queued.catch((error) => console.warn("Local workspace save failed", error));
+  const queued = startupResilience.withDeadline(
+    () => localSaveQueue.enqueue(reason), 120000, "localWorkspaceWrite"
+  ).catch((error) => {
+    if (error?.code === "STARTUP_TIMEOUT" && !localSaveOutcomeUnknown) {
+      ++localSaveAttemptEpoch;
+      localSaveOutcomeUnknown = true;
+      localSavePermissionApprovedGeneration = -1;
+      setLocalSaveState("save-unknown", {
+        pendingChanges: true, errorCode: "write-outcome-unknown",
+        errorMessage: "保存結果を確認できません。進行中の書き込みが残る可能性があり、再実行は停止しました。",
+        requiresUserAction: true
+      });
+    }
+    throw error;
+  });
+  queued.catch(() => console.warn("Local workspace save failed"));
   return queued;
 }
 
@@ -3299,7 +3328,11 @@ async function performLocalWorkspaceSave(reason = "change") {
       conflict.code = "conflict";
       throw conflict;
     }
-    for (const file of backupFiles) await localFs.writeFile(layout.root, file.name, file.content);
+    for (const file of backupFiles) {
+      if (!localSaveRequestIsCurrent(request)) return false;
+      await localFs.writeFile(layout.root, file.name, file.content);
+    }
+    if (!localSaveRequestIsCurrent(request)) return false;
     await localFs.writeJson(layout.root, "sync-state.json", nextSync);
 
     if (!localSaveRequestIsCurrent(request)) {
