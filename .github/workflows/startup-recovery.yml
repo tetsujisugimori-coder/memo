@@ -1,0 +1,37 @@
+name: Startup recovery fault controls
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - app.js
+      - index.html
+      - startup-resilience.js
+      - startup-resilience.test.cjs
+      - startup-recovery.e2e.cjs
+      - local-save-state.js
+      - local-fs-adapter.js
+      - package.json
+      - .github/workflows/startup-recovery.yml
+permissions:
+  contents: read
+jobs:
+  synthetic-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - name: Synthetic stalled permission, baseline contrast, and readonly export
+        run: npm run test:e2e:startup-recovery
+      - name: Synthetic unit failure controls
+        if: ${{ !cancelled() }}
+        run: node --test startup-resilience.test.cjs
