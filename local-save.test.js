@@ -267,7 +267,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   const disconnectFlow = extractFunction(app, "disconnectLocalSaveFolder");
 
   assert.match(saveFlow, /const request = createLocalSaveRequest\(reason\)/);
-  assert.match(saveFlow, /ensureWorkspaceLayout\(request\.directoryHandle\)/);
+  assert.match(saveFlow, /ensureWorkspaceLayout\(request\.directoryHandle, assertCurrent\)/);
   assert.doesNotMatch(saveFlow, /ensureWorkspaceLayout\(localDirectoryHandle\)/);
   assert.ok(saveFlow.indexOf("if (!localSaveRequestIsCurrent(request))") < saveFlow.indexOf("await applyLocalSaveMetadata(plans, {"));
   assert.match(saveFlow, /isCurrent:\s*\(\)\s*=>\s*localSaveRequestIsCurrent\(request\)/);
@@ -1579,6 +1579,24 @@ test("真の競合で保存が失敗しても、解決後の次回保存は実�
   await assert.rejects(queue.enqueue("conflict"), /外部変更/);
   assert.equal(await queue.enqueue("resolved"), "saved");
   assert.deepEqual(calls, ["conflict", "resolved"]);
+});
+
+test("手動保存はキューの処理が未完でも期限付き要求の失敗を返す", async () => {
+  const timeout = Object.assign(new Error("write deadline"), { code: "STARTUP_TIMEOUT" });
+  let flushed = false;
+  await assert.rejects(runManualLocalSave({
+    flushBrowserSave: async () => {},
+    waitForLocalSave: async () => {},
+    scan: async () => [],
+    hasBlockingCandidates: () => false,
+    requestLocalSave: async () => { throw timeout; },
+    flushLocalSave: () => {
+      flushed = true;
+      return new Promise(() => {});
+    },
+    scanAfterSaveError: () => assert.fail("書き込みが残っている間は再スキャンしない")
+  }), (error) => error === timeout);
+  assert.equal(flushed, true);
 });
 
 test("File System Accessアダプターは二重ルートを作らず、書込・読込・スキャンできる", async () => {

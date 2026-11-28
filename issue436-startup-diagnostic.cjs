@@ -35,15 +35,16 @@ function instrument(file, source) {
     const oldLines = ["db = await openDb();", "collections = await getAllCollections();", "await ensureInitialCollections();",
       "notes = await getAllNotes();", "await migrateLegacyNotesToUnclassified();", "const restoredDraftId = await restoreCurrentDraftMirror();",
       "await ensureStartupNotes();", "await initializeLocalFolderSaving();", "await synchronizeRegisteredTagsForNotes();"];
+    const withSignal = part.includes('await startupStage("ensureInitialCollections", ensureInitialCollections,');
     const newLines = [
       'db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);',
       'notes = await startupStage("getAllNotes", () => getAllNotes());',
       'collections = await startupStage("getAllCollections", () => getAllCollections());',
-      'await startupStage("ensureInitialCollections", () => ensureInitialCollections(), startupResilience.LIMITS.write);',
+      `await startupStage("ensureInitialCollections", ${withSignal ? "ensureInitialCollections" : "() => ensureInitialCollections()"}, startupResilience.LIMITS.write);`,
       'await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);',
-      'const restoredDraftId = await startupStage("restoreCurrentDraftMirror", () => restoreCurrentDraftMirror(), startupResilience.LIMITS.write);',
-      'await startupStage("ensureStartupNotes", () => ensureStartupNotes(), startupResilience.LIMITS.write);',
-      'await startupStage("synchronizeRegisteredTags", () => synchronizeRegisteredTagsForNotes(), startupResilience.LIMITS.tags);',
+      `const restoredDraftId = await startupStage("restoreCurrentDraftMirror", ${withSignal ? "restoreCurrentDraftMirror" : "() => restoreCurrentDraftMirror()"}, startupResilience.LIMITS.write);`,
+      `await startupStage("ensureStartupNotes", ${withSignal ? "ensureStartupNotes" : "() => ensureStartupNotes()"}, startupResilience.LIMITS.write);`,
+      `await startupStage("synchronizeRegisteredTags", ${withSignal ? "(signal) => synchronizeRegisteredTagsForNotes({ signal })" : "() => synchronizeRegisteredTagsForNotes()"}, startupResilience.LIMITS.tags);`,
       'startLocalFolderInitialization();'
     ];
     const lines = part.includes(oldLines[0]) ? oldLines : newLines;

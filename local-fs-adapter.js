@@ -30,10 +30,14 @@
     return selectedHandle.getDirectoryHandle("Memo-Nexus", { create });
   }
 
-  async function ensureWorkspaceLayout(selectedHandle) {
+  async function ensureWorkspaceLayout(selectedHandle, assertCurrent = () => {}) {
+    assertCurrent();
     const root = await resolveWorkspaceRoot(selectedHandle, true);
+    assertCurrent();
     const notes = await root.getDirectoryHandle("notes", { create: true });
+    assertCurrent();
     const assets = await root.getDirectoryHandle("assets", { create: true });
+    assertCurrent();
     const inbox = await root.getDirectoryHandle("inbox", { create: true });
     return { root, notes, assets, inbox };
   }
@@ -44,20 +48,27 @@
     return segments;
   }
 
-  async function directoryAt(root, segments, create = false) {
+  async function directoryAt(root, segments, create = false, assertCurrent = () => {}) {
     let current = root;
-    for (const segment of segments) current = await current.getDirectoryHandle(segment, { create });
+    for (const segment of segments) {
+      assertCurrent();
+      current = await current.getDirectoryHandle(segment, { create });
+    }
     return current;
   }
 
-  async function writeFile(root, path, content) {
+  async function writeFile(root, path, content, assertCurrent = () => {}) {
     const segments = safeSegments(path);
     const fileName = segments.pop();
-    const directory = await directoryAt(root, segments, true);
+    const directory = await directoryAt(root, segments, true, assertCurrent);
+    assertCurrent();
     const fileHandle = await directory.getFileHandle(fileName, { create: true });
+    assertCurrent();
     const writable = await fileHandle.createWritable();
     try {
+      assertCurrent();
       await writable.write(content);
+      assertCurrent();
       await writable.close();
     } catch (error) {
       if (typeof writable.abort === "function") await writable.abort().catch(() => {});
@@ -85,8 +96,8 @@
     }
   }
 
-  async function writeJson(root, path, value) {
-    return writeFile(root, path, `${JSON.stringify(value, null, 2)}\n`);
+  async function writeJson(root, path, value, assertCurrent) {
+    return writeFile(root, path, `${JSON.stringify(value, null, 2)}\n`, assertCurrent);
   }
 
   async function collectMarkdown(directory, prefix, results) {
@@ -144,7 +155,31 @@
     });
   }
 
+  function updateWriteIntent(db, storeName, owner, acquire) {
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      const key = "writeIntent";
+      const request = store.get(key);
+      let changed = false;
+      request.onsuccess = () => {
+        if (acquire && !request.result) {
+          store.add({ key, value: owner });
+          changed = true;
+        } else if (!acquire && request.result?.value === owner) {
+          store.delete(key);
+          changed = true;
+        }
+      };
+      transaction.oncomplete = () => resolve(changed);
+      transaction.onerror = () => reject(transaction.error || new Error("Write intent transaction failed"));
+      transaction.onabort = () => reject(transaction.error || new Error("Write intent transaction aborted"));
+    });
+  }
+
   const api = {
+    claimWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, true),
+    completeWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, false),
     deleteConfig, ensureWorkspaceLayout, getConfig, putConfig, queryPermission, readFile, readJson,
     readText, requestPermission, resolveWorkspaceRoot, scanMarkdownFiles, selectDirectory,
     supportStatus, writeFile, writeJson

@@ -83,7 +83,8 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
       : fs.readFileSync(path.join(root, "app.js"), "utf8");
     const replacement = stalledTags
       ? original.replace("const rawStored = await getRawTagDefinitions();",
-        "await new Promise(() => {}); const rawStored = await getRawTagDefinitions();")
+        "await new Promise((resolve) => { window.__resumeStartupTags = resolve; }); const rawStored = await getRawTagDefinitions(); window.__startupTagReadReturned = true;")
+        .replace("function putTagDefinitions(items) {", "function putTagDefinitions(items) { window.__startupTagWrites = (window.__startupTagWrites || 0) + 1;")
       : original;
     if (stalledTags) assert.notEqual(replacement, original, "tag fault injection must match");
     await page.route("**/app.js?*", (route) => route.fulfill({ status: 200, contentType: "application/javascript", body: replacement }));
@@ -181,11 +182,64 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
           await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", { status: "pending", pendingChanges: true });
         });
         await reload.close();
+
+        const writer = await context.newPage();
+        const contender = await context.newPage();
+        for (const page of [writer, contender]) {
+          await configure(page, "granted");
+          await page.goto(url, { waitUntil: "domcontentloaded" });
+          await page.waitForFunction(() => localSavePermissionIsApproved());
+        }
+        const claims = await Promise.all([writer, contender].map((page, index) => page.evaluate(
+          (owner) => localFs.claimWriteIntent(db, LOCAL_CONFIG_STORE_NAME, owner), "synthetic-owner-" + index
+        )));
+        assert.equal(claims.filter(Boolean).length, 1, "two real IndexedDB connections cannot both claim the intent");
+        const owner = "synthetic-owner-" + claims.indexOf(true);
+        const blockedPage = claims[0] ? contender : writer;
+        const guarded = await blockedPage.evaluate(async () => {
+          setLocalSaveState("pending", { pendingChanges: true });
+          localFs.ensureWorkspaceLayout = () => { throw new Error("contender reached filesystem"); };
+          const saved = await performLocalWorkspaceSave("synthetic-contender");
+          return {
+            saved, marker: await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "writeIntent"),
+            cleared: await localFs.completeWriteIntent(db, LOCAL_CONFIG_STORE_NAME, "wrong-owner")
+          };
+        });
+        assert.deepEqual(guarded, { saved: false, marker: owner, cleared: false });
+        await writer.close();
+        await contender.close();
+
+        const interrupted = await context.newPage();
+        await configure(interrupted, "granted");
+        await interrupted.goto(url, { waitUntil: "domcontentloaded" });
+        await interrupted.waitForFunction(() => localSaveState.status === "save-unknown");
+        assert.equal(await interrupted.evaluate(() => localSavePermissionIsApproved()), false);
+        await interrupted.evaluate(() => markLocalWorkspacePending());
+        assert.equal(await interrupted.evaluate(
+          (intentOwner) => localFs.completeWriteIntent(db, LOCAL_CONFIG_STORE_NAME, intentOwner), owner
+        ), true, "only the matching synthetic owner can clear the test marker");
+        assert.equal(await interrupted.evaluate(async () => (
+          await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "state")
+        ).status), "pending", "an observer must not persist a legacy failure");
+
+        // A successful late read of the missing tag color would normally write.
+        await interrupted.evaluate(async () => {
+          const transaction = db.transaction("tags", "readwrite");
+          transaction.objectStore("tags").put({ id: "synthetic-recovery-tag", name: "Synthetic Recovery Tag" });
+          await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onabort = () => reject(transaction.error);
+          });
+        });
+        await interrupted.close();
         const recovery = await context.newPage();
         await configure(recovery, "never", { stalledTags: true });
         await recovery.goto(url, { waitUntil: "domcontentloaded" });
         await recovery.locator("#memoStartupRecovery").waitFor({ state: "visible", timeout: 25000 });
         assert.equal(await recovery.locator("#editor").isVisible(), false);
+        await recovery.evaluate(() => window.__resumeStartupTags());
+        await recovery.waitForFunction(() => window.__startupTagReadReturned);
+        assert.equal(await recovery.evaluate(() => window.__startupTagWrites || 0), 0, "a late read must not start a new tag write");
         await recovery.locator("#memoStartupRecovery input").fill("Synthetic 1");
         await recovery.locator("#memoStartupRecovery select").selectOption({ label: "Synthetic 1" });
         assert.match(await recovery.locator("#memoStartupRecovery textarea").inputValue(), /SYNTHETIC 1/);

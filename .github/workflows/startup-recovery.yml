@@ -8,8 +8,10 @@ on:
       - startup-resilience.js
       - startup-resilience.test.cjs
       - startup-recovery.e2e.cjs
+      - startup-edge-native.e2e.cjs
       - local-save-state.js
       - local-fs-adapter.js
+      - manual-local-save.js
       - package.json
       - .github/workflows/startup-recovery.yml
 permissions:

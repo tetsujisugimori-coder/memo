@@ -281,6 +281,8 @@ function createHarness({
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async writeFile() {},
     async writeJson() {},
+    async claimWriteIntent() { return true; },
+    async completeWriteIntent() { return true; },
     async putConfig() {},
     async deleteConfig() {}
   };
@@ -816,9 +818,10 @@ function countingLiveNoteIndexFactory(harness, counters) {
   };
 }
 
-function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {}, beforePutConfig = async () => {} } = {}) {
+function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {}, beforeClaimWriteIntent = async () => {} } = {}) {
   const files = new Map();
   const jsonFiles = new Map();
+  let writeIntent;
   return {
     name: "mock-local-folder",
     files,
@@ -840,7 +843,18 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
       await beforeWriteJson(path, value);
       jsonFiles.set(path, structuredClone(value));
     },
-    async putConfig(...args) { await beforePutConfig(...args); },
+    async claimWriteIntent(_db, _storeName, owner) {
+      await beforeClaimWriteIntent();
+      if (writeIntent) return false;
+      writeIntent = owner;
+      return true;
+    },
+    async completeWriteIntent(_db, _storeName, owner) {
+      if (writeIntent !== owner) return false;
+      writeIntent = undefined;
+      return true;
+    },
+    async putConfig() {},
     async deleteConfig(...args) { await beforeDeleteConfig(...args); }
   };
 }
@@ -2879,7 +2893,7 @@ test("Figure正規化は入力draftと保存予約のホットパスに置かず
 test("ローカル保存開始の永続化失敗時はファイル書込みを開始しない", async () => {
   let writes = 0;
   const driver = createMemoryLocalFs({
-    beforePutConfig: async () => { throw new Error("synthetic intent write failed"); },
+    beforeClaimWriteIntent: async () => { throw new Error("synthetic intent write failed"); },
     beforeWriteFile: async () => { writes += 1; },
     beforeWriteJson: async () => { writes += 1; }
   });
@@ -2890,4 +2904,21 @@ test("ローカル保存開始の永続化失敗時はファイル書込みを�
   assert.equal(driver.jsonFiles.size, 0);
   assert.equal(harness.state().localSaveState.status, "save-unknown");
   assert.equal(harness.state().localSaveState.pendingChanges, true);
+});
+
+test("途中で失敗したローカル保存の開始記録は別タブの保存を止める", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforeWriteFile: async () => {
+      writes += 1;
+      if (writes === 2) throw new Error("synthetic partial write");
+    }
+  });
+  const firstTab = createHarness({ localFsDriver: driver });
+  const secondTab = createHarness({ localFsDriver: driver });
+  await assert.rejects(firstTab.performLocalWorkspaceSave("partial-write"), /synthetic partial write/);
+  assert.equal(driver.files.size, 1);
+  assert.equal(firstTab.state().localSaveState.status, "save-unknown");
+  assert.equal(await secondTab.performLocalWorkspaceSave("blocked-retry"), false);
+  assert.equal(writes, 2);
 });
