@@ -32,9 +32,21 @@ function instrument(file, source) {
     const begin = source.indexOf("async function init() {"), end = source.indexOf("\nfunction checkLocalStorageAvailable", begin);
     if (begin < 0 || end < 0) throw new Error("Unsupported init source: no instrumentation applied");
     let part = source.slice(begin, end).replace("async function init() {", "async function init() {" + stamp("T5:init:start"));
-    const lines = ["db = await openDb();", "collections = await getAllCollections();", "await ensureInitialCollections();",
+    const oldLines = ["db = await openDb();", "collections = await getAllCollections();", "await ensureInitialCollections();",
       "notes = await getAllNotes();", "await migrateLegacyNotesToUnclassified();", "const restoredDraftId = await restoreCurrentDraftMirror();",
       "await ensureStartupNotes();", "await initializeLocalFolderSaving();", "await synchronizeRegisteredTagsForNotes();"];
+    const newLines = [
+      'db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);',
+      'notes = await startupStage("getAllNotes", () => getAllNotes());',
+      'collections = await startupStage("getAllCollections", () => getAllCollections());',
+      'await startupStage("ensureInitialCollections", () => ensureInitialCollections(), startupResilience.LIMITS.write);',
+      'await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);',
+      'const restoredDraftId = await startupStage("restoreCurrentDraftMirror", () => restoreCurrentDraftMirror(), startupResilience.LIMITS.write);',
+      'await startupStage("ensureStartupNotes", () => ensureStartupNotes(), startupResilience.LIMITS.write);',
+      'await startupStage("synchronizeRegisteredTags", () => synchronizeRegisteredTagsForNotes(), startupResilience.LIMITS.tags);',
+      'startLocalFolderInitialization();'
+    ];
+    const lines = part.includes(oldLines[0]) ? oldLines : newLines;
     for (const line of lines) {
       if (!part.includes(line)) throw new Error("Missing startup statement: " + line);
       part = part.split(line).join(stamp("await:start:" + line) + line + stamp("await:end:" + line));
