@@ -132,6 +132,8 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         await recovery.locator("#memoStartupRecovery input").fill("Synthetic 1");
         await recovery.locator("#memoStartupRecovery select").selectOption({ label: "Synthetic 1" });
         assert.match(await recovery.locator("#memoStartupRecovery textarea").inputValue(), /SYNTHETIC 1/);
+        const draftFixture = JSON.stringify({ id: "synthetic-export-draft", body: "SYNTHETIC READONLY DRAFT", savedAt: Date.now() });
+        await recovery.evaluate((draft) => localStorage.setItem("memo-nexus-current-draft", draft), draftFixture);
         const downloadPromise = recovery.waitForEvent("download");
         await recovery.getByRole("button", { name: /緊急JSONを書き出す/ }).click();
         const download = await downloadPromise;
@@ -140,7 +142,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.equal(backup.complete, false);
         assert.equal(backup.stores.notes.length, 673);
         assert.equal(backup.statuses["local-config"], "partial_directory_handle_excluded");
-        assert.ok(backup.draftRaw?.includes("SYNTHETIC"));
+        assert.equal(backup.draftRaw, draftFixture, "emergency export preserves the draft present at export time");
         await recovery.close();
         process.stdout.write(engineName + ": synthetic baseline/permission/recovery/export checks passed\n");
       } finally {
