@@ -1131,6 +1131,7 @@ let activeSaveStatusPopoverButton = null;
 let localDirectoryHandle = null;
 let localSaveTargetGeneration = 0;
 let localTargetOperationEpoch = 0;
+let localFolderSelectionEpoch = 0;
 let localFolderInitEpoch = 0;
 let localSavePermissionApprovedGeneration = -1;
 let localSaveSettings = { enabled: false };
@@ -1477,10 +1478,12 @@ async function init() {
 
   const localStorageAvailable = checkLocalStorageAvailable();
   db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);
-  collections = await startupStage("getAllCollections", () => getAllCollections());
-  await startupStage("ensureInitialCollections", () => ensureInitialCollections(), startupResilience.LIMITS.write);
+  // Capture readable notes before any optional collection initialization can stall.
   notes = await startupStage("getAllNotes", () => getAllNotes());
   captureStartupRecoverySnapshot();
+  collections = await startupStage("getAllCollections", () => getAllCollections());
+  captureStartupRecoverySnapshot();
+  await startupStage("ensureInitialCollections", () => ensureInitialCollections(), startupResilience.LIMITS.write);
   notes.forEach((note) => registerNoteSaveState(note));
   await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);
   notes = await startupStage("getAllNotesAfterMigration", () => getAllNotes());
@@ -2928,11 +2931,11 @@ async function setLocalSaveTarget(handle, isValid = () => true) {
   const epoch = ++localTargetOperationEpoch;
   const changed = !await localSaveTargetsMatch(localDirectoryHandle, handle);
   if (epoch !== localTargetOperationEpoch || !isValid()) return false;
+  const referenceChanged = localDirectoryHandle !== (handle || null);
   localDirectoryHandle = handle || null;
-  if (changed) {
-    localSaveTargetGeneration += 1;
-    localSavePermissionApprovedGeneration = -1;
-  }
+  // Even an alias of the same entry needs its own permission verification.
+  if (referenceChanged) localSavePermissionApprovedGeneration = -1;
+  if (changed) localSaveTargetGeneration += 1;
   return changed;
 }
 
@@ -3337,6 +3340,8 @@ async function performLocalWorkspaceSave(reason = "change") {
 }
 
 async function selectLocalSaveFolder() {
+  ++localFolderInitEpoch;
+  const selectionEpoch = ++localFolderSelectionEpoch;
   const support = localSupport();
   if (!support.supported) {
     setLocalSaveState("unsupported", { errorCode: "unsupported", errorMessage: support.reason, requiresUserAction: false });
@@ -3350,7 +3355,9 @@ async function selectLocalSaveFolder() {
     if (permission !== "granted" && await startupResilience.withDeadline(
       () => localFs.requestPermission(handle, "readwrite"), startupResilience.LIMITS.permission, "selectFolderRequest"
     ) !== "granted") throw new Error("保存先への読み書き権限が許可されませんでした");
-    await setLocalSaveTarget(handle);
+    if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    await setLocalSaveTarget(handle, () => selectionEpoch === localFolderSelectionEpoch);
+    if (selectionEpoch !== localFolderSelectionEpoch || localDirectoryHandle !== handle) return false;
     localSavePermissionApprovedGeneration = localSaveTargetGeneration;
     localSyncState = normalizeSyncState();
     localScanCandidates = [];
@@ -3371,6 +3378,7 @@ async function selectLocalSaveFolder() {
 
 async function reconnectLocalSaveFolder() {
   if (!localDirectoryHandle) return selectLocalSaveFolder();
+  ++localFolderInitEpoch;
   try {
     const request = createLocalSaveRequest("reconnect");
     const permission = await startupResilience.withDeadline(
@@ -3406,6 +3414,7 @@ async function reconnectLocalSaveFolder() {
 async function disconnectLocalSaveFolder() {
   localSavePermissionApprovedGeneration = -1;
   ++localFolderInitEpoch;
+  ++localFolderSelectionEpoch;
   localSaveSettings = { enabled: false };
   await setLocalSaveTarget(null);
   localSyncState = normalizeSyncState();
@@ -3420,6 +3429,8 @@ async function disconnectLocalSaveFolder() {
 }
 
 async function setLocalSaveEnabled(enabled) {
+  ++localFolderInitEpoch;
+  ++localFolderSelectionEpoch;
   localSavePermissionApprovedGeneration = -1;
   localSaveSettings = { enabled: Boolean(enabled) };
   await persistLocalSaveSettings();
@@ -3432,10 +3443,22 @@ async function setLocalSaveEnabled(enabled) {
     return;
   }
   const request = createLocalSaveRequest("enable");
-  const permission = await startupResilience.withDeadline(
-    () => localFs.queryPermission(request.directoryHandle, "readwrite"),
-    startupResilience.LIMITS.permission, "enablePermission"
-  );
+  let permission;
+  try {
+    permission = await startupResilience.withDeadline(
+      () => localFs.queryPermission(request.directoryHandle, "readwrite"),
+      startupResilience.LIMITS.permission, "enablePermission"
+    );
+  } catch (error) {
+    if (localSaveRequestIsCurrent(request)) {
+      setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : "error", {
+        pendingChanges: localSaveState.pendingChanges,
+        errorCode: error?.code || error?.name || "permission",
+        errorMessage: "保存先の権限確認を完了できませんでした。再接続してください。"
+      });
+    }
+    return;
+  }
   if (!localSaveRequestIsCurrent(request)) return;
   if (permission !== "granted") {
     setLocalSaveState("permission-required", { directoryName: localDirectoryHandle.name, errorCode: "permission", errorMessage: "再接続を押して権限を許可してください。" });
@@ -3459,7 +3482,23 @@ function localMimeType(fileName, fallback = "") {
 async function scanExternalLocalMarkdown({ automatic = false, throwOnError = false } = {}) {
   const emptyAnalysis = { candidates: [], appAheadNoteIds: [], needsLocalSave: false };
   if (!localDirectoryHandle) return emptyAnalysis;
-  const permission = await localFs.queryPermission(localDirectoryHandle, "read");
+  const request = createLocalSaveRequest("scan");
+  let permission;
+  try {
+    permission = await startupResilience.withDeadline(
+      () => localFs.queryPermission(request.directoryHandle, "read"),
+      startupResilience.LIMITS.permission, "scanPermission"
+    );
+  } catch (error) {
+    if (throwOnError) throw error;
+    if (!automatic && localSaveRequestIsCurrent(request)) {
+      setLocalSaveState("permission-timeout", { pendingChanges: localSaveState.pendingChanges,
+        errorCode: error?.code || error?.name || "permission",
+        errorMessage: "保存先の確認に失敗しました。スキャンを開始していません。" });
+    }
+    return emptyAnalysis;
+  }
+  if (!localSaveRequestIsCurrent(request)) return emptyAnalysis;
   if (permission !== "granted") {
     if (!automatic) setLocalSaveState("permission-required", { errorCode: "permission", errorMessage: "再接続して読み取り権限を許可してください。" });
     if (throwOnError) throw Object.assign(new Error("再接続して読み取り権限を許可してください。"), { code: "permission" });
@@ -3724,7 +3763,22 @@ async function restoreTagsFromLocal() {
 
 async function restoreFromLocalFolder() {
   if (!localDirectoryHandle) return;
-  const permission = await localFs.queryPermission(localDirectoryHandle, "read");
+  const request = createLocalSaveRequest("restore");
+  let permission;
+  try {
+    permission = await startupResilience.withDeadline(
+      () => localFs.queryPermission(request.directoryHandle, "read"),
+      startupResilience.LIMITS.permission, "restorePermission"
+    );
+  } catch (error) {
+    if (localSaveRequestIsCurrent(request)) {
+      setLocalSaveState("permission-timeout", { pendingChanges: localSaveState.pendingChanges,
+        errorCode: error?.code || error?.name || "permission",
+        errorMessage: "保存先の権限確認を完了できず、復元は実施していません。" });
+    }
+    return;
+  }
+  if (!localSaveRequestIsCurrent(request)) return;
   if (permission !== "granted") {
     setLocalSaveState("permission-required", { errorCode: "permission", errorMessage: "再接続して読み取り権限を許可してください。" });
     return;
