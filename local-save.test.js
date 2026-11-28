@@ -186,10 +186,14 @@ function createLocalSaveTargetHarness(initialHandle = null) {
     const extracted = extractFunction(app, name);
     return isAsync ? extracted.replace(/^function /, "async function ") : extracted;
   }).join("\n");
-  return Function("initialHandle", `
+  return Function("initialHandle", "startupResilience", `
     "use strict";
     let localDirectoryHandle = initialHandle;
     let localSaveTargetGeneration = 0;
+    let localTargetOperationEpoch = 0;
+    let localSavePermissionApprovedGeneration = -1;
+    let localSaveSettings = { enabled: true };
+    let startupRecoveryActive = false;
     ${source}
     return {
       setLocalSaveTarget,
@@ -198,7 +202,7 @@ function createLocalSaveTargetHarness(initialHandle = null) {
       generation: () => localSaveTargetGeneration,
       handle: () => localDirectoryHandle
     };
-  `)(initialHandle);
+  `)(initialHandle, require("./startup-resilience.js"));
 }
 
 test("ローカル保存先generationは初回・別先・解除だけで進み、同一先の再設定では進まない", async () => {
@@ -1601,7 +1605,7 @@ test("権限は起動時に照会だけ行い、利用者操作時の再接続�
   assert.equal(await localFs.queryPermission(handle), "prompt");
   assert.equal(await localFs.requestPermission(handle), "granted");
   assert.match(app, /initializeLocalFolderSaving[\s\S]*queryPermission\(localDirectoryHandle, "readwrite"\)/);
-  assert.match(app, /reconnectLocalSaveFolder[\s\S]*requestPermission\(localDirectoryHandle, "readwrite"\)/);
+  assert.match(app, /reconnectLocalSaveFolder[\s\S]*requestPermission\(request\.directoryHandle, "readwrite"\)/);
 });
 
 test("IndexedDB成功後は要保存だけを記録し、ローカル書込みを予約しない", () => {
