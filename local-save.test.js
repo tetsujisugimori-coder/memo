@@ -192,6 +192,8 @@ function createLocalSaveTargetHarness(initialHandle = null) {
     let localSaveTargetGeneration = 0;
     let localTargetOperationEpoch = 0;
     let localSavePermissionApprovedGeneration = -1;
+    let localSaveAttemptEpoch = 0;
+    let localSaveOutcomeUnknown = false;
     let localSaveSettings = { enabled: true };
     let startupRecoveryActive = false;
     ${source}
