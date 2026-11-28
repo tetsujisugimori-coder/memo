@@ -1350,7 +1350,7 @@ test("実performLocalWorkspaceSaveは保存中の保存先変更後に旧成功�
 test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新保存先を失敗stateにしない", async () => {
   const writeStarted = deferred();
   const releaseWrite = deferred();
-  const oldError = new Error("old target sync write failed");
+  const oldError = new Error("old target in-flight file write failed");
   let blocked = false;
   const oldTarget = createMemoryLocalFs({
     beforeWriteFile: async (path) => {
@@ -1358,9 +1358,9 @@ test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新�
       blocked = true;
       writeStarted.resolve();
       await releaseWrite.promise;
-    },
-    beforeWriteJson: async (path) => {
-      if (path === "sync-state.json") throw oldError;
+      // Fault occurs in the already-started write, not a later step which is
+      // intentionally fenced after a target change.
+      throw oldError;
     }
   });
   const harness = createHarness({ noteCount: 1, localFsDriver: oldTarget });
