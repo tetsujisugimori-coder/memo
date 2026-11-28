@@ -1,0 +1,153 @@
+"use strict";
+// Synthetic browser fault control. No real profiles, files, user memos, OAuth or remote storage.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const { chromium, webkit } = require("playwright");
+const root = __dirname;
+const baselineHead = "08572bb0f888c5e8b6f57f3c1aefe98fbf5d2e4d";
+const fixture = [
+  "const fsAdapter = window.MemoNexusLocalFsAdapter;",
+  "const originalGetConfig = fsAdapter.getConfig;",
+  "const syntheticHandle = { name: 'fixture-only', kind: 'directory', isSameEntry: async (other) => other === syntheticHandle };",
+  "fsAdapter.getConfig = (db, store, key) => key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
+  "fsAdapter.supportStatus = () => ({ supported: true, reason: '' });",
+  "fsAdapter.queryPermission = () => new Promise((resolve, reject) => {",
+  "  const mode = window.__permissionFixture || 'never';",
+  "  if (mode === 'never') return;",
+  "  if (mode === 'exception') return reject(new Error('fixture permission exception'));",
+  "  if (mode === 'late-granted') return setTimeout(() => resolve('granted'), 900);",
+  "  resolve(mode);",
+  "});"
+].join("\n");
+function serverFile(req, res) {
+  const relative = decodeURIComponent(new URL(req.url, "http://localhost").pathname).replace(/^\/+/, "") || "index.html";
+  const file = path.resolve(root, relative);
+  if (!file.startsWith(root + path.sep)) return res.writeHead(403).end();
+  fs.readFile(file, (error, bytes) => {
+    if (error) return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": file.endsWith(".html") ? "text/html" : file.endsWith(".css") ? "text/css" : "application/javascript",
+      "Cache-Control": "no-store" });
+    res.end(bytes);
+  });
+}
+async function seed(page) {
+  return page.evaluate(async () => {
+    const initial = await getStoredNotes();
+    const numberToAdd = Math.max(0, 673 - initial.length);
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction("notes", "readwrite");
+      const store = transaction.objectStore("notes");
+      for (let i = 0; i < numberToAdd; i++) {
+        store.put({
+          id: "synthetic-20261129-" + i, title: "Synthetic " + i,
+          body: "SYNTHETIC " + i, createdAt: Date.now(), updatedAt: Date.now(),
+          bodyUpdatedAt: Date.now(), collectionId: "unclassified", tags: [], deletedAt: null,
+          revision: 1
+        });
+      }
+      transaction.oncomplete = resolve;
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+    await new Promise((resolve, reject) => {
+      const transaction = db.transaction("local-config", "readwrite");
+      transaction.objectStore("local-config").put({ key: "settings", value: { enabled: true } });
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error);
+    });
+    localStorage.setItem("memo-nexus-current-draft", JSON.stringify({ id: "synthetic-20261129-0", body: "SYNTHETIC 0", draftSavedAt: Date.now() }));
+    return (await getStoredNotes()).length;
+  });
+}
+async function configure(page, mode, { legacy = false, stalledTags = false } = {}) {
+  await page.route("**/local-fs-adapter.js?*", async (route) => {
+    const data = fs.readFileSync(path.join(root, "local-fs-adapter.js"), "utf8") + "\n" + fixture;
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: data });
+  });
+  await page.route("**/startup-resilience.js?*", async (route) => {
+    const source = fs.readFileSync(path.join(root, "startup-resilience.js"), "utf8")
+      .replace("localInit: 12000", "localInit: 1500")
+      .replace("permission: 4000", "permission: 250")
+      .replace("tags: 10000", "tags: 600");
+    await route.fulfill({ status: 200, contentType: "application/javascript", body: source });
+  });
+  if (legacy || stalledTags) {
+    const original = legacy
+      ? execFileSync("git", ["show", baselineHead + ":app.js"], { cwd: root, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 })
+      : fs.readFileSync(path.join(root, "app.js"), "utf8");
+    const replacement = stalledTags
+      ? original.replace("const rawStored = await getRawTagDefinitions();",
+        "await new Promise(() => {}); const rawStored = await getRawTagDefinitions();")
+      : original;
+    if (stalledTags) assert.notEqual(replacement, original, "tag fault injection must match");
+    await page.route("**/app.js?*", (route) => route.fulfill({ status: 200, contentType: "application/javascript", body: replacement }));
+  }
+  await page.addInitScript((fixtureMode) => { window.__permissionFixture = fixtureMode; }, mode);
+}
+(async () => {
+  const server = http.createServer(serverFile);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const url = "http://127.0.0.1:" + server.address().port;
+  try {
+    for (const [engineName, browserType] of [["chromium", chromium], ["webkit", webkit]]) {
+      const browser = await browserType.launch({ headless: true });
+      const context = await browser.newContext({ acceptDownloads: true });
+      try {
+        const seedPage = await context.newPage();
+        await seedPage.goto(url, { waitUntil: "domcontentloaded" });
+        await seedPage.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+        const count = await seed(seedPage);
+        assert.equal(count, 673);
+        await seedPage.close();
+        const legacy = await context.newPage();
+        await configure(legacy, "never", { legacy: true });
+        await legacy.goto(url, { waitUntil: "domcontentloaded" });
+        await legacy.waitForTimeout(1700);
+        assert.equal(await legacy.locator("#appStartupGuard").isVisible(), true, engineName + ": legacy must hang");
+        assert.match(await legacy.locator("#appStartupTitle").innerText(), /メモを読み込んでいます/);
+        await legacy.close();
+        for (const mode of ["never", "denied", "prompt", "exception", "late-granted"]) {
+          const page = await context.newPage();
+          await configure(page, mode);
+          await page.goto(url, { waitUntil: "domcontentloaded" });
+          await page.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+          const observed = await page.evaluate(() => ({ count: notes.length, guard: document.querySelector("#appStartupGuard").hidden }));
+          assert.equal(observed.count, 673, engineName + "/" + mode + ": preserved note count");
+          assert.equal(observed.guard, true);
+          await page.waitForFunction(() => ["permission-timeout", "permission-required", "error"].includes(localSaveState.status), null, { timeout: 5000 });
+          assert.notEqual(await page.evaluate(() => localSaveState.status), "saved");
+          await page.waitForTimeout(mode === "late-granted" ? 1000 : 50);
+          assert.notEqual(await page.evaluate(() => localSavePermissionApprovedGeneration), await page.evaluate(() => localSaveTargetGeneration), "late approval must be ignored");
+          await page.close();
+        }
+        const recovery = await context.newPage();
+        await configure(recovery, "never", { stalledTags: true });
+        await recovery.goto(url, { waitUntil: "domcontentloaded" });
+        await recovery.locator("#memoStartupRecovery").waitFor({ state: "visible", timeout: 25000 });
+        assert.equal(await recovery.locator("#editor").isVisible(), false);
+        await recovery.locator("#memoStartupRecovery input").fill("Synthetic 1");
+        await recovery.locator("#memoStartupRecovery select").selectOption("1");
+        assert.match(await recovery.locator("#memoStartupRecovery textarea").inputValue(), /SYNTHETIC 1/);
+        const downloadPromise = recovery.waitForEvent("download");
+        await recovery.getByRole("button", { name: /緊急JSONを書き出す/ }).click();
+        const download = await downloadPromise;
+        const backup = JSON.parse(fs.readFileSync(await download.path(), "utf8"));
+        assert.equal(backup.restoreCompatibility, "NOT_VERIFIED");
+        assert.equal(backup.complete, false);
+        assert.equal(backup.stores.notes.length, 673);
+        assert.equal(backup.statuses["local-config"], "partial_directory_handle_excluded");
+        assert.ok(backup.draftRaw?.includes("SYNTHETIC"));
+        await recovery.close();
+        process.stdout.write(engineName + ": synthetic baseline/permission/recovery/export checks passed\n");
+      } finally {
+        await context.close();
+        await browser.close();
+      }
+    }
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+})().catch((error) => { console.error(error); process.exitCode = 1; });
