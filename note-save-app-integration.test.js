@@ -281,6 +281,7 @@ function createHarness({
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async writeFile() {},
     async writeJson() {},
+    async putConfig() {},
     async deleteConfig() {}
   };
   const context = vm.createContext({
@@ -416,6 +417,7 @@ function createHarness({
     let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
     let localSaveAttemptEpoch = 0;
     let localSaveOutcomeUnknown = false;
+    let localSaveConfigVerified = true;
     let startupRecoveryActive = false;
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
@@ -814,7 +816,7 @@ function countingLiveNoteIndexFactory(harness, counters) {
   };
 }
 
-function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {} } = {}) {
+function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {}, beforePutConfig = async () => {} } = {}) {
   const files = new Map();
   const jsonFiles = new Map();
   return {
@@ -838,6 +840,7 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
       await beforeWriteJson(path, value);
       jsonFiles.set(path, structuredClone(value));
     },
+    async putConfig(...args) { await beforePutConfig(...args); },
     async deleteConfig(...args) { await beforeDeleteConfig(...args); }
   };
 }
@@ -2870,4 +2873,21 @@ test("Figure正規化は入力draftと保存予約のホットパスに置かず
   assert.match(input, /if \(event\?\.inputType === "insertFromPaste" \|\| event\?\.inputType === "insertFromDrop"\) normalizeEditorFigureIds\(\);/);
   assert.match(sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
   assert.match(sourceBetween("function enqueueNoteSave(", "function clearScheduledNoteSave("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
+});
+
+
+test("ローカル保存開始の永続化失敗時はファイル書込みを開始しない", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforePutConfig: async () => { throw new Error("synthetic intent write failed"); },
+    beforeWriteFile: async () => { writes += 1; },
+    beforeWriteJson: async () => { writes += 1; }
+  });
+  const harness = createHarness({ localFsDriver: driver });
+  await assert.rejects(harness.performLocalWorkspaceSave("intent-failure"), /synthetic intent write failed/);
+  assert.equal(writes, 0);
+  assert.equal(driver.files.size, 0);
+  assert.equal(driver.jsonFiles.size, 0);
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(harness.state().localSaveState.pendingChanges, true);
 });
