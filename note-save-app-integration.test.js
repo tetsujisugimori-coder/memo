@@ -425,7 +425,7 @@ function createHarness({
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
     const localConflictResolutions = new Map();
-    const localPendingExclusions = new Set();
+    let localPendingExclusions = new Set();
     const localSaveStatusHistory = [];
     const db = {};
     const LOCAL_CONFIG_STORE_NAME = "localConfig";
