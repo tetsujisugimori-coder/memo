@@ -158,10 +158,28 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
     await t.test("reference control " + index, async subtest => {
       const { app, restore } = await fixture(subtest);
       const id = "control-" + index;
+      if (index === 3) {
+        await restore.evaluate(() => {
+          const add = IDBObjectStore.prototype.add;
+          IDBObjectStore.prototype.add = function (record, ...args) {
+            if (record.id === "orphan") window.orphanWriteAttempted = true;
+            return add.call(this, record, ...args);
+          };
+        });
+      }
       await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json");
       const status = restore.locator("#restoreStatus");
       await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
-      assert.match(await status.textContent(), baseline ? /復元完了/ : /復元失敗/);
+      const message = await status.textContent();
+      if (index === 3) {
+        assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
+        if (baseline && browserName === "webkit" && /復元トランザクションが失敗/.test(message)) {
+          console.log("WebKit baseline attempted the orphan add; IndexedDB rejected it and rolled back");
+          assert.equal(await exists(app, id), false);
+          return;
+        }
+      }
+      assert.match(message, baseline ? /復元完了/ : /復元失敗/);
       assert.equal(await exists(app, id), baseline);
     });
   }
@@ -405,4 +423,20 @@ test("manual local choice commits while current and rejects a switched old folde
   const result = await first.evaluate(() => { window.resumeChoice(); return window.localChoice; });
   assert.equal(result.code, "local-target-changed");
   assert.equal((await storedNote(second, id)).body, "original");
+});
+
+test("manual local choice preserves an edit committed during attachment preparation", { skip: baseline }, async t => {
+  const { first, second } = await folderFixture(t);
+  const id = await prepareLocalChoice(first, true);
+  await first.waitForFunction(() => typeof window.resumeChoice === "function");
+  await first.evaluate(async noteId => {
+    openNote(noteId);
+    editor.value = "fresh user typing";
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "fresh user typing" }));
+    await flushSave();
+  }, id);
+  assert.equal((await storedNote(second, id)).body, "fresh user typing");
+  const result = await first.evaluate(() => { window.resumeChoice(); return window.localChoice; });
+  assert.equal(result.code, "local-choice-base-changed");
+  assert.equal((await storedNote(second, id)).body, "fresh user typing");
 });

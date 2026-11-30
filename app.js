@@ -3881,6 +3881,13 @@ function writeLocalRestoreCandidate(request, candidate, note, attachments) {
     });
 }
 
+function assertLocalChoiceBase(note, base) {
+  if (!note || note.id !== base.id || normalizeNoteRevision(note.revision) !== normalizeNoteRevision(base.revision)
+      || note.body !== base.body || note.title !== base.title) {
+    throw Object.assign(new Error("対象メモが変更されました。再スキャンしてください。"), { code: "local-choice-base-changed" });
+  }
+}
+
 async function applyLocalCandidate(index, action, request = createLocalSaveRequest("apply-candidate")) {
   const candidate = localScanCandidates[index];
   if (!candidate) return;
@@ -3917,7 +3924,8 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
     return;
   }
 
-  const overwrite = action === "local" ? candidate.classification.existing : null;
+  const overwrite = action === "local" && candidate.classification.existing
+    ? cloneNoteSnapshot(candidate.classification.existing) : null;
   const preserveId = action === "restore" || Boolean(overwrite);
   const draft = noteFromLocalCandidate(candidate, { preserveId, overwrite });
   const attachmentResult = await candidateAttachments(candidate, draft.id, request.directoryHandle);
@@ -3929,17 +3937,18 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
   try {
     if (overwrite) {
       const latest = noteForSave(draft.id);
-      if (!latest || normalizeNoteRevision(latest.revision) !== normalizeNoteRevision(overwrite.revision)
-          || latest.body !== overwrite.body || latest.title !== overwrite.title) {
-        throw new Error("対象メモが変更されました。再スキャンしてください。");
-      }
+      assertLocalChoiceBase(latest, overwrite);
       const results = await mutateNotesAtomically([draft.id], note => {
         const revision = note.revision;
         Object.assign(note, draft, { revision });
       }, items => updateNotesTransaction(items, {
         preserveStoredCodexThread: true, localRequest: request,
-        localCandidate: { path: candidate.path, attachments: attachmentResult.records }
-      }), { expectedRevisions: new Map([[latest.id, normalizeNoteRevision(latest.revision)]]) });
+        localCandidate: { path: candidate.path, attachments: attachmentResult.records, base: overwrite }
+      }), {
+        applyCommittedChangesWhenDirty: false,
+        clearScheduledSaves: false,
+        expectedRevisions: new Map([[overwrite.id, normalizeNoteRevision(overwrite.revision)]])
+      });
       if (!results.length) return false;
     } else {
       const saved = await writeLocalRestoreCandidate(request, candidate, draft, attachmentResult.records);
@@ -4306,6 +4315,7 @@ function updateNotesTransaction(items, {
     };
     const write = () => guardNoteWrites(transaction, items.map((note) => note.id), () => {
       const prepareChecked = (note, stored) => {
+        if (localCandidate) assertLocalChoiceBase(stored, localCandidate.base);
         observed.set(note.id, stored);
         if (!noteConflictStore.matches(noteSaveBases.get(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
           conflictDetected = true;
