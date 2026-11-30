@@ -98,6 +98,7 @@ jobs:
       - if: matrix.browser != 'msedge'
         run: npx playwright install --with-deps ${{ matrix.browser }}
       - name: Reproduce fixed baseline defects
+        timeout-minutes: 4
         shell: bash
         run: |
           set -o pipefail
@@ -107,6 +108,7 @@ jobs:
           mkdir -p "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER"
           node startup-safety-regressions.e2e.cjs "$baseline" 2>&1 | tee "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER/baseline.tap"
       - name: Verify corrected restore and exclusions
+        timeout-minutes: 4
         if: ${{ !cancelled() }}
         shell: bash
         run: |

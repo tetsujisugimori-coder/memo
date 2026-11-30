@@ -13,6 +13,11 @@ const root = path.resolve(baselinePath || __dirname);
 const browserName = process.env.MEMO_PR461_BROWSER || "chromium";
 const browserType = browserName === "webkit" ? webkit : chromium;
 const mode = baseline ? "baseline defect control" : "revised behavior";
+const watchdog = setTimeout(() => {
+  console.error("Synthetic browser suite exceeded 180 seconds:", browserName, mode);
+  process.exit(1);
+}, 180000);
+watchdog.unref();
 const note = (id, fields = {}) => ({ id, title: id, body: "synthetic", tags: [], ...fields });
 const backup = stores => ({
   format: "memo-nexus-emergency-readonly", version: 1,
@@ -146,6 +151,10 @@ test("P2-03 consent stays linked to the chosen file", async t => {
   assert.equal(await exists(app, "new-selection"), !baseline);
 });
 
+async function attachmentExists(app, id) {
+  return app.evaluate(async key => Boolean(await getAttachmentRecord(key)), id);
+}
+
 test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
   const badReferences = [
     { collections: [{ id: "orphan-folder", parentId: "missing" }] },
@@ -158,7 +167,8 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
     await t.test("reference control " + index, async subtest => {
       const { app, restore } = await fixture(subtest);
       const id = "control-" + index;
-      if (index === 3) {
+      const observeOrphanWrite = index === 3 && browserName !== "webkit";
+      if (observeOrphanWrite) {
         await restore.evaluate(() => {
           const add = IDBObjectStore.prototype.add;
           IDBObjectStore.prototype.add = function (record, ...args) {
@@ -171,16 +181,19 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
       const status = restore.locator("#restoreStatus");
       await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
       const message = await status.textContent();
-      if (index === 3) {
-        assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
-        if (baseline && browserName === "webkit" && /復元トランザクションが失敗/.test(message)) {
-          console.log("WebKit baseline attempted the orphan add; IndexedDB rejected it and rolled back");
-          assert.equal(await exists(app, id), false);
-          return;
-        }
+      if (observeOrphanWrite) assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
+      if (index === 3 && browserName === "webkit" && baseline && /復元トランザクションが失敗/.test(message)) {
+        assert.equal(await exists(app, id), false);
+        assert.equal(await attachmentExists(app, "orphan"), false);
+        console.log("WebKit baseline rolled back the orphan attachment case; the add call was not instrumented");
+        return;
       }
       assert.match(message, baseline ? /復元完了/ : /復元失敗/);
       assert.equal(await exists(app, id), baseline);
+      if (index === 3) {
+        if (!baseline) assert.match(message, /添付の所有メモが見つかりません/);
+        assert.equal(await attachmentExists(app, "orphan"), baseline);
+      }
     });
   }
 });
