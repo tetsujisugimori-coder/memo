@@ -213,9 +213,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fonts-noto-cjk
       - name: Verify fixed samples
+        shell: bash
         env:
           MEMO_NEXUS_E2E_BROWSER: ${{ matrix.browser }}
         run: |
+          set -o pipefail
           mkdir -p "e2e-artifacts/report-fixed/${{ matrix.browser }}"
           npm run test:e2e:report-fixed 2>&1 | tee "e2e-artifacts/report-fixed/${{ matrix.browser }}/run.log"
       - name: Upload all results including failures

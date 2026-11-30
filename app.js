@@ -3344,8 +3344,12 @@ async function performLocalWorkspaceSave(reason = "change") {
     if (!localSaveRequestIsCurrent(request)) return false;
     const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
     const storedSync = await localFs.readJson(layout.root, "sync-state.json", normalizeSyncState());
+    // Snapshot the shared set while this tab holds the write intent.
+    const sharedExclusions = await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions");
+    if (!localSaveRequestIsCurrent(request)) return false;
+    const acceptedExclusions = [...new Set([...(Array.isArray(sharedExclusions) ? sharedExclusions : []), ...localPendingExclusions])];
     const nextSync = normalizeSyncState(storedSync);
-    nextSync.excluded = [...new Set([...nextSync.excluded, ...localPendingExclusions])];
+    nextSync.excluded = [...new Set([...nextSync.excluded, ...acceptedExclusions])];
     const storedCollections = await getAllCollections();
     const storedTags = await getAllTagDefinitions();
     const plans = [];
@@ -3436,7 +3440,7 @@ async function performLocalWorkspaceSave(reason = "change") {
       isCurrent: () => localSaveRequestIsCurrent(request)
     });
     if (metadataResult.stale || !localSaveRequestIsCurrent(request)) return false;
-    await localFs.deleteConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions");
+    await localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, acceptedExclusions);
     if (!localSaveRequestIsCurrent(request)) return false;
     if (!await releaseIntent()) {
       if (localSaveRequestIsCurrent(request)) markWriteOutcomeUnknown();
@@ -3444,12 +3448,13 @@ async function performLocalWorkspaceSave(reason = "change") {
     }
     if (!localSaveRequestIsCurrent(request)) return false;
     localSyncState = nextSync;
-    localPendingExclusions.clear();
+    localPendingExclusions = new Set(await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions") || []);
     plans.forEach((plan) => {
       const resolution = resolvedConflicts.get(plan.note.id);
       if (resolution) deleteLocalConflictResolution(localConflictResolutions, plan.note.id, resolution);
     });
     const changedDuringSave = localWorkspaceChangeVersion !== savedChangeVersion
+      || localPendingExclusions.size > 0
       || localSaveBoundaryChanged(plans, metadataResult.expectedRevisionsAfterMetadata, metadataResult.liveNotesById);
     setLocalSaveState(changedDuringSave ? "pending" : "saved", {
       directoryName: request.directoryName,
@@ -3816,9 +3821,10 @@ async function applyLocalCandidate(index, action) {
     return;
   }
   if (action === "exclude") {
-    localPendingExclusions.add(candidate.path);
-    localSyncState.excluded = [...new Set([...localSyncState.excluded, candidate.path])];
-    await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions", [...localPendingExclusions]);
+    // A stale tab must not replace exclusions added by another tab.
+    const persistedExclusions = await localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, candidate.path);
+    localPendingExclusions = new Set(persistedExclusions);
+    localSyncState.excluded = [...new Set([...localSyncState.excluded, ...persistedExclusions])];
     localScanCandidates.splice(index, 1);
     await reconcileLocalScanCandidates({ markPendingChanges: true });
     return;
@@ -12823,9 +12829,9 @@ function tableFileImportContextIsCurrent(context) {
     && context.requestId === tableFileImportRequestId
     && currentId === context.noteId
     && !noteConflictEditingBlocked(context.noteId)
+    // Chromium's native file chooser can change the textarea selection.
+    // Keep the captured range, and reject an altered note ID or body.
     && editor.value === context.editorValue
-    && editor.selectionStart === context.selectionStart
-    && editor.selectionEnd === context.selectionEnd
     && currentNote()
     && !currentNote().deletedAt;
 }
@@ -13019,8 +13025,10 @@ function pendingTablePasteIsCurrent(pending) {
     && currentId === pending.noteId
     && !noteConflictEditingBlocked(pending.noteId)
     && editor.value === pending.editorValue
-    && editor.selectionStart === pending.selectionStart
-    && editor.selectionEnd === pending.selectionEnd
+    // File imports use the range captured before opening the native picker.
+    // Other paste operations still require the current selection.
+    && (pending.fileImport || (editor.selectionStart === pending.selectionStart
+      && editor.selectionEnd === pending.selectionEnd))
     && currentNote()
     && !currentNote().deletedAt;
 }

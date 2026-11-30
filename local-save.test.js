@@ -1430,7 +1430,7 @@ test("最後の復元候補を除外すると確認状態を解除するが自�
   assert.equal(shouldResumeLocalSaveAfterScan({ enabled: true, hasDirectory: true, state, candidates }), true);
   assert.equal(state.status, "pending");
   const candidateHandler = extractFunction(app, "applyLocalCandidate");
-  assert.match(candidateHandler, /localFs\.putConfig\(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions"/);
+  assert.match(candidateHandler, /localFs\.appendPendingExclusion\(db, LOCAL_CONFIG_STORE_NAME/);
   assert.doesNotMatch(candidateHandler, /writeJson|queueLocalWorkspaceSave|localSaveQueue\.flush/);
 });
 

@@ -134,7 +134,18 @@ async function setText(page, value, start = 0, end = start) {
     await clickPaletteControl(page, "importTableFileBtn");
     const fileChooser = await chooser;
     await fileChooser.setFiles({ name:"palette.csv", mimeType:"text/csv", buffer:Buffer.from("a,b\n1,2") });
-    await page.locator("#tablePasteDialog").waitFor({state:"visible"});
+    try {
+      await page.locator("#tablePasteDialog").waitFor({state:"visible"});
+    } catch (error) {
+      console.error("palette CSV import diagnostic", await page.evaluate(() => ({
+        status: tableFileImportStatus?.textContent,
+        currentId, requestId: tableFileImportRequestId, reading: tableFileImportReading,
+        pending: Boolean(preparedTableFileImport), hasDialog: tablePasteDialog?.open,
+        selection: [editor.selectionStart, editor.selectionEnd],
+        body: editor.value, focused: document.activeElement?.id
+      })));
+      throw error;
+    }
     assert.equal(await page.locator("#featurePalette").isVisible(), true);
     await page.keyboard.press("Escape");
     await page.locator("#tablePasteDialog").waitFor({state:"hidden"});

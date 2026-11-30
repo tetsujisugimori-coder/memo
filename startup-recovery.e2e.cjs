@@ -194,6 +194,22 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
           (owner) => localFs.claimWriteIntent(db, LOCAL_CONFIG_STORE_NAME, owner), "synthetic-owner-" + index
         )));
         assert.equal(claims.filter(Boolean).length, 1, "two real IndexedDB connections cannot both claim the intent");
+        // Cross-tab union and selective acknowledgement must retain the other tab's exclusion.
+        await Promise.all([writer, contender].map((page, index) => page.evaluate(
+          (path) => localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, path),
+          "notes/cross-tab-" + index + ".md"
+        )));
+        const preserved = await writer.evaluate(
+          () => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions")
+        );
+        assert.deepEqual([...preserved].sort(), ["notes/cross-tab-0.md", "notes/cross-tab-1.md"]);
+        const acknowledged = await writer.evaluate(
+          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-0.md"])
+        );
+        assert.deepEqual(acknowledged, ["notes/cross-tab-1.md"]);
+        await contender.evaluate(
+          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-1.md"])
+        );
         const owner = "synthetic-owner-" + claims.indexOf(true);
         const blockedPage = claims[0] ? contender : writer;
         const guarded = await blockedPage.evaluate(async () => {

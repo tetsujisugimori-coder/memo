@@ -155,6 +155,39 @@
     });
   }
 
+
+  // Atomic read-modify-write preserves changes made in other browser tabs.
+  function updatePendingExclusions(db, storeName, { append = [], remove = [] } = {}) {
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      const request = store.get("pendingExclusions");
+      let next = [];
+      request.onsuccess = () => {
+        const previous = request.result?.value ?? [];
+        if (!Array.isArray(previous) || previous.some((item) => typeof item !== "string" || !item)) {
+          transaction.abort();
+          return;
+        }
+        const values = new Set(previous);
+        for (const path of remove) values.delete(path);
+        for (const path of append) {
+          if (typeof path !== "string" || !path) {
+            transaction.abort();
+            return;
+          }
+          values.add(path);
+        }
+        next = [...values];
+        if (next.length) store.put({ key: "pendingExclusions", value: next });
+        else store.delete("pendingExclusions");
+      };
+      transaction.oncomplete = () => resolve(next);
+      transaction.onerror = () => reject(transaction.error || new Error("Pending exclusion transaction failed"));
+      transaction.onabort = () => reject(transaction.error || new Error("Pending exclusion transaction aborted"));
+    });
+  }
+
   function updateWriteIntent(db, storeName, owner, acquire) {
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, "readwrite");
@@ -180,6 +213,8 @@
   const api = {
     claimWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, true),
     completeWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, false),
+    appendPendingExclusion: (db, storeName, path) => updatePendingExclusions(db, storeName, { append: [path] }),
+    removePendingExclusions: (db, storeName, paths) => updatePendingExclusions(db, storeName, { remove: paths }),
     deleteConfig, ensureWorkspaceLayout, getConfig, putConfig, queryPermission, readFile, readJson,
     readText, requestPermission, resolveWorkspaceRoot, scanMarkdownFiles, selectDirectory,
     supportStatus, writeFile, writeJson
