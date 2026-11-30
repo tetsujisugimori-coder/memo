@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Memo-Nexus 緊急JSONの安全な復元</title>
+  <style>
+    body { font: 16px/1.6 system-ui,sans-serif; max-width: 700px; padding: 24px; margin:auto; color:#202522; background:#fafbf9; }
+    button,input { font: inherit; } button { padding: 8px 16px; } pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .warning { border-left: 4px solid #aa6519; padding: 8px 12px; background:#fff7e9; }
+    :focus-visible { outline: 3px solid #2472a0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>緊急JSONの検証・不足分の復元</h1>
+    <p class="warning">復元は端末内のIndexedDBに限ります。既存IDは上書きせず、削除もしません。ローカル保存設定、フォルダ権限、ドラフトは自動復元しません。元JSONと既存バックアップを保管してください。</p>
+    <p>まずJSONを検証し、件数を確認します。既存メモがある状態で復元すると、同じIDのメモは変更されません。</p>
+    <label for="emergencyFile">緊急JSONファイル</label>
+    <input id="emergencyFile" type="file" accept=".json,application/json">
+    <pre id="restorePreview" role="status" aria-live="polite">ファイル未選択</pre>
+    <label><input id="restoreConfirm" type="checkbox" disabled> 既存のデータを消去・上書きせず、不足分のみ追加することを理解しました</label>
+    <p><button id="restoreRun" type="button" disabled>不足分を復元</button></p>
+    <p id="restoreStatus" role="status" aria-live="polite"></p>
+  </main>
+  <script src="emergency-json-restore.js?v=20261130-1"></script>
+  <script src="emergency-restore-ui.js?v=20261130-1"></script>
+</body>
+</html>

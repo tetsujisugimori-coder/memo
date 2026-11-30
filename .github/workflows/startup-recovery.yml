@@ -8,6 +8,10 @@ on:
       - style.css
       - startup-resilience.js
       - startup-resilience.test.cjs
+      - emergency-json-restore.js
+      - emergency-json-restore.test.cjs
+      - emergency-restore.html
+      - emergency-restore-ui.js
       - startup-recovery.e2e.cjs
       - startup-edge-native.e2e.cjs
       - local-save-state.js

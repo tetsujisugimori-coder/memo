@@ -272,6 +272,27 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.equal(backup.stores.notes.length, 673);
         assert.equal(backup.statuses["local-config"], "partial_directory_handle_excluded");
         assert.equal(backup.draftRaw, draftFixture, "emergency export preserves the draft present at export time");
+        // The standalone, explicitly confirmed restore must add a missing item
+        // without changing the 673 existing synthetic records.
+        const restorePage = await context.newPage();
+        await restorePage.goto(url + "emergency-restore.html");
+        const syntheticRestore = JSON.parse(JSON.stringify(backup));
+        syntheticRestore.stores.notes.push({
+          id: "synthetic-emergency-restored-only", title: "Synthetic restored", body: "READONLY IMPORT CHECK",
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), tags: []
+        });
+        await restorePage.locator("#emergencyFile").setInputFiles({
+          name: "synthetic-emergency.json", mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify(syntheticRestore))
+        });
+        await restorePage.getByText("形式検証OK").waitFor();
+        await restorePage.locator("#restoreConfirm").check();
+        await restorePage.locator("#restoreRun").click();
+        await restorePage.getByText(/復元完了：追加 1 件/).waitFor();
+        const preservedRecords = await recovery.evaluate(async () => startupResilience.readStore(db, "notes"));
+        assert.equal(preservedRecords.length, 674);
+        assert.equal(preservedRecords.find(n => n.id === "synthetic-emergency-restored-only").body, "READONLY IMPORT CHECK");
+        await restorePage.close();
         await recovery.close();
         process.stdout.write(engineName + ": synthetic baseline/permission/recovery/export checks passed\n");
       } finally {

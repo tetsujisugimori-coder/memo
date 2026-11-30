@@ -247,6 +247,12 @@
       }
     });
     container.append(exportButton, status);
+    const restoreLink = doc.createElement("a");
+    restoreLink.href = "emergency-restore.html";
+    restoreLink.target = "_blank";
+    restoreLink.rel = "noopener";
+    restoreLink.textContent = "緊急JSONを検証・復元（別画面、既存メモを上書きしません）";
+    container.appendChild(restoreLink);
     const diagnostic = doc.createElement("details");
     const diagTitle = doc.createElement("summary");
     diagTitle.textContent = "起動診断（本文・保存先パスは含みません）";
