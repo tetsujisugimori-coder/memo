@@ -3225,7 +3225,10 @@ async function applyLocalSaveMetadata(plans, options) {
       if (!metadata) return false;
       note.localCreatedAt = note.localCreatedAt || metadata.localCreatedAt;
       note.localSavedAt = metadata.localSavedAt;
-    }, (items) => updateNotesTransaction(items, { markLocalPending: false, preserveStoredCodexThread: true }), {
+    }, (items) => updateNotesTransaction(items, {
+      markLocalPending: false, preserveStoredCodexThread: true, localRequest: options.localRequest,
+      validateBeforePut: () => { if (!isCurrent()) throw localSaveMetadataStaleError(); }
+    }), {
       allowedChangedFields: ["localCreatedAt", "localSavedAt"],
       applyCommittedChangesWhenDirty: false,
       captureCurrentDraft: false,
@@ -3239,7 +3242,7 @@ async function applyLocalSaveMetadata(plans, options) {
       }
     });
   } catch (error) {
-    if (error?.code !== "LOCAL_SAVE_METADATA_STALE") throw error;
+    if (!["LOCAL_SAVE_METADATA_STALE", "local-target-changed"].includes(error?.code)) throw error;
     return { expectedRevisionsAfterMetadata, liveNotesById, results: [], stale: true };
   }
   results.forEach(({ request }) => {
@@ -3446,6 +3449,7 @@ async function performLocalWorkspaceSave(reason = "change") {
 
     const metadataResult = await applyLocalSaveMetadata(plans, {
       beforeMetadataTransaction: performLocalWorkspaceSave.beforeMetadataTransaction,
+      localRequest: request,
       isCurrent: () => localSaveRequestIsCurrent(request)
     });
     if (metadataResult.stale || !localSaveRequestIsCurrent(request)) return false;
@@ -3923,7 +3927,21 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
   );
   suppressLocalSaveQueue = true;
   try {
-    if (action === "new" || action === "restore") {
+    if (overwrite) {
+      const latest = noteForSave(draft.id);
+      if (!latest || normalizeNoteRevision(latest.revision) !== normalizeNoteRevision(overwrite.revision)
+          || latest.body !== overwrite.body || latest.title !== overwrite.title) {
+        throw new Error("対象メモが変更されました。再スキャンしてください。");
+      }
+      const results = await mutateNotesAtomically([draft.id], note => {
+        const revision = note.revision;
+        Object.assign(note, draft, { revision });
+      }, items => updateNotesTransaction(items, {
+        preserveStoredCodexThread: true, localRequest: request,
+        localCandidate: { path: candidate.path, attachments: attachmentResult.records }
+      }), { expectedRevisions: new Map([[latest.id, normalizeNoteRevision(latest.revision)]]) });
+      if (!results.length) return false;
+    } else {
       const saved = await writeLocalRestoreCandidate(request, candidate, draft, attachmentResult.records);
       if (!saved) return false;
       notes.unshift(saved);
@@ -3932,10 +3950,6 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
       invalidateTermRelationIndex();
       notifyMemoChanged(saved);
       markLocalWorkspacePending();
-    } else {
-      if (!localSaveRequestIsCurrent(request)) return false;
-      if (attachmentResult.records.length) await putAttachments(attachmentResult.records);
-      await persistIncomingNote(draft);
     }
   } finally {
     suppressLocalSaveQueue = false;
@@ -4270,20 +4284,27 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
   });
 }
 
-function updateNotesTransaction(items, { markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null } = {}) {
+function updateNotesTransaction(items, {
+  markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
+  localRequest = null, localCandidate = null
+} = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
     let validationError = null;
     const recoveries = new Map(), observed = new Map();
     let conflictDetected = false;
     let firstConflict = null;
-    const transaction = db.transaction([STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE], "readwrite");
+    const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE];
+    if (localRequest) stores.push(LOCAL_CONFIG_STORE_NAME);
+    const attachments = localCandidate?.attachments ?? [];
+    if (attachments.length) stores.push(ATTACHMENT_STORE_NAME);
+    const transaction = db.transaction(stores, "readwrite");
     const store = transaction.objectStore(STORE_NAME);
-    guardNoteWrites(transaction, items.map((note) => note.id), () => {
-      const abortWithValidationError = (error) => {
-        validationError = error;
-        try { transaction.abort(); } catch (_) {}
-      };
+    const abortWithValidationError = (error) => {
+      validationError = error;
+      try { transaction.abort(); } catch (_) {}
+    };
+    const write = () => guardNoteWrites(transaction, items.map((note) => note.id), () => {
       const prepareChecked = (note, stored) => {
         observed.set(note.id, stored);
         if (!noteConflictStore.matches(noteSaveBases.get(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
@@ -4309,7 +4330,20 @@ function updateNotesTransaction(items, { markLocalPending = true, preserveStored
             }
             return;
           }
+          if (localRequest && !localSaveRequestIsCurrent(localRequest)) throw localSaveMetadataStaleError();
           if (validateBeforePut) validateBeforePut();
+          if (attachments.length) {
+            const files = transaction.objectStore(ATTACHMENT_STORE_NAME);
+            for (const attachment of attachments) {
+              const lookup = files.get(attachment.id);
+              lookup.onsuccess = () => {
+                try {
+                  if (lookup.result && lookup.result.memoId !== attachment.memoId) throw new Error("添付の所有メモが変更されました");
+                  files.put(attachment);
+                } catch (error) { abortWithValidationError(error); }
+              };
+            }
+          }
           savedItems = preparedItems;
           savedItems.forEach((note) => store.put(note));
         } catch (error) {
@@ -4317,6 +4351,16 @@ function updateNotesTransaction(items, { markLocalPending = true, preserveStored
         }
       }, abortWithValidationError);
     }, TOMBSTONE_STORE_NAME);
+    if (localRequest) {
+      localFs.readTargetExclusions(transaction, LOCAL_CONFIG_STORE_NAME, localRequest.targetBinding, exclusions => {
+        if (!localSaveRequestIsCurrent(localRequest)) throw localSaveMetadataStaleError();
+        const candidatePath = localCandidate?.path;
+        if (candidatePath && (exclusions.pending.includes(candidatePath) || exclusions.committed.includes(candidatePath))) {
+          throw new Error("別のタブでこのMarkdownが除外されました。再スキャンしてください。");
+        }
+        write();
+      }, abortWithValidationError);
+    } else write();
     transaction.oncomplete = () => {
       if (conflictDetected) {
         const error = noteConflictStore.conflictError(firstConflict, recoveries.get(firstConflict.id), true);

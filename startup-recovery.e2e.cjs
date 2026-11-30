@@ -211,7 +211,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         const acknowledged = await writer.evaluate(
           () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-0.md"], localSaveTargetBinding)
         );
-        assert.deepEqual(acknowledged, ["notes/cross-tab-1.md"], localSaveTargetBinding);
+        assert.deepEqual(acknowledged, ["notes/cross-tab-1.md"]);
         await contender.evaluate(
           () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-1.md"], localSaveTargetBinding)
         );

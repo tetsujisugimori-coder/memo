@@ -61,8 +61,8 @@ async function fixture(t) {
   return { app, restore, context };
 }
 
-async function upload(restore, stores) {
-  await restore.locator("#emergencyFile").setInputFiles(file("synthetic.json", stores));
+async function upload(restore, stores, name = "synthetic.json") {
+  await restore.locator("#emergencyFile").setInputFiles(file(name, stores));
   await restore.getByText("形式検証OK").waitFor();
   await restore.locator("#restoreConfirm").check();
   await restore.locator("#restoreRun").click();
@@ -115,7 +115,7 @@ test("write exceptions and failed requests abort the whole IndexedDB transaction
   });
   for (const failing of ["throw-sync", "fail-request"]) {
     const early = "before-" + failing;
-    await upload(restore, { notes: [note(early), note(failing)] });
+    await upload(restore, { notes: [note(early), note(failing)] }, failing + ".json");
     await restore.getByText(/復元失敗/).waitFor();
     assert.equal(await exists(app, early), false);
     assert.equal(await exists(app, failing), false);
@@ -147,7 +147,6 @@ test("P2-03 consent stays linked to the chosen file", async t => {
 });
 
 test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
-  const { app, restore } = await fixture(t);
   const badReferences = [
     { collections: [{ id: "orphan-folder", parentId: "missing" }] },
     { notes: [note("bad-tag", { tags: ["missing"] })] },
@@ -156,10 +155,15 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
       blob: { __memoNexusBinary: "base64", data: "YQ==", mimeType: "image/png", size: 1 } }] }
   ];
   for (const [index, bad] of badReferences.entries()) {
-    const id = "control-" + index;
-    await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] });
-    await restore.getByText(baseline ? /復元完了/ : /復元失敗/).waitFor();
-    assert.equal(await exists(app, id), baseline);
+    await t.test("reference control " + index, async subtest => {
+      const { app, restore } = await fixture(subtest);
+      const id = "control-" + index;
+      await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json");
+      const status = restore.locator("#restoreStatus");
+      await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
+      assert.match(await status.textContent(), baseline ? /復元完了/ : /復元失敗/);
+      assert.equal(await exists(app, id), baseline);
+    });
   }
 });
 
@@ -241,7 +245,7 @@ async function assertFolderRestore(page, error) {
   if (baseline) {
     // The old path reaches the write boundary, then an unrelated missing-revision
     // exception can stop it. Keep that exception visible in the red control.
-    if (error) assert.match(error, /reading 'body'/);
+    if (error) assert.match(error, /reading 'body'|previous\.body/);
     assert.ok((await page.evaluate(() => window.fixtureWrites)).includes("Synthetic first.md"));
   } else {
     assert.equal(error, null);
@@ -335,4 +339,70 @@ test("P3-02 duplicate exclusion does not consume the next candidate", async t =>
     return localScanCandidates.map(candidate => candidate.path);
   });
   assert.deepEqual(remaining, baseline ? [] : ["second.md"]);
+});
+
+async function selectFolderB(page) {
+  await page.evaluate(async () => {
+    window.fixtureFolder = "B";
+    if (!await selectLocalSaveFolder()) throw new Error("synthetic switch failed");
+  });
+}
+
+async function storedNote(page, id) {
+  return page.evaluate(async noteId => (await getStoredNotes()).find(item => item.id === noteId), id);
+}
+
+test("an old folder save cannot commit note metadata after another tab switches", { skip: baseline }, async t => {
+  const { first, second } = await folderFixture(t);
+  const id = await first.evaluate(async () => {
+    const saved = await createNote("Synthetic save", "Old folder body");
+    localFs.ensureWorkspaceLayout = async handle => ({ root: handle });
+    localFs.writeFile = async () => {};
+    localFs.writeJson = async () => {};
+    performLocalWorkspaceSave.beforeMetadataTransaction = () => new Promise(resolve => { window.resumeOldWrite = resolve; });
+    window.oldSave = performLocalWorkspaceSave("synthetic old folder");
+    return saved.id;
+  });
+  await first.waitForFunction(() => typeof window.resumeOldWrite === "function");
+  const before = await storedNote(second, id);
+  await selectFolderB(second);
+  assert.equal(await first.evaluate(() => { window.resumeOldWrite(); return window.oldSave; }), false);
+  const after = await storedNote(second, id);
+  assert.equal(after.localSavedAt, before.localSavedAt);
+  assert.equal(after.revision, before.revision);
+});
+
+async function prepareLocalChoice(page, pause) {
+  return page.evaluate(async paused => {
+    const note = await createNote("Synthetic conflict", "original");
+    const name = "synthetic.md";
+    localSyncState.notes[note.id] = { fileName: name };
+    localScanCandidates = [{
+      name, path: "notes/" + name, parsed: { metadata: {}, body: "folder replacement", assetPaths: [] },
+      file: { lastModified: 1 }, classification: { type: "conflict", existing: note, currentLocalHash: "synthetic" }
+    }];
+    if (paused) {
+      const actual = candidateAttachments;
+      candidateAttachments = async (...args) => {
+        await new Promise(resolve => { window.resumeChoice = resolve; });
+        return actual(...args);
+      };
+    }
+    window.localChoice = applyLocalCandidate(0, "local").then(ok => ({ ok }), error => ({ code: error.code, message: error.message }));
+    return note.id;
+  }, pause);
+}
+
+test("manual local choice commits while current and rejects a switched old folder", { skip: baseline }, async t => {
+  const { first, second } = await folderFixture(t);
+  const normal = await prepareLocalChoice(first, false);
+  assert.deepEqual(await first.evaluate(() => window.localChoice), { ok: true });
+  assert.equal((await storedNote(second, normal)).body, "folder replacement");
+
+  const id = await prepareLocalChoice(first, true);
+  await first.waitForFunction(() => typeof window.resumeChoice === "function");
+  await selectFolderB(second);
+  const result = await first.evaluate(() => { window.resumeChoice(); return window.localChoice; });
+  assert.equal(result.code, "local-target-changed");
+  assert.equal((await storedNote(second, id)).body, "original");
 });

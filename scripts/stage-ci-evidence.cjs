@@ -46,13 +46,16 @@ function resolveExpected(expected, observed, issues) {
   return expected.map(name => name.replace(/^launcher\/run-\*\//, "launcher/" + commandRoot + "/")).sort();
 }
 
-function stage({ artifact, contract, workspace, destination, identity, producerState, issues = [] }) {
+function stage({ artifact, contract, workspace, destination, identity, producerState, outputPrepared = true, issues = [] }) {
   const source = path.join(workspace, contract.root);
   fs.mkdirSync(destination, { recursive: false });
   const files = new Map();
   try {
-    for (const directory of contract.directories ?? [""]) {
-      collect(path.join(source, directory), directory ? directory + "/" : "", files, issues);
+    if (!outputPrepared) issues.push("The output root was not cleared for this CI job");
+    else {
+      for (const directory of contract.directories ?? [""]) {
+        collect(path.join(source, directory), directory ? directory + "/" : "", files, issues);
+      }
     }
   } catch (error) { issues.push("Source traversal failed: " + error.code); }
   const observed = [...files.keys()].sort();
@@ -133,7 +136,7 @@ async function main(env) {
   const manifest = stage({
     artifact, contract, workspace, destination: path.join(base, artifact),
     identity: { target: { head, tree }, checkout, runId: env.GITHUB_RUN_ID, runAttempt: env.GITHUB_RUN_ATTEMPT, jobId: job, jobName: env.EVIDENCE_JOB_NAME },
-    producerState: env.EVIDENCE_PRODUCER_STATE, issues
+    producerState: env.EVIDENCE_PRODUCER_STATE, outputPrepared: env.EVIDENCE_OUTPUT_PREPARED === "true", issues
   });
   console.log("CI evidence " + artifact + ": " + manifest.completeness + " (" + manifest.generated.length + " files)");
   if (manifest.completeness !== "PASS") {

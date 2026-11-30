@@ -554,6 +554,10 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Clear table E2E screenshots
+        id: prepare-table-output
+        run: rm -rf "e2e-artifacts/table-file-import/${{ matrix.browser }}"
+
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -565,9 +569,6 @@ jobs:
 
       - name: Install Playwright browser
         run: npx playwright install --with-deps ${{ matrix.browser }}
-
-      - name: Clear table E2E screenshots
-        run: rm -rf "e2e-artifacts/table-file-import/${{ matrix.browser }}"
 
       - name: Run table block E2E
         env:
@@ -597,6 +598,7 @@ jobs:
         with:
           artifact: table-file-import-${{ matrix.browser }}
           job-name: "Table E2E (${{ matrix.browser }})"
+          output-prepared: ${{ steps.prepare-table-output.outcome == 'success' }}
           producer-state: ${{ job.status }}
           target-head: ${{ github.event.pull_request.head.sha || github.sha }}
           github-token: ${{ github.token }}

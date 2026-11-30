@@ -66,3 +66,13 @@ test("old output from multiple Windows launcher runs is not accepted", t => {
   assert.equal(result.generated.length, 2);
   assert.match(result.issues[0], /one launcher/);
 });
+
+test("tracked or uncleared outputs are not attributed to a failed job", t => {
+  const input = fixture(t, "failure");
+  input.outputPrepared = false;
+  fs.writeFileSync(path.join(input.source, "baseline.tap"), "past artifact on the checkout");
+  const result = stage(input);
+  assert.deepEqual(result.observed, []);
+  assert.deepEqual(result.generated, []);
+  assert.equal(result.completeness, "UNKNOWN");
+});

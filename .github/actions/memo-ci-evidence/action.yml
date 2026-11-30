@@ -7,6 +7,9 @@ inputs:
   job-name:
     required: true
     description: Exact job name reported by the Actions API
+  output-prepared:
+    default: "true"
+    description: Whether the producer root was safe for current-run collection
   producer-state:
     required: true
     description: Job state when the last producer step finished
@@ -23,6 +26,7 @@ runs:
       env:
         EVIDENCE_ARTIFACT: ${{ inputs.artifact }}
         EVIDENCE_JOB_NAME: ${{ inputs.job-name }}
+        EVIDENCE_OUTPUT_PREPARED: ${{ inputs.output-prepared }}
         EVIDENCE_PRODUCER_STATE: ${{ inputs.producer-state }}
         EVIDENCE_TARGET_HEAD: ${{ inputs.target-head }}
         EVIDENCE_JOB_TOKEN: ${{ inputs.github-token }}
