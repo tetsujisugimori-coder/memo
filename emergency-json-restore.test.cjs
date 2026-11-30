@@ -13,6 +13,12 @@ test("emergency JSON validates the version and candidate IDs", () => {
   assert.equal(plan.total, 2);
   assert.equal(plan.sourceCompleteness, "SOURCE_REPORTS_PARTIAL");
   assert.deepEqual(plan.groups.tags, []);
+  const deletion = backup();
+  deletion.statuses["note-tombstones"] = "collected";
+  deletion.stores["note-tombstones"] = [{ noteId: "n1", deletionId: "d1", deletedAt: "2026-11-30" }];
+  const safe = restore.parseBackup(deletion);
+  assert.deepEqual(safe.groups["note-tombstones"], [], "tombstones cannot silently block live notes");
+  assert.deepEqual(safe.manualOnlyStores, ["note-tombstones"]);
   const dup = backup();
   dup.stores.notes.push({ id: "n1", body: "other" });
   assert.throws(() => restore.parseBackup(dup), /重複/);

@@ -21,7 +21,8 @@
       const counts = Object.entries(plan.groups).map(([name, records]) => name + ": " + records.length).join("\n");
       preview.textContent = "形式検証OK。候補合計 " + plan.total + " 件\n" + counts
         + "\n元の完全性: " + plan.sourceCompleteness
-        + "\n自動復元の対象外: local-config / draft"
+        + "\n自動復元の対象外: local-config / draft / 削除履歴 / 競合記録"
+        + (plan.manualOnlyStores.length ? "\n元JSONに保持（手動確認のみ）: " + plan.manualOnlyStores.join(", ") : "")
         + (plan.skippedStores.length ? "\n未収集ストア: " + plan.skippedStores.join(", ") : "")
         + (plan.hasDraft ? "\nドラフトは元JSONに残します" : "");
       confirm.disabled = false;

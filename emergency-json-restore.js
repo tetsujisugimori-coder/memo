@@ -6,6 +6,10 @@
     notes: "id", collections: "id", tags: "id", attachments: "id",
     "note-tombstones": "noteId", "note-conflicts": "id"
   });
+  // Deletion markers can block writes to an otherwise healthy existing note.
+  // Review tombstones and conflict records manually rather than importing them
+  // into a live database as an apparently non-destructive operation.
+  const MANUAL_ONLY_STORES = new Set(["note-tombstones", "note-conflicts"]);
   const MAX_JSON_BYTES = 256 * 1024 * 1024;
   function parseBackup(source) {
     const backup = typeof source === "string" ? JSON.parse(source) : source;
@@ -34,8 +38,8 @@
         }
         seen.add(record[keyPath]);
       }
-      groups[name] = records;
-      total += records.length;
+      groups[name] = MANUAL_ONLY_STORES.has(name) ? [] : records;
+      if (!MANUAL_ONLY_STORES.has(name)) total += records.length;
     }
     if (!groups.notes.length && !groups.collections.length) {
       throw new Error("メモまたはコレクションの復元可能なデータがありません");
@@ -43,6 +47,7 @@
     return {
       groups, total, exportedAt: String(backup.exportedAt || ""),
       skippedStores: Object.keys(STORE_KEYS).filter(name => !["collected", "memory_snapshot_only"].includes(backup.statuses[name])),
+      manualOnlyStores: [...MANUAL_ONLY_STORES].filter(name => backup.statuses[name] === "collected" && backup.stores[name]?.length),
       hasDraft: typeof backup.draftRaw === "string" && backup.draftRaw.length > 0,
       sourceCompleteness: backup.complete === true ? "SOURCE_REPORTS_COMPLETE" : "SOURCE_REPORTS_PARTIAL"
     };
