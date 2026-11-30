@@ -284,6 +284,9 @@ function createHarness({
     async claimWriteIntent() { return true; },
     async completeWriteIntent() { return true; },
     async putConfig() {},
+    async getConfig(_db, _storeName, key) { return key === "pendingExclusions" ? [] : undefined; },
+    async appendPendingExclusion(_db, _storeName, path) { return [path]; },
+    async removePendingExclusions() { return []; },
     async deleteConfig() {}
   };
   const context = vm.createContext({
