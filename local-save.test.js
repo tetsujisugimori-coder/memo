@@ -189,6 +189,7 @@ function createLocalSaveTargetHarness(initialHandle = null) {
   return Function("initialHandle", "startupResilience", `
     "use strict";
     let localDirectoryHandle = initialHandle;
+    const localSaveTargetBinding = null;
     let localSaveTargetGeneration = 0;
     let localTargetOperationEpoch = 0;
     let localSavePermissionApprovedGeneration = -1;
@@ -281,10 +282,10 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   const postAcknowledgementIndex = saveFlow.indexOf("if (!localSaveRequestIsCurrent(request)) return false;", acknowledgedIndex);
   assert.ok(acknowledgedIndex >= 0 && acknowledgedIndex < postAcknowledgementIndex);
   assert.ok(postAcknowledgementIndex < saveFlow.indexOf("localSyncState = nextSync"));
-  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("localPendingExclusions = new Set(await localFs.getConfig"));
+  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("const remainingExclusions = await localFs.getTargetExclusions"));
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
   assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
-  assert.match(initializeFlow, /readConfig\("directoryHandle"\)/);
+  assert.match(initializeFlow, /localFs\.initializeLocalTarget\(db, LOCAL_CONFIG_STORE_NAME\)/);
   assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
@@ -1676,7 +1677,7 @@ test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落�
   assert.match(saveFlow, /buildPortableBackupFiles\([\s\S]*tagDefinitions: storedTags/);
   assert.match(restoreTagsFlow, /optionalLocalText\(root, "tags\.json"\)/);
   assert.match(restoreTagsFlow, /if \(!text\) return \{ restored: 0, total: 0, skipped: false \}/);
-  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal()") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
+  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal(request)") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
   assert.match(restoreFlow, /synchronizeRegisteredTagsForNotes\(\)/);
 });
 

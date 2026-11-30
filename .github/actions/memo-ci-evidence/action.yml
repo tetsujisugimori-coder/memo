@@ -1,0 +1,29 @@
+name: Stage Memo-Nexus CI evidence
+description: Hash the generated evidence and stage the exact upload bundle
+inputs:
+  artifact:
+    required: true
+    description: Evidence contract key and artifact name
+  job-name:
+    required: true
+    description: Exact job name reported by the Actions API
+  producer-state:
+    required: true
+    description: Job state when the last producer step finished
+  target-head:
+    required: true
+    description: PR head or workflow revision
+  github-token:
+    required: true
+    description: Read-only Actions token for the current attempt's numeric job ID
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EVIDENCE_ARTIFACT: ${{ inputs.artifact }}
+        EVIDENCE_JOB_NAME: ${{ inputs.job-name }}
+        EVIDENCE_PRODUCER_STATE: ${{ inputs.producer-state }}
+        EVIDENCE_TARGET_HEAD: ${{ inputs.target-head }}
+        EVIDENCE_JOB_TOKEN: ${{ inputs.github-token }}
+      run: node scripts/stage-ci-evidence.cjs

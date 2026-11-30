@@ -1145,6 +1145,7 @@ let suppressLocalSaveQueue = false;
 let localWorkspaceChangeVersion = 0;
 const localConflictResolutions = new Map();
 let localPendingExclusions = new Set();
+let localSaveTargetBinding = null;
 const localSaveQueue = createLocalSaveQueue((reason) => performLocalWorkspaceSave(reason), 420);
 const noteSaveFoundation = createNoteSaveFoundation({
   writeSnapshot: (snapshot, request) => isCodexThreadSaveRequest(request)
@@ -2935,12 +2936,13 @@ function localSupport() {
   return localFs.supportStatus(window);
 }
 
-async function localSaveTargetsMatch(left, right) {
+async function localSaveTargetsMatch(left, right, strict = false) {
   if (left === right) return true;
   if (!left || !right || typeof left.isSameEntry !== "function") return false;
   try {
     return await startupResilience.withDeadline(() => left.isSameEntry(right), startupResilience.LIMITS.targetMatch, "localSaveTargetsMatch");
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // UNKNOWN equality means treat target as changed, never reuse an old grant.
     return false;
   }
@@ -2964,6 +2966,7 @@ function createLocalSaveRequest(reason = "change") {
     reason,
     directoryHandle,
     directoryName: directoryHandle?.name || "",
+    targetBinding: localSaveTargetBinding,
     localSaveTargetGeneration,
     localSaveAttemptEpoch
   });
@@ -2972,6 +2975,7 @@ function createLocalSaveRequest(reason = "change") {
 function localSaveRequestIsCurrent(request) {
   return Boolean(request && localSaveConfigVerified && localSaveSettings.enabled && !startupRecoveryActive
     && request.directoryHandle === localDirectoryHandle
+    && request.targetBinding === localSaveTargetBinding
     && request.localSaveTargetGeneration === localSaveTargetGeneration
     && request.localSaveAttemptEpoch === localSaveAttemptEpoch
     && !localSaveOutcomeUnknown);
@@ -3016,15 +3020,20 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
   localSaveConfigVerified = false;
   const support = localSupport();
   const settings = await readConfig("settings");
-  const handle = await readConfig("directoryHandle");
-  const exclusions = await readConfig("pendingExclusions");
+  const { handle, binding } = await startupResilience.withDeadline(
+    () => localFs.initializeLocalTarget(db, LOCAL_CONFIG_STORE_NAME), startupResilience.LIMITS.localConfig, "localTargetConfig"
+  );
+  const exclusions = binding?.activeId ? await startupResilience.withDeadline(
+    () => localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, binding), startupResilience.LIMITS.localConfig, "localTargetExclusions"
+  ) : null;
   const storedState = await readConfig("state");
   const writeIntent = await readConfig("writeIntent");
   if (!current()) return false;
   await setLocalSaveTarget(handle, current);
   if (!current()) return false;
   localSaveSettings = { enabled: Boolean(settings?.enabled) };
-  localPendingExclusions = new Set(exclusions || []);
+  localSaveTargetBinding = binding;
+  localPendingExclusions = new Set(exclusions?.pending);
   localSaveState = createLocalSaveState({
     ...storedState, directoryName: localDirectoryHandle?.name || storedState?.directoryName || "",
     pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
@@ -3342,14 +3351,14 @@ async function performLocalWorkspaceSave(reason = "change") {
     // getAllNotes() may overlay live drafts, so clone exactly once at the local-save boundary.
     const storedNotes = (await getAllNotes()).map(cloneNoteSnapshot);
     if (!localSaveRequestIsCurrent(request)) return false;
+    // Check the shared target and snapshot exclusions before touching the folder.
+    const sharedExclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding);
+    if (!localSaveRequestIsCurrent(request)) return false;
     const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
     const storedSync = await localFs.readJson(layout.root, "sync-state.json", normalizeSyncState());
-    // Snapshot the shared set while this tab holds the write intent.
-    const sharedExclusions = await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions");
-    if (!localSaveRequestIsCurrent(request)) return false;
-    const acceptedExclusions = [...new Set([...(Array.isArray(sharedExclusions) ? sharedExclusions : []), ...localPendingExclusions])];
+    const acceptedExclusions = sharedExclusions.pending;
     const nextSync = normalizeSyncState(storedSync);
-    nextSync.excluded = [...new Set([...nextSync.excluded, ...acceptedExclusions])];
+    nextSync.excluded = [...new Set([...nextSync.excluded, ...sharedExclusions.committed, ...acceptedExclusions])];
     const storedCollections = await getAllCollections();
     const storedTags = await getAllTagDefinitions();
     const plans = [];
@@ -3440,15 +3449,17 @@ async function performLocalWorkspaceSave(reason = "change") {
       isCurrent: () => localSaveRequestIsCurrent(request)
     });
     if (metadataResult.stale || !localSaveRequestIsCurrent(request)) return false;
-    await localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, acceptedExclusions);
+    await localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, acceptedExclusions, request.targetBinding);
     if (!localSaveRequestIsCurrent(request)) return false;
     if (!await releaseIntent()) {
       if (localSaveRequestIsCurrent(request)) markWriteOutcomeUnknown();
       return false;
     }
     if (!localSaveRequestIsCurrent(request)) return false;
+    const remainingExclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding);
+    if (!localSaveRequestIsCurrent(request)) return false;
     localSyncState = nextSync;
-    localPendingExclusions = new Set(await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions") || []);
+    localPendingExclusions = new Set(remainingExclusions.pending);
     plans.forEach((plan) => {
       const resolution = resolvedConflicts.get(plan.note.id);
       if (resolution) deleteLocalConflictResolution(localConflictResolutions, plan.note.id, resolution);
@@ -3499,16 +3510,19 @@ async function selectLocalSaveFolder() {
       () => localFs.requestPermission(handle, "readwrite"), startupResilience.LIMITS.permission, "selectFolderRequest"
     ) !== "granted") throw new Error("保存先への読み書き権限が許可されませんでした");
     if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    const binding = await localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, handle,
+      (left, right) => localSaveTargetsMatch(left, right, true), () => selectionEpoch === localFolderSelectionEpoch);
     await setLocalSaveTarget(handle, () => selectionEpoch === localFolderSelectionEpoch);
     if (selectionEpoch !== localFolderSelectionEpoch || localDirectoryHandle !== handle) return false;
     localSavePermissionApprovedGeneration = localSaveTargetGeneration;
     localSyncState = normalizeSyncState();
     localScanCandidates = [];
     localConflictResolutions.clear();
-    localPendingExclusions.clear();
+    localSaveTargetBinding = binding;
+    const exclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, binding);
+    if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    localPendingExclusions = new Set(exclusions.pending);
     localSaveSettings = { enabled: true };
-    await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "directoryHandle", handle);
-    await localFs.deleteConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions");
     await persistLocalSaveSettings();
     setLocalSaveState("pending", { directoryName: handle.name, pendingChanges: true, requiresUserAction: false });
     localFolderStatus.textContent = "保存先を選択しました。「ローカルへ保存」を押すまでファイルは変更しません。";
@@ -3561,7 +3575,13 @@ async function disconnectLocalSaveFolder() {
   if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
   localSavePermissionApprovedGeneration = -1;
   ++localFolderInitEpoch;
-  ++localFolderSelectionEpoch;
+  const selectionEpoch = ++localFolderSelectionEpoch;
+  if (localSaveTargetBinding?.activeId) {
+    await localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, null, localSaveTargetsMatch,
+      () => selectionEpoch === localFolderSelectionEpoch, localSaveTargetBinding);
+  }
+  if (selectionEpoch !== localFolderSelectionEpoch) return false;
+  localSaveTargetBinding = null;
   localSaveSettings = { enabled: false };
   await setLocalSaveTarget(null);
   localSyncState = normalizeSyncState();
@@ -3569,8 +3589,6 @@ async function disconnectLocalSaveFolder() {
   localConflictResolutions.clear();
   localPendingExclusions.clear();
   await persistLocalSaveSettings();
-  await localFs.deleteConfig(db, LOCAL_CONFIG_STORE_NAME, "directoryHandle");
-  await localFs.deleteConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions");
   setLocalSaveState("unconfigured", { directoryName: "", pendingChanges: false, errorCode: "", errorMessage: "", requiresUserAction: false });
   renderLocalScanResults();
 }
@@ -3629,10 +3647,11 @@ function localMimeType(fileName, fallback = "") {
   return fallback || ({ jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp", gif: "image/gif", pdf: "application/pdf" })[extension] || "application/octet-stream";
 }
 
-async function scanExternalLocalMarkdown({ automatic = false, throwOnError = false } = {}) {
+async function scanExternalLocalMarkdown({
+  automatic = false, throwOnError = false, request = createLocalSaveRequest("scan")
+} = {}) {
   const emptyAnalysis = { candidates: [], appAheadNoteIds: [], needsLocalSave: false };
-  if (!localDirectoryHandle) return emptyAnalysis;
-  const request = createLocalSaveRequest("scan");
+  if (!request.directoryHandle) return emptyAnalysis;
   let permission;
   try {
     permission = await startupResilience.withDeadline(
@@ -3655,24 +3674,29 @@ async function scanExternalLocalMarkdown({ automatic = false, throwOnError = fal
     return emptyAnalysis;
   }
   try {
-    const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false).catch((error) => {
+    const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false).catch((error) => {
       if (error?.name === "NotFoundError") return null;
       throw error;
     });
-    localSyncState = root
+    const syncState = root
       ? normalizeSyncState(await localFs.readJson(root, "sync-state.json", normalizeSyncState()))
       : normalizeSyncState();
-    localSyncState.excluded = [...new Set([...localSyncState.excluded, ...localPendingExclusions])];
-    const files = await localFs.scanMarkdownFiles(localDirectoryHandle);
+    const shared = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding);
+    if (!localSaveRequestIsCurrent(request)) return emptyAnalysis;
+    syncState.excluded = [...new Set([...syncState.excluded, ...shared.pending, ...shared.committed])];
+    const files = await localFs.scanMarkdownFiles(request.directoryHandle);
     const analysis = await buildLocalScanAnalysis({
       files,
-      syncState: localSyncState,
+      syncState,
       notes,
       parseNote: parseLocalNote,
       serializeNote: serializeLocalNote,
       getAttachmentsForNote: getAttachmentsForMemo,
       resolvedConflicts: localConflictResolutions
     });
+    if (!localSaveRequestIsCurrent(request)) return emptyAnalysis;
+    localSyncState = syncState;
+    localPendingExclusions = new Set(shared.pending);
     analysis.invalidatedResolutionNoteIds.forEach((noteId) => deleteLocalConflictResolution(localConflictResolutions, noteId));
     localScanCandidates = analysis.candidates;
     await reconcileLocalScanCandidates({
@@ -3740,14 +3764,15 @@ async function saveLocalWorkspaceNow(reason = "manual") {
   return outcome.saved;
 }
 
-async function candidateAttachments(candidate, memoId) {
-  const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
+async function candidateAttachments(candidate, memoId, directoryHandle = localDirectoryHandle) {
+  const { assets: syncAssets } = localSyncState;
+  const root = await localFs.resolveWorkspaceRoot(directoryHandle, false);
   const assets = [];
   const records = [];
-  const occupiedIds = new Set(Object.keys(localSyncState.assets));
+  const occupiedIds = new Set(Object.keys(syncAssets));
   for (const relativePath of candidate.parsed.assetPaths) {
     const fileName = relativePath.split("/").pop();
-    const known = Object.entries(localSyncState.assets).find(([, value]) => value.fileName === fileName);
+    const known = Object.entries(syncAssets).find(([, value]) => value.fileName === fileName);
     const knownId = known?.[0] || "";
     const existingAttachment = knownId ? await getAttachmentRecord(knownId) : null;
     const id = resolveImportedAttachmentId({
@@ -3813,7 +3838,46 @@ function canResolveLocalConflictInPlace(candidate) {
   }));
 }
 
-async function applyLocalCandidate(index, action) {
+function withLocalRestoreTransaction(request, stores, work) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([LOCAL_CONFIG_STORE_NAME, ...stores], "readwrite");
+    let failure, result;
+    const abort = error => { failure = error; transaction.abort(); };
+    const read = (operation, callback) => {
+      operation.onsuccess = () => {
+        try { callback(operation.result); } catch (error) { abort(error); }
+      };
+    };
+    transaction.oncomplete = () => resolve(result);
+    transaction.onabort = () => reject(failure || noteTransactionError(transaction));
+    localFs.readTargetExclusions(transaction, LOCAL_CONFIG_STORE_NAME, request.targetBinding, exclusions => {
+      if (!localSaveRequestIsCurrent(request)) return;
+      work(transaction, exclusions, read, value => { result = value; });
+    }, abort);
+  });
+}
+
+function writeLocalRestoreCandidate(request, candidate, note, attachments) {
+  return withLocalRestoreTransaction(request, [STORE_NAME, TOMBSTONE_STORE_NAME, ATTACHMENT_STORE_NAME],
+    (transaction, exclusions, read, finish) => {
+      if (exclusions.pending.includes(candidate.path) || exclusions.committed.includes(candidate.path)) return;
+      const notesStore = transaction.objectStore(STORE_NAME);
+      const files = transaction.objectStore(ATTACHMENT_STORE_NAME);
+      const deleted = transaction.objectStore(TOMBSTONE_STORE_NAME);
+      read(deleted.get(note.id), tombstone => {
+        if (tombstone) return;
+        read(notesStore.get(note.id), stored => {
+          if (stored || !localSaveRequestIsCurrent(request)) return;
+          const saved = withNormalizedMemoTags({ ...note, revision: 1 });
+          notesStore.add(saved);
+          for (const attachment of attachments) files.add(attachment);
+          finish(saved);
+        });
+      });
+    });
+}
+
+async function applyLocalCandidate(index, action, request = createLocalSaveRequest("apply-candidate")) {
   const candidate = localScanCandidates[index];
   if (!candidate) return;
   if (action === "hold") {
@@ -3821,13 +3885,21 @@ async function applyLocalCandidate(index, action) {
     return;
   }
   if (action === "exclude") {
-    // A stale tab must not replace exclusions added by another tab.
-    const persistedExclusions = await localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, candidate.path);
-    localPendingExclusions = new Set(persistedExclusions);
-    localSyncState.excluded = [...new Set([...localSyncState.excluded, ...persistedExclusions])];
-    localScanCandidates.splice(index, 1);
-    await reconcileLocalScanCandidates({ markPendingChanges: true });
-    return;
+    if (candidate.exclusionPending) return false;
+    candidate.exclusionPending = true;
+    try {
+      if (!localSaveRequestIsCurrent(request)) return false;
+      const persistedExclusions = await localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, candidate.path, request.targetBinding);
+      if (!localSaveRequestIsCurrent(request)) return false;
+      localPendingExclusions = new Set(persistedExclusions);
+      localSyncState.excluded = [...new Set([...localSyncState.excluded, candidate.path, ...persistedExclusions])];
+      const position = localScanCandidates.indexOf(candidate);
+      if (position >= 0) localScanCandidates.splice(position, 1);
+      await reconcileLocalScanCandidates({ markPendingChanges: true });
+      return true;
+    } finally {
+      candidate.exclusionPending = false;
+    }
   }
   if (["app", "local", "separate"].includes(action) && candidate.classification.type === "conflict" && !canResolveLocalConflictInPlace(candidate)) {
     setLocalSaveState("conflict", { directoryName: localDirectoryHandle?.name || "", errorCode: "unsafe-conflict-path", errorMessage: "このMarkdownは通常のnotes/保存先ではありません。元ファイルを残したまま上書き済みと誤認しないよう、除外または保留を選んでください。", requiresUserAction: true });
@@ -3844,15 +3916,27 @@ async function applyLocalCandidate(index, action) {
   const overwrite = action === "local" ? candidate.classification.existing : null;
   const preserveId = action === "restore" || Boolean(overwrite);
   const draft = noteFromLocalCandidate(candidate, { preserveId, overwrite });
-  const attachmentResult = await candidateAttachments(candidate, draft.id);
+  const attachmentResult = await candidateAttachments(candidate, draft.id, request.directoryHandle);
   draft.body = remapImportedAttachmentReferences(
     restoreAttachmentReferences(candidate.parsed.body, attachmentResult.assets),
     attachmentResult.assets
   );
   suppressLocalSaveQueue = true;
   try {
-    if (attachmentResult.records.length) await putAttachments(attachmentResult.records);
-    await persistIncomingNote(draft);
+    if (action === "new" || action === "restore") {
+      const saved = await writeLocalRestoreCandidate(request, candidate, draft, attachmentResult.records);
+      if (!saved) return false;
+      notes.unshift(saved);
+      registerNoteSaveState(saved);
+      noteSaveBases.set(saved.id, cloneNoteSnapshot(saved));
+      invalidateTermRelationIndex();
+      notifyMemoChanged(saved);
+      markLocalWorkspacePending();
+    } else {
+      if (!localSaveRequestIsCurrent(request)) return false;
+      if (attachmentResult.records.length) await putAttachments(attachmentResult.records);
+      await persistIncomingNote(draft);
+    }
   } finally {
     suppressLocalSaveQueue = false;
   }
@@ -3863,12 +3947,14 @@ async function applyLocalCandidate(index, action) {
   if (action === "separate" && candidate.classification.type === "conflict") {
     rememberLocalConflictResolution(candidate, candidate.classification.existing?.id, action);
   }
-  localScanCandidates.splice(index, 1);
+  const position = localScanCandidates.indexOf(candidate);
+  if (position >= 0) localScanCandidates.splice(position, 1);
   await reconcileLocalScanCandidates({ markPendingChanges: true });
+  return true;
 }
 
-async function restoreCollectionsFromLocal() {
-  const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
+async function restoreCollectionsFromLocal(request) {
+  const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false);
   const text = await optionalLocalText(root, "collections.json");
   if (!text) return 0;
   const imported = parseCollections(text);
@@ -3877,12 +3963,25 @@ async function restoreCollectionsFromLocal() {
   if (!additions.length) return 0;
   suppressLocalSaveQueue = true;
   try {
-    for (const collection of additions) await putCollection(collection);
+    const restored = await withLocalRestoreTransaction(request, [COLLECTION_STORE_NAME], (transaction, _excluded, read, finish) => {
+      const store = transaction.objectStore(COLLECTION_STORE_NAME);
+      let count = 0;
+      for (const collection of additions) {
+        read(store.get(collection.id), existing => {
+          if (!existing) {
+            store.add(collection);
+            count++;
+          }
+          finish(count);
+        });
+      }
+    });
+    collections = await getAllCollections();
+    if (restored) markLocalWorkspacePending();
+    return restored ?? 0;
   } finally {
     suppressLocalSaveQueue = false;
   }
-  collections = await getAllCollections();
-  return additions.length;
 }
 
 function tagDefinitionChanged(existing, incoming) {
@@ -3893,8 +3992,8 @@ function tagDefinitionChanged(existing, incoming) {
     || existing.updatedAt !== incoming.updatedAt;
 }
 
-async function restoreTagsFromLocal() {
-  const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
+async function restoreTagsFromLocal(request) {
+  const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false);
   const text = await optionalLocalText(root, "tags.json");
   if (!text) return { restored: 0, total: 0, skipped: false };
   let source;
@@ -3906,13 +4005,20 @@ async function restoreTagsFromLocal() {
     return { restored: 0, total: 0, skipped: true };
   }
   const imported = normalizeTagDefinitions(source);
-  const existing = await getAllTagDefinitions();
-  const existingById = new Map(existing.map((definition) => [definition.id, definition]));
-  const merged = mergeTagDefinitions(existing, imported);
-  const updates = merged.filter((definition) => tagDefinitionChanged(existingById.get(definition.id), definition));
-  if (updates.length) await putTagDefinitions(updates);
-  registeredTags = merged;
-  return { restored: updates.length, total: imported.length, skipped: false };
+  const restored = await withLocalRestoreTransaction(request, [TAG_STORE_NAME], (transaction, _excluded, read, finish) => {
+    const store = transaction.objectStore(TAG_STORE_NAME);
+    read(store.getAll(), current => {
+      const existing = normalizeTagDefinitions(current);
+      const existingById = new Map(existing.map(definition => [definition.id, definition]));
+      const merged = mergeTagDefinitions(existing, imported);
+      const updates = merged.filter(definition => tagDefinitionChanged(existingById.get(definition.id), definition));
+      for (const definition of updates) store.put(definition);
+      finish(updates.length);
+    });
+  });
+  registeredTags = await getAllTagDefinitions();
+  if (restored) markLocalWorkspacePending();
+  return { restored: restored ?? 0, total: imported.length, skipped: false };
 }
 
 async function restoreFromLocalFolder() {
@@ -3937,16 +4043,14 @@ async function restoreFromLocalFolder() {
     setLocalSaveState("permission-required", { errorCode: "permission", errorMessage: "再接続して読み取り権限を許可してください。" });
     return;
   }
-  const restoredTags = await restoreTagsFromLocal();
-  const restoredCollections = await restoreCollectionsFromLocal();
-  await scanExternalLocalMarkdown({ automatic: true });
-  const candidates = [...localScanCandidates];
+  const restoredTags = await restoreTagsFromLocal(request);
+  const restoredCollections = await restoreCollectionsFromLocal(request);
+  const { candidates } = await scanExternalLocalMarkdown({ automatic: true, throwOnError: true, request });
   let restoredNotes = 0;
   for (const candidate of candidates) {
     if (!["restore", "new"].includes(candidate.classification.type)) continue;
     const index = localScanCandidates.indexOf(candidate);
-    await applyLocalCandidate(index, candidate.classification.type === "restore" ? "restore" : "new");
-    restoredNotes += 1;
+    if (await applyLocalCandidate(index, candidate.classification.type, request)) restoredNotes += 1;
   }
   notes = await getAllNotes();
   const supplementedTags = await synchronizeRegisteredTagsForNotes();

@@ -284,7 +284,8 @@ function createHarness({
     async claimWriteIntent() { return true; },
     async completeWriteIntent() { return true; },
     async putConfig() {},
-    async getConfig(_db, _storeName, key) { return key === "pendingExclusions" ? [] : undefined; },
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [], committed: [] }; },
     async appendPendingExclusion(_db, _storeName, path) { return [path]; },
     async removePendingExclusions() { return []; },
     async deleteConfig() {}
@@ -417,6 +418,7 @@ function createHarness({
     let lastDiscovery = "";
     let localSaveSettings = { enabled: true };
     let localDirectoryHandle = localFs;
+    const localSaveTargetBinding = null;
     let localSaveTargetGeneration = 0;
     let localTargetOperationEpoch = 0;
     let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
@@ -859,10 +861,8 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
       return true;
     },
     async putConfig() {},
-    async getConfig(_db, _store, key) {
-      if (key === "pendingExclusions") return [...pendingExclusions];
-      return undefined;
-    },
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [...pendingExclusions], committed: [] }; },
     async appendPendingExclusion(_db, _store, path) {
       pendingExclusions = [...new Set([...pendingExclusions, path])];
       return [...pendingExclusions];

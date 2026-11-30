@@ -6,10 +6,20 @@
   const run = document.getElementById("restoreRun");
   const status = document.getElementById("restoreStatus");
   const restore = globalThis.MemoNexusEmergencyRestore;
-  let plan = null;
+  let selection = null;
+  let confirmed = null;
+  let generation = 0;
+  let restoring = false;
+  const isCurrent = (version, file) => generation === version && fileInput.files?.[0] === file;
+  function updateRun() {
+    run.disabled = restoring || !selection || confirmed !== selection || !confirm.checked;
+  }
   fileInput.addEventListener("change", async () => {
-    plan = null;
-    run.disabled = true;
+    if (restoring) return;
+    const version = ++generation;
+    selection = null;
+    confirmed = null;
+    updateRun();
     confirm.checked = false;
     confirm.disabled = true;
     status.textContent = "";
@@ -17,7 +27,11 @@
     if (!file) { preview.textContent = "ファイル未選択"; return; }
     try {
       if (file.size > restore.MAX_JSON_BYTES) throw new Error("JSONファイルが256MiBの安全上限を超えています");
-      plan = restore.parseBackup(await file.text());
+      preview.textContent = "選択したファイルを検証中です";
+      const source = await file.text();
+      if (!isCurrent(version, file)) return;
+      const plan = restore.parseBackup(source);
+      selection = { version, file, plan };
       const counts = Object.entries(plan.groups).map(([name, records]) => name + ": " + records.length).join("\n");
       preview.textContent = "形式検証OK。候補合計 " + plan.total + " 件\n" + counts
         + "\n元の完全性: " + plan.sourceCompleteness
@@ -27,25 +41,35 @@
         + (plan.hasDraft ? "\nドラフトは元JSONに残します" : "");
       confirm.disabled = false;
     } catch (error) {
-      preview.textContent = "検証失敗: " + String(error.message || error);
+      if (isCurrent(version, file)) preview.textContent = "検証失敗: " + String(error.message || error);
     }
   });
-  confirm.addEventListener("change", () => { run.disabled = !confirm.checked || !plan; });
+  confirm.addEventListener("change", () => {
+    confirmed = confirm.checked && selection && isCurrent(selection.version, selection.file) ? selection : null;
+    updateRun();
+  });
   run.addEventListener("click", async () => {
-    if (!plan || !confirm.checked) return;
-    run.disabled = true;
+    if (restoring || !confirmed || confirmed !== selection || !confirm.checked
+        || !isCurrent(confirmed.version, confirmed.file)) return;
+    const { plan } = confirmed;
+    restoring = true;
+    confirmed = null;
+    confirm.checked = false;
+    updateRun();
     confirm.disabled = true;
     fileInput.disabled = true;
     status.textContent = "端末内の既存データと照合し、追加分を保存中です。";
     try {
       const result = await restore.restoreMissingOnly(plan, indexedDB);
       status.textContent = "復元完了：追加 " + result.added + " 件、既存IDを維持 " + result.existing
-        + " 件。既存データの変更・削除は行っていません。ブラウザを再読み込みする前に件数を確認してください。";
+        + " 件、完全削除済みを除外 " + result.deleted + " 件。既存データの変更・削除は行っていません。ブラウザを再読み込みする前に件数を確認してください。";
     } catch (error) {
       status.textContent = "復元失敗（既存データは削除しません）: " + String(error.message || error);
     } finally {
+      restoring = false;
       fileInput.disabled = false;
       confirm.disabled = false;
+      updateRun();
     }
   });
 })();

@@ -13,6 +13,11 @@ const fixture = [
   "const originalGetConfig = fsAdapter.getConfig;",
   "const syntheticHandle = { name: 'fixture-only', kind: 'directory', isSameEntry: async (other) => other === syntheticHandle };",
   "fsAdapter.getConfig = (db, store, key) => window.__permissionFixture === 'config-stall' && key === 'state' ? new Promise(() => {}) : key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
+  "fsAdapter.initializeLocalTarget = async (db, store) => {",
+  "  const bound = await originalGetConfig(db, store, 'directoryTargets');",
+  "  const binding = bound || await fsAdapter.selectLocalTarget(db, store, {name: 'fixture-only', kind: 'directory'}, async () => true, () => true);",
+  "  return {handle: syntheticHandle, binding};",
+  "};",
   "fsAdapter.supportStatus = () => ({ supported: true, reason: '' });",
   "fsAdapter.queryPermission = () => new Promise((resolve, reject) => {",
   "  const mode = window.__permissionFixture || 'never';",
@@ -196,19 +201,19 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.equal(claims.filter(Boolean).length, 1, "two real IndexedDB connections cannot both claim the intent");
         // Cross-tab union and selective acknowledgement must retain the other tab's exclusion.
         await Promise.all([writer, contender].map((page, index) => page.evaluate(
-          (path) => localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, path),
+          (path) => localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, path, localSaveTargetBinding),
           "notes/cross-tab-" + index + ".md"
         )));
         const preserved = await writer.evaluate(
-          () => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions")
+          async () => (await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, localSaveTargetBinding)).pending
         );
         assert.deepEqual([...preserved].sort(), ["notes/cross-tab-0.md", "notes/cross-tab-1.md"]);
         const acknowledged = await writer.evaluate(
-          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-0.md"])
+          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-0.md"], localSaveTargetBinding)
         );
-        assert.deepEqual(acknowledged, ["notes/cross-tab-1.md"]);
+        assert.deepEqual(acknowledged, ["notes/cross-tab-1.md"], localSaveTargetBinding);
         await contender.evaluate(
-          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-1.md"])
+          () => localFs.removePendingExclusions(db, LOCAL_CONFIG_STORE_NAME, ["notes/cross-tab-1.md"], localSaveTargetBinding)
         );
         const owner = "synthetic-owner-" + claims.indexOf(true);
         const blockedPage = claims[0] ? contender : writer;
