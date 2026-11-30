@@ -16,6 +16,6 @@ test("fixed report stage forwards a nonzero exit code", t => {
   assert.equal(receipt.status, "FAIL");
 });
 test("CI fixed report pipeline must propagate the tested command's failure", () => {
-  const workflow = fs.readFileSync(path.resolve(__dirname, "../.github/workflows/ci.yml"), "utf8");
+  const workflow = fs.readFileSync(path.resolve(__dirname, "../.github/workflows/ci.yml"), "utf8").replace(/\r\n/g, "\n");
   assert.match(workflow, /- name: Verify fixed samples\n\s+shell: bash[\s\S]*?run: \|\n\s+set -o pipefail\n[\s\S]*?npm run test:e2e:report-fixed 2>&1 \| tee/);
 });
