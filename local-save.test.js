@@ -277,11 +277,11 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.ok(preBatchCurrentIndex < metadataFlow.indexOf("mutateNotesAtomically"));
   assert.match(metadataFlow, /validateBeforeWrite:\s*\(\)\s*=>\s*\{\s*if \(!isCurrent\(\)\) throw localSaveMetadataStaleError\(\)/);
   assert.match(app, /createRequests:\s*\(\)\s*=>\s*requests,\s*validateBeforeWrite,\s*writeSnapshots:/);
-  const deleteConfigIndex = saveFlow.indexOf("await localFs.deleteConfig");
-  const postDeleteCurrentIndex = saveFlow.indexOf("if (!localSaveRequestIsCurrent(request)) return false;", deleteConfigIndex);
-  assert.ok(deleteConfigIndex < postDeleteCurrentIndex);
-  assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localSyncState = nextSync"));
-  assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localPendingExclusions.clear()"));
+  const acknowledgedIndex = saveFlow.indexOf("await localFs.removePendingExclusions");
+  const postAcknowledgementIndex = saveFlow.indexOf("if (!localSaveRequestIsCurrent(request)) return false;", acknowledgedIndex);
+  assert.ok(acknowledgedIndex >= 0 && acknowledgedIndex < postAcknowledgementIndex);
+  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("localSyncState = nextSync"));
+  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("localPendingExclusions = new Set(await localFs.getConfig"));
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
   assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(initializeFlow, /readConfig\("directoryHandle"\)/);

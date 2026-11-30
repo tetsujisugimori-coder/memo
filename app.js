@@ -12898,6 +12898,9 @@ async function readTableFileImport() {
       setTableFileImportStatus("読み込み中に本文または選択範囲が変更されたため、読込を中止しました。", true);
       return;
     }
+    // Restore the exact range captured before the native chooser.
+    // This keeps the strict paste confirmation contract intact after focus drift.
+    editor.setSelectionRange(context.selectionStart, context.selectionEnd);
     openTablePasteDialog({
       format: "file-" + format.extension,
       formatLabel: format.formatLabel,
@@ -13025,10 +13028,8 @@ function pendingTablePasteIsCurrent(pending) {
     && currentId === pending.noteId
     && !noteConflictEditingBlocked(pending.noteId)
     && editor.value === pending.editorValue
-    // File imports use the range captured before opening the native picker.
-    // Other paste operations still require the current selection.
-    && (pending.fileImport || (editor.selectionStart === pending.selectionStart
-      && editor.selectionEnd === pending.selectionEnd))
+    && editor.selectionStart === pending.selectionStart
+    && editor.selectionEnd === pending.selectionEnd
     && currentNote()
     && !currentNote().deletedAt;
 }

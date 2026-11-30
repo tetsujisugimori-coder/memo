@@ -275,7 +275,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         // The standalone, explicitly confirmed restore must add a missing item
         // without changing the 673 existing synthetic records.
         const restorePage = await context.newPage();
-        await restorePage.goto(url + "emergency-restore.html");
+        await restorePage.goto(new URL("emergency-restore.html", url).href);
         const syntheticRestore = JSON.parse(JSON.stringify(backup));
         syntheticRestore.stores.notes.push({
           id: "synthetic-emergency-restored-only", title: "Synthetic restored", body: "READONLY IMPORT CHECK",

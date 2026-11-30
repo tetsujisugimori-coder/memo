@@ -822,6 +822,7 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
   const files = new Map();
   const jsonFiles = new Map();
   let writeIntent;
+  let pendingExclusions = [];
   return {
     name: "mock-local-folder",
     files,
@@ -855,6 +856,19 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
       return true;
     },
     async putConfig() {},
+    async getConfig(_db, _store, key) {
+      if (key === "pendingExclusions") return [...pendingExclusions];
+      return undefined;
+    },
+    async appendPendingExclusion(_db, _store, path) {
+      pendingExclusions = [...new Set([...pendingExclusions, path])];
+      return [...pendingExclusions];
+    },
+    async removePendingExclusions(db, store, paths) {
+      await beforeDeleteConfig(db, store, "pendingExclusions");
+      pendingExclusions = pendingExclusions.filter(path => !paths.includes(path));
+      return [...pendingExclusions];
+    },
     async deleteConfig(...args) { await beforeDeleteConfig(...args); }
   };
 }
