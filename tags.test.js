@@ -247,5 +247,8 @@ test("タグ定義変更はローカル要保存となり、バックアップ�
   assert.match(readFunctionSource("applyPortableBackupTransaction"), /TAG_STORE_NAME/);
   assert.doesNotMatch(readFunctionSource("performLocalWorkspaceSave"), /putTagDefinitions|synchronizeRegisteredTagsForNotes/);
   const startup = readFunctionSource("init");
-  assert.ok(startup.indexOf("initializeLocalFolderSaving()") < startup.indexOf("synchronizeRegisteredTagsForNotes()"));
+  const tagSyncIndex = startup.indexOf("synchronizeRegisteredTagsForNotes({ signal })");
+  const renderIndex = startup.indexOf("renderAll()");
+  const optionalSaveIndex = startup.indexOf("startLocalFolderInitialization()");
+  assert.ok(tagSyncIndex >= 0 && tagSyncIndex < renderIndex && renderIndex < optionalSaveIndex);
 });

@@ -281,6 +281,13 @@ function createHarness({
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async writeFile() {},
     async writeJson() {},
+    async claimWriteIntent() { return true; },
+    async completeWriteIntent() { return true; },
+    async putConfig() {},
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [], committed: [] }; },
+    async appendPendingExclusion(_db, _storeName, path) { return [path]; },
+    async removePendingExclusions() { return []; },
     async deleteConfig() {}
   };
   const context = vm.createContext({
@@ -289,6 +296,7 @@ function createHarness({
     memoLinkRenameNotifications,
     memoLinkRenameRepairWrites,
     createDraftMirrorScheduler,
+    startupResilience: require("./startup-resilience.js"),
     removeDuplicateFigureIds: (...args) => { figureNormalizationCalls += 1; return removeDuplicateFigureIds(...args); },
     figureNormalizationCallsForHarness: () => figureNormalizationCalls,
     createNoteSaveFoundation,
@@ -410,12 +418,19 @@ function createHarness({
     let lastDiscovery = "";
     let localSaveSettings = { enabled: true };
     let localDirectoryHandle = localFs;
+    const localSaveTargetBinding = null;
     let localSaveTargetGeneration = 0;
+    let localTargetOperationEpoch = 0;
+    let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
+    let localSaveAttemptEpoch = 0;
+    let localSaveOutcomeUnknown = false;
+    let localSaveConfigVerified = true;
+    let startupRecoveryActive = false;
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
     const localConflictResolutions = new Map();
-    const localPendingExclusions = new Set();
+    let localPendingExclusions = new Set();
     const localSaveStatusHistory = [];
     const db = {};
     const LOCAL_CONFIG_STORE_NAME = "localConfig";
@@ -636,6 +651,8 @@ function createHarness({
       },
       async switchLocalSaveTarget(handle) {
         await setLocalSaveTarget(handle);
+        // Synthetic test grants only the newly selected fixture handle.
+        localSavePermissionApprovedGeneration = localSaveTargetGeneration;
         setLocalSaveState(handle ? "pending" : "unconfigured", {
           directoryName: handle?.name || "",
           pendingChanges: Boolean(handle),
@@ -806,9 +823,11 @@ function countingLiveNoteIndexFactory(harness, counters) {
   };
 }
 
-function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {} } = {}) {
+function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {}, beforeClaimWriteIntent = async () => {} } = {}) {
   const files = new Map();
   const jsonFiles = new Map();
+  let writeIntent;
+  let pendingExclusions = [];
   return {
     name: "mock-local-folder",
     files,
@@ -829,6 +848,29 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
     async writeJson(_root, path, value) {
       await beforeWriteJson(path, value);
       jsonFiles.set(path, structuredClone(value));
+    },
+    async claimWriteIntent(_db, _storeName, owner) {
+      await beforeClaimWriteIntent();
+      if (writeIntent) return false;
+      writeIntent = owner;
+      return true;
+    },
+    async completeWriteIntent(_db, _storeName, owner) {
+      if (writeIntent !== owner) return false;
+      writeIntent = undefined;
+      return true;
+    },
+    async putConfig() {},
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [...pendingExclusions], committed: [] }; },
+    async appendPendingExclusion(_db, _store, path) {
+      pendingExclusions = [...new Set([...pendingExclusions, path])];
+      return [...pendingExclusions];
+    },
+    async removePendingExclusions(db, store, paths) {
+      await beforeDeleteConfig(db, store, "pendingExclusions");
+      pendingExclusions = pendingExclusions.filter(path => !paths.includes(path));
+      return [...pendingExclusions];
     },
     async deleteConfig(...args) { await beforeDeleteConfig(...args); }
   };
@@ -1342,7 +1384,7 @@ test("実performLocalWorkspaceSaveは保存中の保存先変更後に旧成功�
 test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新保存先を失敗stateにしない", async () => {
   const writeStarted = deferred();
   const releaseWrite = deferred();
-  const oldError = new Error("old target sync write failed");
+  const oldError = new Error("old target in-flight file write failed");
   let blocked = false;
   const oldTarget = createMemoryLocalFs({
     beforeWriteFile: async (path) => {
@@ -1350,9 +1392,9 @@ test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新�
       blocked = true;
       writeStarted.resolve();
       await releaseWrite.promise;
-    },
-    beforeWriteJson: async (path) => {
-      if (path === "sync-state.json") throw oldError;
+      // Fault occurs in the already-started write, not a later step which is
+      // intentionally fenced after a target change.
+      throw oldError;
     }
   });
   const harness = createHarness({ noteCount: 1, localFsDriver: oldTarget });
@@ -2862,4 +2904,38 @@ test("Figure正規化は入力draftと保存予約のホットパスに置かず
   assert.match(input, /if \(event\?\.inputType === "insertFromPaste" \|\| event\?\.inputType === "insertFromDrop"\) normalizeEditorFigureIds\(\);/);
   assert.match(sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
   assert.match(sourceBetween("function enqueueNoteSave(", "function clearScheduledNoteSave("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
+});
+
+
+test("ローカル保存開始の永続化失敗時はファイル書込みを開始しない", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforeClaimWriteIntent: async () => { throw new Error("synthetic intent write failed"); },
+    beforeWriteFile: async () => { writes += 1; },
+    beforeWriteJson: async () => { writes += 1; }
+  });
+  const harness = createHarness({ localFsDriver: driver });
+  await assert.rejects(harness.performLocalWorkspaceSave("intent-failure"), /synthetic intent write failed/);
+  assert.equal(writes, 0);
+  assert.equal(driver.files.size, 0);
+  assert.equal(driver.jsonFiles.size, 0);
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(harness.state().localSaveState.pendingChanges, true);
+});
+
+test("途中で失敗したローカル保存の開始記録は別タブの保存を止める", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforeWriteFile: async () => {
+      writes += 1;
+      if (writes === 2) throw new Error("synthetic partial write");
+    }
+  });
+  const firstTab = createHarness({ localFsDriver: driver });
+  const secondTab = createHarness({ localFsDriver: driver });
+  await assert.rejects(firstTab.performLocalWorkspaceSave("partial-write"), /synthetic partial write/);
+  assert.equal(driver.files.size, 1);
+  assert.equal(firstTab.state().localSaveState.status, "save-unknown");
+  assert.equal(await secondTab.performLocalWorkspaceSave("blocked-retry"), false);
+  assert.equal(writes, 2);
 });

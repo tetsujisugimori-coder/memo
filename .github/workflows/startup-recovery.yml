@@ -1,0 +1,134 @@
+name: Startup recovery fault controls
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - app.js
+      - index.html
+      - style.css
+      - startup-resilience.js
+      - startup-resilience.test.cjs
+      - emergency-json-restore.js
+      - emergency-json-restore.test.cjs
+      - emergency-restore.html
+      - emergency-restore-ui.js
+      - startup-recovery.e2e.cjs
+      - startup-safety-regressions.e2e.cjs
+      - scripts/stage-ci-evidence.cjs
+      - scripts/ci-evidence-expected.json
+      - .github/actions/memo-ci-evidence/**
+      - startup-edge-native.e2e.cjs
+      - local-save-state.js
+      - local-fs-adapter.js
+      - manual-local-save.js
+      - package.json
+      - .github/workflows/startup-recovery.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  synthetic-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium webkit
+      - name: Synthetic stalled permission, baseline contrast, and readonly export
+        run: npm run test:e2e:startup-recovery
+      - name: Synthetic unit failure controls
+        if: ${{ !cancelled() }}
+        run: node --test startup-resilience.test.cjs
+  edge-windows:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      STARTUP_EDGE_ONLY: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Windows Microsoft Edge (native browser, synthetic permission faults)
+        run: npm run test:e2e:startup-recovery
+      - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
+        run: node startup-edge-native.e2e.cjs
+
+  restore-and-exclusions:
+    name: Restore and exclusions (${{ matrix.browser }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chromium
+            os: ubuntu-24.04
+          - browser: webkit
+            os: ubuntu-24.04
+          - browser: msedge
+            os: windows-latest
+    env:
+      MEMO_PR461_BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - if: matrix.browser != 'msedge'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Reproduce fixed baseline defects
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -o pipefail
+          baseline="$RUNNER_TEMP/memo-pr461-baseline"
+          git worktree add --detach "$baseline" 50e2bb1506e7e53dae927712d008a7239620b88c
+          test "$(git -C "$baseline" rev-parse 'HEAD^{tree}')" = 3eb159f2512193ec1b0dccb13a1ca41fae35c74f
+          mkdir -p "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER"
+          node startup-safety-regressions.e2e.cjs "$baseline" 2>&1 | tee "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER/baseline.tap"
+      - name: Verify corrected restore and exclusions
+        timeout-minutes: 4
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER"
+          node startup-safety-regressions.e2e.cjs 2>&1 | tee "e2e-artifacts/startup-safety/$MEMO_PR461_BROWSER/fixed.tap"
+      - name: Generate and stage evidence manifest
+        if: always()
+        uses: ./.github/actions/memo-ci-evidence
+        with:
+          artifact: startup-safety-${{ matrix.browser }}
+          job-name: "Restore and exclusions (${{ matrix.browser }})"
+          producer-state: ${{ job.status }}
+          target-head: ${{ github.event.pull_request.head.sha || github.sha }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: startup-safety-${{ matrix.browser }}
+          path: ${{ runner.temp }}/memo-evidence/startup-safety-${{ matrix.browser }}
+          if-no-files-found: error
+          retention-days: 14

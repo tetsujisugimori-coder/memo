@@ -9,4 +9,4 @@ const log=fs.createWriteStream(path.join(out,stage+'.log'));
 const child=spawn(command,args,{stdio:['ignore','pipe','pipe'],env:process.env});
 for(const [stream,target] of [[child.stdout,process.stdout],[child.stderr,process.stderr]])stream.on('data',b=>{log.write(b);target.write(b);});
 child.on('error',e=>{record.error=e.message;save();});
-child.on('close',(code,signal)=>{Object.assign(record,{ended_at:new Date().toISOString(),elapsed_ms:Date.now()-started,exit_code:code,signal,status:code===0?'PASS':'FAIL'});save();log.end();process.exitCode=code===0?0:1;});
+child.on('close',(code,signal)=>{Object.assign(record,{ended_at:new Date().toISOString(),elapsed_ms:Date.now()-started,exit_code:code,signal,status:code===0?'PASS':'FAIL'});save();log.end();process.exitCode=Number.isInteger(code) && code >= 0 ? code : 1;});

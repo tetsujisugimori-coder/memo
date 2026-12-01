@@ -186,10 +186,18 @@ function createLocalSaveTargetHarness(initialHandle = null) {
     const extracted = extractFunction(app, name);
     return isAsync ? extracted.replace(/^function /, "async function ") : extracted;
   }).join("\n");
-  return Function("initialHandle", `
+  return Function("initialHandle", "startupResilience", `
     "use strict";
     let localDirectoryHandle = initialHandle;
+    const localSaveTargetBinding = null;
     let localSaveTargetGeneration = 0;
+    let localTargetOperationEpoch = 0;
+    let localSavePermissionApprovedGeneration = -1;
+    let localSaveAttemptEpoch = 0;
+    let localSaveOutcomeUnknown = false;
+    let localSaveConfigVerified = true;
+    let localSaveSettings = { enabled: true };
+    let startupRecoveryActive = false;
     ${source}
     return {
       setLocalSaveTarget,
@@ -198,7 +206,7 @@ function createLocalSaveTargetHarness(initialHandle = null) {
       generation: () => localSaveTargetGeneration,
       handle: () => localDirectoryHandle
     };
-  `)(initialHandle);
+  `)(initialHandle, require("./startup-resilience.js"));
 }
 
 test("ローカル保存先generationは初回・別先・解除だけで進み、同一先の再設定では進まない", async () => {
@@ -260,7 +268,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   const disconnectFlow = extractFunction(app, "disconnectLocalSaveFolder");
 
   assert.match(saveFlow, /const request = createLocalSaveRequest\(reason\)/);
-  assert.match(saveFlow, /ensureWorkspaceLayout\(request\.directoryHandle\)/);
+  assert.match(saveFlow, /ensureWorkspaceLayout\(request\.directoryHandle, assertCurrent\)/);
   assert.doesNotMatch(saveFlow, /ensureWorkspaceLayout\(localDirectoryHandle\)/);
   assert.ok(saveFlow.indexOf("if (!localSaveRequestIsCurrent(request))") < saveFlow.indexOf("await applyLocalSaveMetadata(plans, {"));
   assert.match(saveFlow, /isCurrent:\s*\(\)\s*=>\s*localSaveRequestIsCurrent\(request\)/);
@@ -270,14 +278,15 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.ok(preBatchCurrentIndex < metadataFlow.indexOf("mutateNotesAtomically"));
   assert.match(metadataFlow, /validateBeforeWrite:\s*\(\)\s*=>\s*\{\s*if \(!isCurrent\(\)\) throw localSaveMetadataStaleError\(\)/);
   assert.match(app, /createRequests:\s*\(\)\s*=>\s*requests,\s*validateBeforeWrite,\s*writeSnapshots:/);
-  const deleteConfigIndex = saveFlow.indexOf("await localFs.deleteConfig");
-  const postDeleteCurrentIndex = saveFlow.indexOf("if (!localSaveRequestIsCurrent(request)) return false;", deleteConfigIndex);
-  assert.ok(deleteConfigIndex < postDeleteCurrentIndex);
-  assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localSyncState = nextSync"));
-  assert.ok(postDeleteCurrentIndex < saveFlow.indexOf("localPendingExclusions.clear()"));
+  const acknowledgedIndex = saveFlow.indexOf("await localFs.removePendingExclusions");
+  const postAcknowledgementIndex = saveFlow.indexOf("if (!localSaveRequestIsCurrent(request)) return false;", acknowledgedIndex);
+  assert.ok(acknowledgedIndex >= 0 && acknowledgedIndex < postAcknowledgementIndex);
+  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("localSyncState = nextSync"));
+  assert.ok(postAcknowledgementIndex < saveFlow.indexOf("const remainingExclusions = await localFs.getTargetExclusions"));
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
-  assert.match(initializeFlow, /setLocalSaveTarget\(await localFs\.getConfig/);
-  assert.match(selectFlow, /await setLocalSaveTarget\(handle\)/);
+  assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
+  assert.match(initializeFlow, /localFs\.initializeLocalTarget\(db, LOCAL_CONFIG_STORE_NAME\)/);
+  assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
 });
@@ -1113,7 +1122,7 @@ test("初回フォルダ選択の復元候補は保存せず既存Markdownを維
 
 test("再接続は権限だけを回復し、走査も保存も自動実行しない", () => {
   const reconnectFlow = extractFunction(app, "reconnectLocalSaveFolder");
-  assert.match(reconnectFlow, /requestPermission\(localDirectoryHandle, "readwrite"\)/);
+  assert.match(reconnectFlow, /requestPermission\(request\.directoryHandle, "readwrite"\)/);
   assert.doesNotMatch(reconnectFlow, /scanExternalLocalMarkdown|queueLocalWorkspaceSave|localSaveQueue\.flush|ensureWorkspaceLayout/);
   assert.match(reconnectFlow, /外部変更の確認または保存は、対応するボタンを押したときに実行します/);
 });
@@ -1180,7 +1189,7 @@ test("本番ローカル保存は固定snapshotとrevision境界を使い、失�
   assert.match(liveIndexSource, /noteLiveDrafts\.forEach/);
   assert.match(boundarySource, /liveNotesById\.get\(plan\.note\.id\)/);
   assert.doesNotMatch(boundarySource, /noteForSave/);
-  assert.match(app, /function updateNotesTransaction\(items, \{ markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null \} = \{\}\)[\s\S]*if \(markLocalPending\) markLocalWorkspacePending\(\)/);
+  assert.match(app, /function updateNotesTransaction\(items, \{\s*markLocalPending = true, preserveStoredCodexThread = false,[\s\S]*?\} = \{\}\)[\s\S]*if \(markLocalPending\) markLocalWorkspacePending\(\)/);
   assert.match(metadataSource, /preserveStoredCodexThread: true/);
   assert.doesNotMatch(source, /suppressLocalSaveQueue = true/);
 });
@@ -1422,7 +1431,7 @@ test("最後の復元候補を除外すると確認状態を解除するが自�
   assert.equal(shouldResumeLocalSaveAfterScan({ enabled: true, hasDirectory: true, state, candidates }), true);
   assert.equal(state.status, "pending");
   const candidateHandler = extractFunction(app, "applyLocalCandidate");
-  assert.match(candidateHandler, /localFs\.putConfig\(db, LOCAL_CONFIG_STORE_NAME, "pendingExclusions"/);
+  assert.match(candidateHandler, /localFs\.appendPendingExclusion\(db, LOCAL_CONFIG_STORE_NAME/);
   assert.doesNotMatch(candidateHandler, /writeJson|queueLocalWorkspaceSave|localSaveQueue\.flush/);
 });
 
@@ -1573,6 +1582,24 @@ test("真の競合で保存が失敗しても、解決後の次回保存は実�
   assert.deepEqual(calls, ["conflict", "resolved"]);
 });
 
+test("手動保存はキューの処理が未完でも期限付き要求の失敗を返す", async () => {
+  const timeout = Object.assign(new Error("write deadline"), { code: "STARTUP_TIMEOUT" });
+  let flushed = false;
+  await assert.rejects(runManualLocalSave({
+    flushBrowserSave: async () => {},
+    waitForLocalSave: async () => {},
+    scan: async () => [],
+    hasBlockingCandidates: () => false,
+    requestLocalSave: async () => { throw timeout; },
+    flushLocalSave: () => {
+      flushed = true;
+      return new Promise(() => {});
+    },
+    scanAfterSaveError: () => assert.fail("書き込みが残っている間は再スキャンしない")
+  }), (error) => error === timeout);
+  assert.equal(flushed, true);
+});
+
 test("File System Accessアダプターは二重ルートを作らず、書込・読込・スキャンできる", async () => {
   const selected = new MockDirectoryHandle("選択フォルダ");
   const layout = await localFs.ensureWorkspaceLayout(selected);
@@ -1601,7 +1628,7 @@ test("権限は起動時に照会だけ行い、利用者操作時の再接続�
   assert.equal(await localFs.queryPermission(handle), "prompt");
   assert.equal(await localFs.requestPermission(handle), "granted");
   assert.match(app, /initializeLocalFolderSaving[\s\S]*queryPermission\(localDirectoryHandle, "readwrite"\)/);
-  assert.match(app, /reconnectLocalSaveFolder[\s\S]*requestPermission\(localDirectoryHandle, "readwrite"\)/);
+  assert.match(app, /reconnectLocalSaveFolder[\s\S]*requestPermission\(request\.directoryHandle, "readwrite"\)/);
 });
 
 test("IndexedDB成功後は要保存だけを記録し、ローカル書込みを予約しない", () => {
@@ -1650,7 +1677,7 @@ test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落�
   assert.match(saveFlow, /buildPortableBackupFiles\([\s\S]*tagDefinitions: storedTags/);
   assert.match(restoreTagsFlow, /optionalLocalText\(root, "tags\.json"\)/);
   assert.match(restoreTagsFlow, /if \(!text\) return \{ restored: 0, total: 0, skipped: false \}/);
-  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal()") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
+  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal(request)") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
   assert.match(restoreFlow, /synchronizeRegisteredTagsForNotes\(\)/);
 });
 

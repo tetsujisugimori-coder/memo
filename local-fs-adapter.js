@@ -14,12 +14,13 @@
   }
 
   async function queryPermission(handle, mode = "readwrite") {
-    if (!handle?.queryPermission) return "granted";
+    // Missing permission API is UNKNOWN, never implicit authorization to write.
+    if (!handle?.queryPermission) return "prompt";
     return handle.queryPermission({ mode });
   }
 
   async function requestPermission(handle, mode = "readwrite") {
-    if (!handle?.requestPermission) return "granted";
+    if (!handle?.requestPermission) return "denied";
     return handle.requestPermission({ mode });
   }
 
@@ -29,10 +30,14 @@
     return selectedHandle.getDirectoryHandle("Memo-Nexus", { create });
   }
 
-  async function ensureWorkspaceLayout(selectedHandle) {
+  async function ensureWorkspaceLayout(selectedHandle, assertCurrent = () => {}) {
+    assertCurrent();
     const root = await resolveWorkspaceRoot(selectedHandle, true);
+    assertCurrent();
     const notes = await root.getDirectoryHandle("notes", { create: true });
+    assertCurrent();
     const assets = await root.getDirectoryHandle("assets", { create: true });
+    assertCurrent();
     const inbox = await root.getDirectoryHandle("inbox", { create: true });
     return { root, notes, assets, inbox };
   }
@@ -43,20 +48,27 @@
     return segments;
   }
 
-  async function directoryAt(root, segments, create = false) {
+  async function directoryAt(root, segments, create = false, assertCurrent = () => {}) {
     let current = root;
-    for (const segment of segments) current = await current.getDirectoryHandle(segment, { create });
+    for (const segment of segments) {
+      assertCurrent();
+      current = await current.getDirectoryHandle(segment, { create });
+    }
     return current;
   }
 
-  async function writeFile(root, path, content) {
+  async function writeFile(root, path, content, assertCurrent = () => {}) {
     const segments = safeSegments(path);
     const fileName = segments.pop();
-    const directory = await directoryAt(root, segments, true);
+    const directory = await directoryAt(root, segments, true, assertCurrent);
+    assertCurrent();
     const fileHandle = await directory.getFileHandle(fileName, { create: true });
+    assertCurrent();
     const writable = await fileHandle.createWritable();
     try {
+      assertCurrent();
       await writable.write(content);
+      assertCurrent();
       await writable.close();
     } catch (error) {
       if (typeof writable.abort === "function") await writable.abort().catch(() => {});
@@ -84,8 +96,8 @@
     }
   }
 
-  async function writeJson(root, path, value) {
-    return writeFile(root, path, `${JSON.stringify(value, null, 2)}\n`);
+  async function writeJson(root, path, value, assertCurrent) {
+    return writeFile(root, path, `${JSON.stringify(value, null, 2)}\n`, assertCurrent);
   }
 
   async function collectMarkdown(directory, prefix, results) {
@@ -143,7 +155,192 @@
     });
   }
 
+
+  const TARGET_KEY = "directoryTargets";
+  const LEGACY_EXCLUSIONS_KEY = "pendingExclusions";
+
+  function targetKey(id) {
+    return LEGACY_EXCLUSIONS_KEY + ":" + id;
+  }
+
+  function targetError() {
+    return Object.assign(new Error("別のタブで保存先が変更されました。ページを再読み込みしてください。"), { code: "local-target-changed" });
+  }
+
+  function runConfigTransaction(db, storeName, mode, work) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, mode);
+      let result;
+      let failure;
+      const abort = error => { failure = error; tx.abort(); };
+      const read = (key, callback) => {
+        const request = tx.objectStore(storeName).get(key);
+        request.onsuccess = () => {
+          try { callback(request.result?.value); } catch (error) { abort(error); }
+        };
+      };
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(failure || tx.error || new Error("保存設定の処理を中止しました"));
+      try { work(tx.objectStore(storeName), read, value => { result = value; }); } catch (error) { abort(error); }
+    });
+  }
+
+  function validateExclusionPaths(paths) {
+    if (!Array.isArray(paths) || paths.some(path => typeof path !== "string" || !path)) {
+      throw new Error("除外設定を読み取れませんでした");
+    }
+    return paths;
+  }
+
+  function targetExclusions(value) {
+    return {
+      pending: validateExclusionPaths(value?.pending ?? []),
+      committed: validateExclusionPaths(value?.committed ?? [])
+    };
+  }
+
+  function initializeLocalTarget(db, storeName) {
+    return runConfigTransaction(db, storeName, "readwrite", (store, read, finish) => {
+      read(TARGET_KEY, registry => {
+        if (registry) {
+          finish({ handle: registry.folders.find(folder => folder.id === registry.activeId)?.handle ?? null, binding: registry });
+          return;
+        }
+        read("directoryHandle", handle => {
+          if (!handle) { finish({ handle: null, binding: null }); return; }
+          read(LEGACY_EXCLUSIONS_KEY, value => {
+            const activeId = crypto.randomUUID();
+            const binding = { activeId, epoch: crypto.randomUUID(), folders: [{ id: activeId, handle }] };
+            const pending = validateExclusionPaths(value ?? []);
+            store.put({ key: TARGET_KEY, value: binding });
+            if (pending.length) store.put({ key: targetKey(activeId), value: { pending, committed: [] } });
+            finish({ handle, binding });
+          });
+        });
+      });
+    });
+  }
+
+  async function selectLocalTarget(db, storeName, handle, sameEntry, isCurrent, expected) {
+    const { binding: previous } = await initializeLocalTarget(db, storeName);
+    if (expected && expected.epoch !== previous?.epoch) throw targetError();
+    const folders = [...(previous?.folders ?? [])];
+    let activeId = null;
+    if (handle) {
+      for (const folder of folders) {
+        if (await sameEntry(folder.handle, handle)) { activeId = folder.id; break; }
+        if (!isCurrent()) throw targetError();
+      }
+      if (!activeId) {
+        activeId = crypto.randomUUID();
+        folders.push({ id: activeId, handle });
+      } else {
+        folders[folders.findIndex(folder => folder.id === activeId)] = { id: activeId, handle };
+      }
+    }
+    return runConfigTransaction(db, storeName, "readwrite", (store, read, finish) => {
+      read(TARGET_KEY, current => {
+        if (!isCurrent() || current?.epoch !== previous?.epoch) throw targetError();
+        const binding = { activeId, folders, epoch: activeId === previous?.activeId ? previous.epoch : crypto.randomUUID() };
+        store.put({ key: TARGET_KEY, value: binding });
+        if (handle) store.put({ key: "directoryHandle", value: handle });
+        else store.delete("directoryHandle");
+        finish(binding);
+      });
+    });
+  }
+
+  // Use the caller's transaction so an exclusion or folder change cannot commit between
+  // the guard and the note/attachment writes that follow it.
+  function readTargetExclusions(transaction, storeName, binding, onResult, onFailure) {
+    const store = transaction.objectStore(storeName);
+    const target = store.get(TARGET_KEY);
+    target.onsuccess = () => {
+      try {
+        if (!binding?.activeId || target.result?.value?.activeId !== binding.activeId
+            || target.result?.value?.epoch !== binding.epoch) throw targetError();
+        const request = store.get(targetKey(binding.activeId));
+        request.onsuccess = () => {
+          try { onResult(targetExclusions(request.result?.value)); }
+          catch (error) { onFailure(error); }
+        };
+      } catch (error) { onFailure(error); }
+    };
+  }
+
+  function getTargetExclusions(db, storeName, binding) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readonly");
+      tx.onabort = () => reject(tx.error || new Error("除外設定を読み取れませんでした"));
+      readTargetExclusions(tx, storeName, binding, resolve, reject);
+    });
+  }
+
+  // The scoped acknowledgement removes only paths included in the durable file write.
+  // Keep them visible to a restore whose scan read an older sync-state.json.
+  function updatePendingExclusions(db, storeName, { append = [], remove = [], binding } = {}) {
+    if (!binding) {
+      return runConfigTransaction(db, storeName, "readwrite", (store, read, finish) => {
+        read(LEGACY_EXCLUSIONS_KEY, value => {
+          const paths = new Set(validateExclusionPaths(value ?? []));
+          for (const path of remove) paths.delete(path);
+          for (const path of validateExclusionPaths(append)) paths.add(path);
+          const next = [...paths];
+          if (next.length) store.put({ key: LEGACY_EXCLUSIONS_KEY, value: next });
+          else store.delete(LEGACY_EXCLUSIONS_KEY);
+          finish(next);
+        });
+      });
+    }
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, "readwrite");
+      let next, failure;
+      tx.onabort = () => reject(failure || tx.error || new Error("除外設定を更新できませんでした"));
+      tx.oncomplete = () => resolve(next);
+      readTargetExclusions(tx, storeName, binding, previous => {
+        const committed = new Set(previous.committed);
+        const pending = new Set(previous.pending);
+        for (const path of remove) {
+          pending.delete(path);
+          committed.add(path);
+        }
+        for (const path of validateExclusionPaths(append)) {
+          if (!committed.has(path)) pending.add(path);
+        }
+        next = [...pending];
+        tx.objectStore(storeName).put({ key: targetKey(binding.activeId), value: { pending: next, committed: [...committed] } });
+      }, error => { failure = error; tx.abort(); });
+    });
+  }
+
+  function updateWriteIntent(db, storeName, owner, acquire) {
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      const key = "writeIntent";
+      const request = store.get(key);
+      let changed = false;
+      request.onsuccess = () => {
+        if (acquire && !request.result) {
+          store.add({ key, value: owner });
+          changed = true;
+        } else if (!acquire && request.result?.value === owner) {
+          store.delete(key);
+          changed = true;
+        }
+      };
+      transaction.oncomplete = () => resolve(changed);
+      transaction.onerror = () => reject(transaction.error || new Error("Write intent transaction failed"));
+      transaction.onabort = () => reject(transaction.error || new Error("Write intent transaction aborted"));
+    });
+  }
+
   const api = {
+    claimWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, true),
+    completeWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, false),
+    appendPendingExclusion: (db, storeName, path, binding) => updatePendingExclusions(db, storeName, { append: [path], binding }),
+    removePendingExclusions: (db, storeName, paths, binding) => updatePendingExclusions(db, storeName, { remove: paths, binding }),
+    initializeLocalTarget, selectLocalTarget, getTargetExclusions, readTargetExclusions,
     deleteConfig, ensureWorkspaceLayout, getConfig, putConfig, queryPermission, readFile, readJson,
     readText, requestPermission, resolveWorkspaceRoot, scanMarkdownFiles, selectDirectory,
     supportStatus, writeFile, writeJson
