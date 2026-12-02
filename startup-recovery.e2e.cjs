@@ -15,7 +15,7 @@ const fixture = [
   "fsAdapter.getConfig = (db, store, key) => window.__permissionFixture === 'config-stall' && key === 'state' ? new Promise(() => {}) : key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
   "fsAdapter.initializeLocalTarget = async (db, store) => {",
   "  const bound = await originalGetConfig(db, store, 'directoryTargets');",
-  "  const binding = bound || await fsAdapter.selectLocalTarget(db, store, {name: 'fixture-only', kind: 'directory'}, async () => true, () => true);",
+  "  const binding = bound || (await fsAdapter.selectLocalTarget(db, store, {name: 'fixture-only', kind: 'directory'}, async () => true, () => true)).binding;",
   "  return {handle: syntheticHandle, binding};",
   "};",
   "fsAdapter.supportStatus = () => ({ supported: true, reason: '' });",

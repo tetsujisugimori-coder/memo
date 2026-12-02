@@ -18,6 +18,7 @@ on:
       - scripts/ci-evidence-expected.json
       - .github/actions/memo-ci-evidence/**
       - startup-edge-native.e2e.cjs
+      - startup-folder-reconnect.e2e.cjs
       - local-save-state.js
       - local-fs-adapter.js
       - manual-local-save.js
@@ -65,6 +66,8 @@ jobs:
       - run: npm ci
       - name: Windows Microsoft Edge (native browser, synthetic permission faults)
         run: npm run test:e2e:startup-recovery
+      - name: Folder reconnection through the product UI (Edge OPFS)
+        run: node --test startup-folder-reconnect.e2e.cjs
       - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
         run: node startup-edge-native.e2e.cjs
 

@@ -1,0 +1,343 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { after, before, test } = require("node:test");
+const fs = require("node:fs/promises");
+const http = require("node:http");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+let browser, origin, server;
+const legacyPending = ["notes/synthetic-exclusion.md"];
+const seededState = { status: "pending", pendingChanges: true, lastSuccessAt: 1700000000000 };
+
+before(async () => {
+  server = http.createServer(async (req, res) => {
+    const pathname = new URL(req.url, "http://127.0.0.1").pathname;
+    const file = path.resolve(__dirname, "." + (pathname === "/" ? "/index.html" : pathname));
+    if (!file.startsWith(__dirname + path.sep)) return res.writeHead(403).end();
+    try {
+      const content = await fs.readFile(file);
+      const type = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" }[path.extname(file)];
+      res.writeHead(200, { "Content-Type": type || "application/octet-stream", "Cache-Control": "no-store" }).end(content);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  origin = "http://127.0.0.1:" + server.address().port;
+  browser = await chromium.launch({ channel: process.env.ISSUE460_BROWSER || "msedge" });
+  console.log("browser", browser.version(), process.platform, "temporary profile, localhost, OPFS directory handles");
+});
+
+after(async () => {
+  await browser?.close();
+  if (server) await new Promise(resolve => server.close(resolve));
+});
+
+async function addFaultControl(page, mode) {
+  await page.addInitScript(({ mode }) => {
+    window.fixture = { mode, permission: "granted", selection: "legacy", registrations: 0, scans: 0 };
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      if (this.name === "local-config" && key === "directoryHandle" && fixture.mode === "unreadable") {
+        throw new DOMException("Synthetic failure", "DataError");
+      }
+      return get.call(this, key);
+    };
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (record, ...args) {
+      if (this.name === "local-config" && record.key === "directoryTargets") {
+        fixture.registrations++;
+        if (fixture.mode === "reject" || (fixture.mode === "migration" && fixture.registrations === 1)) {
+          throw new DOMException("Synthetic failure", "DataError");
+        }
+      }
+      if (this.name === "local-config" && record.key === "state" && fixture.mode === "reject-final") {
+        throw new DOMException("Synthetic failure", "DataError");
+      }
+      return put.call(this, record, ...args);
+    };
+    window.showDirectoryPicker = async () => {
+      if (fixture.selection === "cancel") throw new DOMException("Synthetic cancellation", "AbortError");
+      if (fixture.selection === "wait") return new Promise(resolve => { fixture.releasePicker = resolve; });
+      const root = await navigator.storage.getDirectory();
+      return root.getDirectoryHandle(fixture.selection);
+    };
+    const permissions = FileSystemHandle.prototype;
+    permissions.queryPermission = async () => fixture.permission;
+    permissions.requestPermission = async () => fixture.permission;
+  }, { mode });
+}
+
+async function boot(page) {
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+}
+
+async function openSettings(page) {
+  await page.locator("#settingsBtn").click();
+  await page.locator("#settingsDialog").waitFor();
+}
+
+async function fixture(t, mode, state = seededState, writeIntent) {
+  const context = await browser.newContext({ viewport: { width: 1600, height: 950 } });
+  t.after(() => context.close());
+  await context.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
+  const seed = await context.newPage();
+  await addFaultControl(seed, "none");
+  await boot(seed);
+  await seed.waitForFunction(() => localSaveConfigVerified);
+  await seed.evaluate(async ({ state, legacyPending, writeIntent }) => {
+    const root = await navigator.storage.getDirectory();
+    const legacy = await root.getDirectoryHandle("legacy", { create: true });
+    await root.getDirectoryHandle("other", { create: true });
+    const existing = await legacy.getFileHandle("synthetic-sentinel.bin", { create: true });
+    const output = await existing.createWritable();
+    await output.write(new Uint8Array([10, 40, 255]));
+    await output.close();
+
+    const tx = db.transaction(["local-config", "notes", "attachments"], "readwrite");
+    const cfg = tx.objectStore("local-config");
+    for (const [key, value] of Object.entries({ directoryHandle: legacy, pendingExclusions: legacyPending,
+      settings: { enabled: true }, state, ...(writeIntent ? { writeIntent } : {}) })) {
+      cfg.put({ key, value });
+    }
+    tx.objectStore("notes").put({
+      id: "issue460-fixture", title: "Synthetic recovery memo", body: "Synthetic committed body",
+      collectionId: "system-unclassified", createdAt: Date.now(), updatedAt: Date.now(), revision: 1, tags: []
+    });
+    tx.objectStore("attachments").put({
+      id: "issue460-fixture-attachment", memoId: "issue460-fixture", fileName: "synthetic.pdf",
+      mimeType: "application/pdf", kind: "pdf", size: 3, blob: new Blob(["PDF"], { type: "application/pdf" })
+    });
+    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
+  }, { state, legacyPending, writeIntent });
+  await seed.close();
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  await addFaultControl(page, mode);
+  await boot(page);
+  return { page, context };
+}
+
+async function readConfig(page) {
+  return page.evaluate(async () => {
+    const get = key => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, key);
+    const registry = await get("directoryTargets");
+    return {
+      state: await get("state"), settings: await get("settings"), legacy: (await get("directoryHandle"))?.kind,
+      legacyPending: await get("pendingExclusions"), intent: await get("writeIntent"),
+      epoch: registry?.epoch, activeId: registry?.activeId, active: registry?.folders.find(x => x.id === registry.activeId)?.handle.name,
+      exclusions: registry?.activeId && await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, registry),
+      deferredLegacy: registry?.legacyId && await get("pendingExclusions:" + registry.legacyId)
+    };
+  });
+}
+
+async function externalSnapshot(page) {
+  return page.evaluate(async () => {
+    const entries = [];
+    async function walk(dir, prefix) {
+      for await (const [name, handle] of dir.entries()) {
+        if (handle.kind === "directory") {
+          entries.push([prefix + name + "/"]);
+          await walk(handle, prefix + name + "/");
+        } else {
+          const file = await handle.getFile();
+          const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+          entries.push([prefix + name, file.size, file.lastModified, Array.from(new Uint8Array(digest))]);
+        }
+      }
+    }
+    await walk(await navigator.storage.getDirectory(), "");
+    return entries.sort((a, b) => a[0].localeCompare(b[0]));
+  });
+}
+
+async function waitStatus(page, status) {
+  await page.waitForFunction(status => document.querySelector("#localSaveStatusBtn").dataset.state === status, status);
+}
+
+async function assertReadable(page) {
+  const tab = page.locator("#contextMemoListTab");
+  if (await tab.getAttribute("aria-selected") !== "true") await tab.click();
+  await page.locator("#memoList").getByText("Synthetic recovery memo", { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("#editor").value === "Synthetic committed body");
+  await page.locator("#attachmentList .attachment-card").waitFor();
+  assert.equal(await page.locator("#browserSaveStatusBtn").getAttribute("data-state"), "saved");
+}
+
+async function assertNoFileWork(page, before) {
+  assert.deepEqual(await externalSnapshot(page), before);
+  assert.equal(await page.evaluate(() => fixture.scans), 0);
+}
+
+test("normal legacy registration migrates exclusions and keeps external bytes", async t => {
+  const { page } = await fixture(t, "none");
+  await waitStatus(page, "pending");
+  await assertReadable(page);
+  const cfg = await readConfig(page);
+  assert.ok(cfg.epoch);
+  assert.equal(cfg.legacy, "directory");
+  assert.deepEqual(cfg.exclusions, { pending: legacyPending, committed: [] });
+  assert.equal((await externalSnapshot(page)).length, 3);
+});
+
+test("migration failure keeps browsing and reconnect registers settings only", async t => {
+  const { page } = await fixture(t, "migration");
+  await waitStatus(page, "error");
+  await assertReadable(page);
+  const original = await readConfig(page);
+  assert.equal(original.epoch, undefined);
+  assert.equal(original.legacy, "directory");
+  assert.deepEqual(original.state, seededState);
+  assert.ok(await page.evaluate(() => startupJournal.entries().some(entry =>
+    entry.stage === "legacyTargetRegistration" && entry.status === "error:DataError")));
+  const external = await externalSnapshot(page);
+  await page.evaluate(() => {
+    const scan = localFs.scanMarkdownFiles;
+    localFs.scanMarkdownFiles = (...args) => { fixture.scans++; return scan(...args); };
+  });
+  await openSettings(page);
+  assert.ok(await page.locator("#saveLocalNowBtn").isDisabled());
+  assert.ok(await page.locator("#rescanLocalMarkdownBtn").isDisabled());
+  assert.ok(await page.locator("#restoreFromLocalBtn").isDisabled());
+  await page.locator("#reconnectLocalFolderBtn").click();
+  await waitStatus(page, "pending");
+  await page.locator("#saveLocalNowBtn:enabled").waitFor();
+  assert.deepEqual((await readConfig(page)).exclusions.pending, legacyPending);
+  await assertNoFileWork(page, external);
+  await page.locator("#saveLocalNowBtn").click();
+  await waitStatus(page, "saved");
+  assert.ok((await externalSnapshot(page)).length > external.length);
+  assert.ok(await page.evaluate(() => fixture.scans > 0));
+});
+
+test("cancellation, permission denial and late transaction failure preserve the old settings", async t => {
+  const { page } = await fixture(t, "migration");
+  await waitStatus(page, "error");
+  const original = await readConfig(page);
+  const external = await externalSnapshot(page);
+  await openSettings(page);
+
+  await page.evaluate(() => { fixture.selection = "cancel"; });
+  await page.locator("#selectLocalFolderBtn").click();
+  await page.locator("#selectLocalFolderBtn:enabled").waitFor();
+  assert.deepEqual(await readConfig(page), original);
+  await waitStatus(page, "error");
+
+  await page.evaluate(() => { fixture.selection = "legacy"; fixture.permission = "denied"; });
+  await page.locator("#reconnectLocalFolderBtn").click();
+  await waitStatus(page, "permission-required");
+  assert.deepEqual(await readConfig(page), original);
+
+  await page.evaluate(() => { fixture.permission = "granted"; fixture.mode = "reject"; });
+  await page.locator("#reconnectLocalFolderBtn").click();
+  await waitStatus(page, "error");
+  assert.deepEqual(await readConfig(page), original);
+  assert.ok(await page.evaluate(() => startupJournal.entries().some(entry =>
+    entry.stage === "localTargetRegistration" && entry.status === "error:DataError")));
+
+  await page.evaluate(() => { fixture.permission = "granted"; fixture.mode = "reject-final"; });
+  await page.locator("#selectLocalFolderBtn").click();
+  await page.waitForFunction(() => !localFolderSelectionInProgress);
+  await waitStatus(page, "error");
+  assert.deepEqual(await readConfig(page), original);
+  assert.ok(await page.locator("#saveLocalNowBtn").isDisabled());
+  assert.ok(await page.evaluate(() => startupJournal.entries().some(entry =>
+    entry.stage === "localTargetState" && entry.status === "error:DataError")));
+  await assertNoFileWork(page, external);
+  await page.locator("#closeSettingsBtn").click();
+  await assertReadable(page);
+});
+
+test("another tab changing the destination wins over an earlier pending selection", async t => {
+  const { page, context } = await fixture(t, "migration");
+  const peer = await context.newPage();
+  await addFaultControl(peer, "migration");
+  await boot(peer);
+  for (const tab of [page, peer]) {
+    await waitStatus(tab, "error");
+    await openSettings(tab);
+  }
+  const external = await externalSnapshot(page);
+  await page.evaluate(() => { fixture.selection = "wait"; });
+  await page.locator("#selectLocalFolderBtn").click();
+  await page.waitForFunction(() => fixture.releasePicker);
+
+  await peer.evaluate(() => { fixture.selection = "other"; });
+  await peer.locator("#selectLocalFolderBtn").click();
+  await waitStatus(peer, "pending");
+  const winner = await readConfig(peer);
+  assert.equal(winner.active, "other");
+  assert.deepEqual(winner.exclusions.pending, []);
+  assert.deepEqual(winner.deferredLegacy.pending, legacyPending);
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    fixture.releasePicker(await root.getDirectoryHandle("legacy"));
+  });
+  await page.waitForFunction(() => localSaveState.errorCode === "local-target-changed");
+  assert.deepEqual(await readConfig(peer), winner);
+  assert.ok(await page.locator("#saveLocalNowBtn").isDisabled());
+  await assertNoFileWork(page, external);
+
+  await peer.evaluate(() => { fixture.selection = "legacy"; });
+  await peer.locator("#selectLocalFolderBtn").click();
+  await peer.locator("#selectLocalFolderBtn:enabled").waitFor();
+  const back = await readConfig(peer);
+  assert.equal(back.active, "legacy");
+  assert.deepEqual(back.exclusions.pending, legacyPending);
+  await assertNoFileWork(peer, external);
+});
+
+test("unknown save and unreadable legacy settings block both connection controls", async t => {
+  const blocked = [
+    { mode: "migration", state: { ...seededState, status: "save-unknown" }, status: "save-unknown" },
+    { mode: "migration", state: seededState, intent: "synthetic-intent", status: "save-unknown" },
+    { mode: "unreadable", state: seededState, status: "error" }
+  ];
+  for (const { mode, state, intent, status } of blocked) {
+    const { page } = await fixture(t, mode, state, intent);
+    await waitStatus(page, status);
+    await assertReadable(page);
+    await openSettings(page);
+    for (const selector of ["#selectLocalFolderBtn", "#reconnectLocalFolderBtn", "#saveLocalNowBtn"]) {
+      assert.ok(await page.locator(selector).isDisabled());
+    }
+    assert.equal(await page.evaluate(() => fixture.registrations), 0);
+    await page.evaluate(() => { fixture.mode = "none"; });
+    const cfg = await readConfig(page);
+    assert.equal(cfg.epoch, undefined);
+    assert.equal(cfg.legacy, "directory");
+    assert.deepEqual(cfg.state, state);
+    assert.equal(cfg.intent, intent);
+    assert.equal((await externalSnapshot(page)).length, 3);
+  }
+});
+
+test("a write intent acquired during the picker blocks registration", async t => {
+  const { page, context } = await fixture(t, "migration");
+  await waitStatus(page, "error");
+  const external = await externalSnapshot(page);
+  await openSettings(page);
+  await page.evaluate(() => { fixture.selection = "wait"; });
+  await page.locator("#selectLocalFolderBtn").click();
+  await page.waitForFunction(() => fixture.releasePicker);
+  const peer = await context.newPage();
+  await addFaultControl(peer, "migration");
+  await boot(peer);
+  await waitStatus(peer, "error");
+  assert.equal(await peer.evaluate(() => localFs.claimWriteIntent(db, LOCAL_CONFIG_STORE_NAME, "synthetic-intent")), true);
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    fixture.releasePicker(await root.getDirectoryHandle("legacy"));
+  });
+  await waitStatus(page, "save-unknown");
+  assert.ok(await page.locator("#reconnectLocalFolderBtn").isDisabled());
+  const cfg = await readConfig(peer);
+  assert.equal(cfg.epoch, undefined);
+  assert.equal(cfg.intent, "synthetic-intent");
+  assert.deepEqual(cfg.state, seededState);
+  await assertNoFileWork(page, external);
+});

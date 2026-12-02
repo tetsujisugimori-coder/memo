@@ -286,7 +286,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
   assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(initializeFlow, /localFs\.initializeLocalTarget\(db, LOCAL_CONFIG_STORE_NAME\)/);
-  assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
+  assert.match(selectFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
 });

@@ -396,7 +396,18 @@ test("an old folder save cannot commit note metadata after another tab switches"
   });
   await first.waitForFunction(() => typeof window.resumeOldWrite === "function");
   const before = await storedNote(second, id);
-  await selectFolderB(second);
+  const blocked = await second.evaluate(async () => {
+    window.fixtureFolder = "B";
+    return { ok: await selectLocalSaveFolder(), status: localSaveState.errorCode };
+  });
+  assert.deepEqual(blocked, { ok: false, status: "write-intent-pending" });
+  assert.deepEqual(await storedNote(second, id), before);
+  // Simulate a stale client that does not honor the current write-intent guard.
+  // The metadata transaction must still reject the obsolete target epoch.
+  await second.evaluate(async () => {
+    const binding = await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "directoryTargets");
+    await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "directoryTargets", { ...binding, epoch: crypto.randomUUID() });
+  });
   assert.equal(await first.evaluate(() => { window.resumeOldWrite(); return window.oldSave; }), false);
   const after = await storedNote(second, id);
   assert.equal(after.localSavedAt, before.localSavedAt);
