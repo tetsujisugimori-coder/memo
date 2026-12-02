@@ -3043,36 +3043,23 @@ async function persistLocalSaveSettings() {
 
 async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
   const current = () => epoch === localFolderInitEpoch && !startupRecoveryActive;
-  const readConfig = (key) => startupResilience.withDeadline(
-    () => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, key),
-    startupResilience.LIMITS.localConfig, "localConfig:" + key
-  );
   localSaveConfigVerified = false;
   const support = localSupport();
-  const settings = await readConfig("settings");
-  const storedState = await readConfig("state");
-  const writeIntent = await readConfig("writeIntent");
+  const { settings, storedState, writeBlock, handle, binding, exclusions, legacyHandle, migrationError } = await startupResilience.withDeadline(
+    () => localFs.initializeLocalTarget(db, LOCAL_CONFIG_STORE_NAME), startupResilience.LIMITS.localConfig, "localTargetConfig"
+  );
   if (!current()) return false;
   localSaveState = createLocalSaveState({
     ...storedState, pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
   });
-  const writeBlock = localFs.targetWriteBlock(storedState, writeIntent);
   if (writeBlock) {
     showLocalTargetWriteBlock(writeBlock);
     return true;
   }
-  const { handle, binding, legacyHandle, migrationError } = await startupResilience.withDeadline(
-    () => localFs.initializeLocalTarget(db, LOCAL_CONFIG_STORE_NAME), startupResilience.LIMITS.localConfig, "localTargetConfig"
-  );
-  if (!current()) return false;
   if (migrationError) {
     localLegacyRecoveryHandle = legacyHandle;
     throw migrationError;
   }
-  const exclusions = binding?.activeId ? await startupResilience.withDeadline(
-    () => localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, binding), startupResilience.LIMITS.localConfig, "localTargetExclusions"
-  ) : null;
-  if (!current()) return false;
   await setLocalSaveTarget(handle, current);
   if (!current()) return false;
   localSaveSettings = { enabled: Boolean(settings?.enabled) };

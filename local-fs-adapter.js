@@ -226,29 +226,39 @@
 
   async function initializeLocalTarget(db, storeName) {
     let legacyHandle;
+    const config = {};
     try {
       return await runConfigTransaction(db, storeName, "readwrite", (_store, read, finish, put) => {
-        read(TARGET_KEY, registry => {
-          if (registry !== undefined) {
-            if (!registry || !Array.isArray(registry.folders) || !registry.epoch) throw configStage(null, "localConfigRead:directoryTargets");
-            finish({ handle: registry.folders.find(folder => folder.id === registry.activeId)?.handle ?? null, binding: registry });
-            return;
-          }
-          read(LEGACY_HANDLE_KEY, handle => {
-            if (handle === undefined) { finish({ handle: null, binding: null }); return; }
-            if (handle?.kind !== "directory") throw configStage(null, "localConfigRead:directoryHandle");
-            read("state", state => read("writeIntent", intent => {
-              checkTargetWriteState(state, intent);
+        // A folder switch writes these records together. Read them alongside
+        // the target and exclusions so startup cannot mix two generations.
+        read("settings", settings => { config.settings = settings; });
+        read("state", storedState => { config.storedState = storedState; });
+        read("writeIntent", intent => {
+          const writeBlock = targetWriteBlock(config.storedState, intent);
+          if (writeBlock) { finish({ ...config, writeBlock }); return; }
+          read(TARGET_KEY, registry => {
+            if (registry !== undefined) {
+              if (!registry || !Array.isArray(registry.folders) || !registry.epoch) throw configStage(null, "localConfigRead:directoryTargets");
+              const handle = registry.folders.find(folder => folder.id === registry.activeId)?.handle ?? null;
+              const target = { ...config, handle, binding: registry };
+              if (registry.activeId) read(targetKey(registry.activeId), value => finish({ ...target, exclusions: targetExclusions(value) }));
+              else finish(target);
+              return;
+            }
+            read(LEGACY_HANDLE_KEY, handle => {
+              if (handle === undefined) { finish({ ...config, handle: null, binding: null }); return; }
+              if (handle?.kind !== "directory") throw configStage(null, "localConfigRead:directoryHandle");
               read(LEGACY_EXCLUSIONS_KEY, value => {
                 const pending = validateExclusionPaths(value ?? []);
                 const activeId = crypto.randomUUID();
                 const binding = { activeId, epoch: crypto.randomUUID(), folders: [{ id: activeId, handle }] };
+                const exclusions = { pending, committed: [] };
                 legacyHandle = handle;
                 put(TARGET_KEY, binding, "legacyTargetRegistration");
-                if (pending.length) put(targetKey(activeId), { pending, committed: [] }, "legacyExclusionsRegistration");
-                finish({ handle, binding });
+                if (pending.length) put(targetKey(activeId), exclusions, "legacyExclusionsRegistration");
+                finish({ ...config, handle, binding, exclusions });
               });
-            }));
+            });
           });
         });
       });
@@ -256,7 +266,7 @@
       // The transaction has aborted and the old reference/exclusions were readable.
       if (legacyHandle && error.localConfigStage === "legacyTargetRegistration"
           && ["DataError", "DataCloneError"].includes(error.name)) {
-        return { handle: null, binding: null, legacyHandle, migrationError: error };
+        return { ...config, handle: null, binding: null, legacyHandle, migrationError: error };
       }
       throw error;
     }

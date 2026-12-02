@@ -316,6 +316,66 @@ test("unknown save and unreadable legacy settings block both connection controls
   }
 });
 
+test("startup keeps the save state, settings and exclusions from one target generation", async t => {
+  const { page, context } = await fixture(t, "none");
+  await page.waitForFunction(() => localSaveConfigVerified);
+  await page.evaluate(async () => {
+    const root = await navigator.storage.getDirectory();
+    const folders = await Promise.all(["legacy", "other"].map(async name => ({
+      id: name, handle: await root.getDirectoryHandle(name)
+    })));
+    const tx = db.transaction(LOCAL_CONFIG_STORE_NAME, "readwrite");
+    const store = tx.objectStore(LOCAL_CONFIG_STORE_NAME);
+    const values = {
+      directoryTargets: { activeId: "legacy", epoch: "before-peer-switch", folders },
+      "pendingExclusions:legacy": { pending: ["notes/legacy.md"], committed: [] },
+      "pendingExclusions:other": { pending: ["notes/other.md"], committed: [] },
+      state: { status: "saved", pendingChanges: false, lastSuccessAt: 1700000000000 }
+    };
+    for (const [key, value] of Object.entries(values)) store.put({ key, value });
+    await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
+  });
+
+  const startup = await context.newPage();
+  await addFaultControl(startup, "none");
+  await startup.addInitScript(() => {
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (key) {
+      const result = get.call(this, key);
+      if (this.name === "local-config" && key === "state" && !window.startupPeerSwitch) {
+        window.startupPeerSwitch = new Promise((resolve, reject) => {
+          result.addEventListener("success", () => {
+            // Queue the peer's transaction at the first state read. With
+            // separate reads it commits before startup loads the target.
+            const tx = this.transaction.db.transaction(this.name, "readwrite");
+            const store = tx.objectStore(this.name);
+            const registry = get.call(store, "directoryTargets");
+            registry.onsuccess = () => {
+              store.put({ key: "directoryTargets", value: {
+                ...registry.result.value, activeId: "other", epoch: "after-peer-switch"
+              } });
+              store.put({ key: "state", value: { status: "pending", pendingChanges: true, lastSuccessAt: null } });
+            };
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error);
+          }, { once: true });
+        });
+      }
+      return result;
+    };
+  });
+  await boot(startup);
+  await startup.waitForFunction(() => localSaveConfigVerified && localSaveState.status !== "permission-checking");
+  await startup.evaluate(() => startupPeerSwitch);
+  assert.equal((await readConfig(startup)).epoch, "after-peer-switch");
+  assert.deepEqual(await startup.evaluate(() => ({
+    epoch: localSaveTargetBinding.epoch, directory: localDirectoryHandle.name,
+    status: localSaveState.status, pending: [...localPendingExclusions]
+  })), {
+    epoch: "before-peer-switch", directory: "legacy", status: "saved", pending: ["notes/legacy.md"]
+  });
+});
+
 test("a write intent acquired during the picker blocks registration", async t => {
   const { page, context } = await fixture(t, "migration");
   await waitStatus(page, "error");
