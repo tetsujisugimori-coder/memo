@@ -413,6 +413,14 @@ test("explicit save preflight protects occupied, excluded and deleted output pat
         await page.locator("#saveLocalNowBtn").click();
         await waitStatus(page, "saved");
       }
+      if (scenario === "changed managed metadata") {
+        await page.locator("#closeSettingsBtn").click();
+        await assertReadable(page);
+        await page.locator("#editor").fill("外部の管理 JSON が衝突するときの未反映変更");
+        await page.waitForFunction(async () => (await getStoredNotes()).some((note) =>
+          note.id === "issue460-fixture" && note.body === "外部の管理 JSON が衝突するときの未反映変更"));
+        await openSettings(page);
+      }
       await page.evaluate(async ({ scenario, initialSave }) => {
         const opfs = await navigator.storage.getDirectory();
         const selected = await opfs.getDirectoryHandle("legacy");
@@ -474,24 +482,53 @@ test("explicit save adopts a matching legacy workspace and resaves with its atta
   await page.waitForFunction(async () => (await getStoredNotes()).some((note) =>
     note.id === "issue460-fixture" && note.body === "日本語の更新済み本文"));
   await openSettings(page);
-  await page.locator("#saveLocalNowBtn:enabled").click();
-  await page.waitForFunction(async () => {
-    const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
-    const sync = await localFs.readJson(root, "sync-state.json");
-    return Boolean(sync.metadataHashes?.["manifest.json"]) && localSaveState.status === "saved";
-  });
+  const completed = page.waitForEvent("console", { predicate: (message) =>
+    message.type() === "log" && message.text().startsWith("Local workspace saved") });
+  await Promise.all([completed, page.locator("#saveLocalNowBtn:enabled").click()]);
   const output = await page.evaluate(async () => {
     const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
     const sync = await localFs.readJson(root, "sync-state.json");
     return {
       body: parseLocalNote(await localFs.readText(root, `notes/${sync.notes["issue460-fixture"].fileName}`)).body,
-      excluded: sync.excluded
+      excluded: sync.excluded,
+      manifestDigest: sync.metadataHashes?.["manifest.json"],
+      status: localSaveState.status
     };
   });
   assert.equal(output.body.trim(), "日本語の更新済み本文");
   assert.deepEqual(output.excluded, legacyPending);
+  assert.match(output.manifestDigest, /^[a-f\d]{64}$/);
+  assert.equal(output.status, "saved");
   const final = await externalSnapshot(page);
   const protectedFiles = (files) => files.filter(([name]) => /(?:synthetic-sentinel\.bin|issue460-fixture-attachment\.pdf)$/.test(name));
   assert.equal(protectedFiles(initial).length, 2);
   assert.deepEqual(protectedFiles(final), protectedFiles(initial));
+});
+
+test("a partial output failure keeps the write intent and blocks retries after reload", async t => {
+  const { page } = await fixture(t, "none");
+  await waitStatus(page, "pending");
+  await openSettings(page);
+  await page.evaluate(() => {
+    const original = localFs.writeFile;
+    let count = 0;
+    localFs.writeFile = async (...args) => {
+      if (++count === 2) throw new Error("synthetic failure after the first output");
+      return original(...args);
+    };
+  });
+  await page.locator("#saveLocalNowBtn").click();
+  await waitStatus(page, "save-unknown");
+  const before = await externalSnapshot(page);
+  const interrupted = await readConfig(page);
+  assert.ok(interrupted.intent);
+  assert.ok(before.some(([name]) => name.endsWith("/manifest.json")));
+  await page.reload();
+  await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+  await waitStatus(page, "save-unknown");
+  await openSettings(page);
+  assert.ok(await page.locator("#saveLocalNowBtn").isDisabled());
+  assert.equal(await page.evaluate(() => saveLocalWorkspaceNow("manual")), false);
+  assert.equal((await readConfig(page)).intent, interrupted.intent);
+  assert.deepEqual(await externalSnapshot(page), before);
 });

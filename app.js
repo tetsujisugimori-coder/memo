@@ -3885,7 +3885,8 @@ async function reconcileLocalScanCandidates({
       ...(markPendingChanges ? { pendingChanges: true } : {})
     });
   } else if (markPendingChanges) {
-    const protectedStatus = ["permission-required", "error", "unsupported"].includes(localSaveState.status);
+    const protectedStatus = localSaveState.errorCode === "local-output-conflict"
+      || ["permission-required", "error", "unsupported"].includes(localSaveState.status);
     setLocalSaveState(protectedStatus ? localSaveState.status : "pending", {
       pendingChanges: true,
       lastAttemptAt: localSaveState.lastAttemptAt,
