@@ -429,7 +429,8 @@ test("completion and a new exclusion serialize to pending without releasing anot
     const secondClaim = await localFs.claimWriteIntent(db, config, "second", binding);
     const excluded = await localFs.appendPendingExclusion(db, config, "notes/late.md", binding);
     const second = await localFs.completeWriteIntent(db, config, "second", binding, { status: "saved" });
-    return { claimed, wrongOwner, recorded, secondClaim, excluded, second };
+    const delayedScan = await localFs.putConfig(db, config, "state", { status: "saved" }, { binding });
+    return { claimed, wrongOwner, recorded, secondClaim, excluded, second, delayedScan };
   });
   assert.equal(result.claimed, true);
   assert.equal(result.wrongOwner, false);
@@ -437,6 +438,7 @@ test("completion and a new exclusion serialize to pending without releasing anot
   assert.equal(result.secondClaim, true);
   assert.ok(result.excluded.includes("notes/late.md"));
   assert.ok(result.second.pending.includes("notes/late.md"));
+  assert.equal(result.delayedScan.status, "pending");
   const final = await readConfig(page);
   assert.equal(final.state.status, "pending");
   assert.equal(final.state.pendingChanges, true);

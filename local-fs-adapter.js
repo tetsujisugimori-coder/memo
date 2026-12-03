@@ -137,7 +137,7 @@
 
   function putConfig(db, storeName, key, value, target) {
     if (target) {
-      return runConfigTransaction(db, storeName, "readwrite", (_store, read, _finish, put) => {
+      return runConfigTransaction(db, storeName, "readwrite", (_store, read, finish, put) => {
         read(TARGET_KEY, current => {
           checkTargetBinding(current, target.binding);
           read("state", state => read("writeIntent", intent => {
@@ -148,7 +148,15 @@
             if (block && !(block === "write-intent-pending" && recordsUnknown)) {
               throw Object.assign(new Error(), { code: block });
             }
-            put(key, value, "localTargetConfig");
+            const commit = next => {
+              put(key, next, "localTargetConfig");
+              finish(next);
+            };
+            if (key === "state" && value?.status === "saved" && current?.activeId) {
+              read(targetKey(current.activeId), exclusions => commit(withPendingExclusions(value, targetExclusions(exclusions).pending)));
+            } else {
+              commit(value);
+            }
           }));
         });
       });
@@ -243,6 +251,12 @@
       pending: validateExclusionPaths(value?.pending ?? []),
       committed: validateExclusionPaths(value?.committed ?? [])
     };
+  }
+
+  function withPendingExclusions(state, pending) {
+    return state.status === "saved" && pending.length
+      ? { ...state, status: "pending", pendingChanges: true }
+      : state;
   }
 
   async function initializeLocalTarget(db, storeName) {
@@ -482,9 +496,7 @@
               }
               read(targetKey(binding.activeId), value => {
                 const { pending } = targetExclusions(value);
-                const completedState = completion.status === "saved" && pending.length
-                  ? { ...completion, status: "pending", pendingChanges: true }
-                  : completion;
+                const completedState = withPendingExclusions(completion, pending);
                 put("state", completedState, "localWriteCompletion");
                 store.delete("writeIntent");
                 finish({ state: completedState, pending });

@@ -2917,8 +2917,13 @@ function setLocalSaveState(status, patch = {}, { persist = true } = {}) {
   // must not turn a normal in-progress save into a persisted legacy failure.
   const transient = status === "saving" || (status === "save-unknown" && localSaveState.errorCode === "write-intent-pending");
   if (persist && !transient && db && localSaveConfigVerified && !startupRecoveryActive) {
-    void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState, {
-      binding: localSaveTargetBinding
+    const requestedState = localSaveState;
+    const binding = localSaveTargetBinding;
+    void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", requestedState, { binding }).then((recorded) => {
+      if (recorded && recorded.status !== requestedState.status
+          && localSaveState === requestedState && localSaveTargetBinding === binding) {
+        setLocalSaveState(recorded.status, recorded, { persist: false });
+      }
     }).catch((error) => console.warn("Local save state persistence failed", error));
   }
   renderSaveStatus();
