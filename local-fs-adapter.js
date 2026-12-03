@@ -135,7 +135,24 @@
     });
   }
 
-  function putConfig(db, storeName, key, value) {
+  function putConfig(db, storeName, key, value, target) {
+    if (target) {
+      return runConfigTransaction(db, storeName, "readwrite", (_store, read, _finish, put) => {
+        read(TARGET_KEY, current => {
+          checkTargetBinding(current, target.binding);
+          read("state", state => read("writeIntent", intent => {
+            const block = targetWriteBlock(state, intent);
+            // Keep the existing durable failure. A current request may record
+            // a newly uncertain outcome while its intent still exists.
+            const recordsUnknown = key === "state" && value?.status === "save-unknown";
+            if (block && !(block === "write-intent-pending" && recordsUnknown)) {
+              throw Object.assign(new Error(), { code: block });
+            }
+            put(key, value, "localTargetConfig");
+          }));
+        });
+      });
+    }
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, "readwrite");
       transaction.objectStore(storeName).put({ key, value });
@@ -166,6 +183,10 @@
 
   function targetError() {
     return Object.assign(new Error("別のタブで保存先が変更されました。ページを再読み込みしてください。"), { code: "local-target-changed" });
+  }
+
+  function checkTargetBinding(current, expected) {
+    if (current?.activeId !== expected?.activeId || current?.epoch !== expected?.epoch) throw targetError();
   }
 
   function configStage(error, stage) {
@@ -297,7 +318,8 @@
     }
     return runConfigTransaction(db, storeName, "readwrite", (store, read, finish, put) => {
       read(TARGET_KEY, current => {
-        if (!isCurrent() || current?.epoch !== previous?.epoch) throw targetError();
+        if (!isCurrent()) throw targetError();
+        checkTargetBinding(current, previous);
         read("state", state => read("writeIntent", intent => {
           checkTargetWriteState(state, intent);
           const commit = exclusions => {
@@ -350,7 +372,8 @@
   function verifyLocalTarget(db, storeName, binding) {
     return runConfigTransaction(db, storeName, "readonly", (_store, read, finish) => {
       read(TARGET_KEY, current => {
-        if (!binding?.activeId || current?.epoch !== binding.epoch) throw targetError();
+        if (!binding?.activeId) throw targetError();
+        checkTargetBinding(current, binding);
         read("state", state => read("writeIntent", intent => {
           checkTargetWriteState(state, intent);
           finish(state);
@@ -418,11 +441,59 @@
         }
         next = [...pending];
         tx.objectStore(storeName).put({ key: targetKey(binding.activeId), value: { pending: next, committed: [...committed] } });
+        if (next.some(path => !previous.pending.includes(path))) {
+          const store = tx.objectStore(storeName);
+          const request = store.get("state");
+          request.onsuccess = () => {
+            const state = request.result?.value;
+            if (state && !state.pendingChanges && state.status !== "save-unknown") {
+              store.put({ key: "state", value: {
+                ...state, status: state.status === "saved" ? "pending" : state.status, pendingChanges: true
+              } });
+            }
+          };
+        }
       }, error => { failure = error; tx.abort(); });
     });
   }
 
-  function updateWriteIntent(db, storeName, owner, acquire) {
+  function updateWriteIntent(db, storeName, owner, acquire, binding, completion) {
+    if (binding !== undefined) {
+      return runConfigTransaction(db, storeName, "readwrite", (store, read, finish, put) => {
+        read(TARGET_KEY, current => {
+          if (!binding?.activeId) throw targetError();
+          checkTargetBinding(current, binding);
+          read("state", state => read("writeIntent", intent => {
+            const block = targetWriteBlock(state, intent);
+            if (block === "write-outcome-unknown") throw Object.assign(new Error(), { code: block });
+            if (acquire) {
+              if (intent !== undefined) { finish(false); return; }
+              read("settings", settings => {
+                if (settings?.enabled !== true) { finish(false); return; }
+                store.add({ key: "writeIntent", value: owner });
+                finish(true);
+              });
+            } else {
+              if (intent !== owner) { finish(false); return; }
+              if (!completion) {
+                store.delete("writeIntent");
+                finish(true);
+                return;
+              }
+              read(targetKey(binding.activeId), value => {
+                const { pending } = targetExclusions(value);
+                const completedState = completion.status === "saved" && pending.length
+                  ? { ...completion, status: "pending", pendingChanges: true }
+                  : completion;
+                put("state", completedState, "localWriteCompletion");
+                store.delete("writeIntent");
+                finish({ state: completedState, pending });
+              });
+            }
+          }));
+        });
+      });
+    }
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, "readwrite");
       const store = transaction.objectStore(storeName);
@@ -445,8 +516,9 @@
   }
 
   const api = {
-    claimWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, true),
-    completeWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, false),
+    targetTransactionsVersion: 1,
+    claimWriteIntent: (db, storeName, owner, binding) => updateWriteIntent(db, storeName, owner, true, binding),
+    completeWriteIntent: (db, storeName, owner, binding, completion) => updateWriteIntent(db, storeName, owner, false, binding, completion),
     appendPendingExclusion: (db, storeName, path, binding) => updatePendingExclusions(db, storeName, { append: [path], binding }),
     removePendingExclusions: (db, storeName, paths, binding) => updatePendingExclusions(db, storeName, { remove: paths, binding }),
     initializeLocalTarget, selectLocalTarget, verifyLocalTarget, targetWriteBlock, getTargetExclusions, readTargetExclusions,

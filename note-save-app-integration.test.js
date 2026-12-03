@@ -1463,7 +1463,7 @@ test("実performLocalWorkspaceSaveのファイル待機中編集は固定snapsho
   assert.equal(harness.foundation.getState("A").dirty, false);
 });
 
-test("実performLocalWorkspaceSaveのmetadata transaction失敗はdraft・dirtyを保ち保存中からerrorへ遷移する", async () => {
+test("実performLocalWorkspaceSaveは出力後のmetadata transaction失敗でdraft・dirtyと保存意図を保持する", async () => {
   const metadataStarted = deferred();
   const releaseMetadata = deferred();
   const metadataError = new Error("actual metadata transaction aborted");
@@ -1493,8 +1493,9 @@ test("実performLocalWorkspaceSaveのmetadata transaction失敗はdraft・dirty�
   const syncState = localFs.jsonFiles.get("sync-state.json");
   const aMarkdown = localFs.files.get(`notes/${syncState.notes.A.fileName}`);
   assert.equal(syncState.notes.A.hash, contentHash(aMarkdown));
-  assert.deepEqual(Array.from(harness.state().localSaveStatusHistory), ["saving", "error"]);
-  assert.equal(harness.state().localSaveState.status, "error");
+  assert.deepEqual(Array.from(harness.state().localSaveStatusHistory), ["saving", "save-unknown"]);
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(await localFs.claimWriteIntent(null, "local-config", "second-owner"), false);
   assert.equal(harness.state().renderListCount, 0);
 });
 
@@ -1528,8 +1529,9 @@ test("実performLocalWorkspaceSaveはファイル待機中にtombstone化され�
   assert.equal(harness.foundation.isTerminal("A"), true);
   assert.equal(harness.foundation.terminalError("A")?.tombstone?.deletionId, tombstone.deletionId);
   assert.equal((await harness.storedNotes())[0].localSavedAt, undefined);
-  assert.equal(harness.state().localSaveState.status, "error");
-  assert.equal(harness.state().localSaveStatusHistory.at(-1), "error");
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(harness.state().localSaveStatusHistory.at(-1), "save-unknown");
+  assert.equal(await localFs.claimWriteIntent(null, "local-config", "second-owner"), false);
 });
 
 test("ローカル保存メタデータ200件のbatchは一覧を1回だけ更新し語句索引を無効化しない", async () => {

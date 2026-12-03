@@ -376,6 +376,73 @@ test("startup keeps the save state, settings and exclusions from one target gene
   });
 });
 
+test("stale target writers cannot replace newer configuration or clear UNKNOWN", async t => {
+  const { page, context } = await fixture(t, "none");
+  await page.waitForFunction(() => localSaveConfigVerified);
+  const peer = await context.newPage();
+  await addFaultControl(peer, "none");
+  await boot(peer);
+  await peer.waitForFunction(() => localSaveConfigVerified);
+  await peer.evaluate(async () => {
+    fixture.selection = "other";
+    assertFixture(await selectLocalSaveFolder());
+    await localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", {
+      status: "save-unknown", pendingChanges: true, errorCode: "synthetic-unknown"
+    }, { binding: localSaveTargetBinding });
+
+    function assertFixture(selected) {
+      if (!selected) throw new Error("Fixture could not register the other target");
+    }
+  });
+  const before = await readConfig(peer);
+  const attempts = await page.evaluate(async () => {
+    const binding = localSaveTargetBinding;
+    const options = { binding };
+    const config = LOCAL_CONFIG_STORE_NAME;
+    const operations = [
+      () => localFs.putConfig(db, config, "settings", { enabled: false }, options),
+      () => localFs.putConfig(db, config, "state", { status: "saved" }, options),
+      () => localFs.claimWriteIntent(db, config, "stale", binding),
+      () => localFs.completeWriteIntent(db, config, "stale", binding, { status: "saved" }),
+      () => localFs.appendPendingExclusion(db, config, "notes/stale.md", binding)
+    ];
+    return Promise.all(operations.map(async run => {
+      try { await run(); return "unexpected"; }
+      catch (error) { return error.code; }
+    }));
+  });
+  assert.deepEqual(attempts, Array(5).fill("local-target-changed"));
+  assert.equal(before.active, "other");
+  assert.equal(before.state.status, "save-unknown");
+  assert.deepEqual(await readConfig(peer), before);
+});
+
+test("completion and a new exclusion serialize to pending without releasing another owner's intent", async t => {
+  const { page } = await fixture(t, "none");
+  await page.waitForFunction(() => localSaveConfigVerified);
+  const result = await page.evaluate(async () => {
+    const config = LOCAL_CONFIG_STORE_NAME;
+    const binding = localSaveTargetBinding;
+    const claimed = await localFs.claimWriteIntent(db, config, "current", binding);
+    const wrongOwner = await localFs.completeWriteIntent(db, config, "other", binding, { status: "saved" });
+    const recorded = await localFs.completeWriteIntent(db, config, "current", binding, { status: "saved" });
+    const secondClaim = await localFs.claimWriteIntent(db, config, "second", binding);
+    const excluded = await localFs.appendPendingExclusion(db, config, "notes/late.md", binding);
+    const second = await localFs.completeWriteIntent(db, config, "second", binding, { status: "saved" });
+    return { claimed, wrongOwner, recorded, secondClaim, excluded, second };
+  });
+  assert.equal(result.claimed, true);
+  assert.equal(result.wrongOwner, false);
+  assert.equal(result.recorded.state.status, "pending");
+  assert.equal(result.secondClaim, true);
+  assert.ok(result.excluded.includes("notes/late.md"));
+  assert.ok(result.second.pending.includes("notes/late.md"));
+  const final = await readConfig(page);
+  assert.equal(final.state.status, "pending");
+  assert.equal(final.state.pendingChanges, true);
+  assert.equal(final.intent, undefined);
+});
+
 test("a write intent acquired during the picker blocks registration", async t => {
   const { page, context } = await fixture(t, "migration");
   await waitStatus(page, "error");
