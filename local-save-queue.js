@@ -6,13 +6,16 @@
     let tail = Promise.resolve();
     let waiting = [];
     let pendingReason = "change";
+    let pendingRequest;
 
     function start() {
       if (!waiting.length) return tail;
       const batch = waiting;
       waiting = [];
       const reason = pendingReason;
-      const execution = tail.catch(() => undefined).then(() => run(reason));
+      const request = pendingRequest;
+      pendingRequest = undefined;
+      const execution = tail.catch(() => undefined).then(() => run(reason, request));
       tail = execution;
       execution.then(
         (value) => batch.forEach(({ resolve }) => resolve(value)),
@@ -21,8 +24,9 @@
       return tail;
     }
 
-    function enqueue(reason = "change") {
+    function enqueue(reason = "change", request) {
       pendingReason = reason;
+      pendingRequest = request;
       clearTimeout(timer);
       const promise = new Promise((resolve, reject) => waiting.push({ resolve, reject }));
       timer = setTimeout(() => {

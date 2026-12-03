@@ -267,7 +267,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   const reconnectFlow = extractFunction(app, "reconnectLocalSaveFolder");
   const disconnectFlow = extractFunction(app, "disconnectLocalSaveFolder");
 
-  assert.match(saveFlow, /const request = createLocalSaveRequest\(reason\)/);
+  assert.match(saveFlow, /request = createLocalSaveRequest\(reason\)/);
   assert.match(saveFlow, /ensureWorkspaceLayout\(request\.directoryHandle, assertCurrent\)/);
   assert.doesNotMatch(saveFlow, /ensureWorkspaceLayout\(localDirectoryHandle\)/);
   assert.ok(saveFlow.indexOf("if (!localSaveRequestIsCurrent(request))") < saveFlow.indexOf("await applyLocalSaveMetadata(plans, {"));
@@ -286,7 +286,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
   assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(initializeFlow, /localFs\.initializeLocalTarget\(db, LOCAL_CONFIG_STORE_NAME\)/);
-  assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
+  assert.match(selectFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
 });
@@ -640,10 +640,10 @@ test("最後に書いたハッシュと異なる外部変更を自動上書き�
 });
 
 test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", () => {
-  assert.match(html, /local-save-state\.js\?v=0\.5\.0-5/);
-  assert.match(html, /local-save-queue\.js\?v=0\.5\.0-3/);
+  assert.match(html, /local-save-state\.js\?v=0\.5\.0-6/);
+  assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
-  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
+  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
   assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
@@ -1165,11 +1165,12 @@ test("本番ローカル保存は固定snapshotとrevision境界を使い、失�
   const boundarySource = extractFunction(app, "localSaveBoundaryChanged");
   const savingIndex = source.indexOf('setLocalSaveState("saving"');
   const metadataBatchIndex = source.indexOf("await applyLocalSaveMetadata");
-  const savedIndex = source.indexOf('setLocalSaveState(changedDuringSave ? "pending" : "saved"');
+  const commitIndex = source.indexOf("await releaseIntent(completed)");
+  const savedIndex = source.indexOf('setLocalSaveState(changedAfterCommitStarted ? "pending" : persistedStatus');
   const failureIndex = source.indexOf("const failure = classifyLocalSaveFailure(error)");
 
   assert.ok(savingIndex >= 0 && savingIndex < metadataBatchIndex);
-  assert.ok(metadataBatchIndex < savedIndex);
+  assert.ok(metadataBatchIndex < commitIndex && commitIndex < savedIndex);
   assert.ok(savedIndex < failureIndex);
   assert.match(source, /getAllNotes\(\)\)\.map\(cloneNoteSnapshot\)/);
   assert.match(source, /startRevision: normalizeNoteRevision\(note\.revision\)/);
@@ -1214,8 +1215,8 @@ test("起動時はローカルMarkdownを走査・書込みせず保存状態だ
 
 test("IndexedDB側の編集ではローカルを書かず、明示保存だけがMarkdownとsync-stateを更新する", async () => {
   const manualFlow = extractFunction(app, "saveLocalWorkspaceNow");
-  assert.ok(manualFlow.indexOf("flushBrowserSave: flushSave") < manualFlow.indexOf("scan: () => scanExternalLocalMarkdown"));
-  assert.ok(manualFlow.indexOf("scan: () => scanExternalLocalMarkdown") < manualFlow.indexOf("requestLocalSave: () => queueLocalWorkspaceSave(reason)"));
+  assert.ok(manualFlow.indexOf("flushBrowserSave: flushSave") < manualFlow.indexOf("scan: () => scan("));
+  assert.ok(manualFlow.indexOf("scan: () => scan(") < manualFlow.indexOf("requestLocalSave: () => queueLocalWorkspaceSave(reason, request)"));
   const selected = new MockDirectoryHandle("保存先");
   const layout = await localFs.ensureWorkspaceLayout(selected);
   const originalNote = {
@@ -1549,7 +1550,8 @@ test("フォーカス復帰では走査せず、手動再スキャンだけが�
 
 test("競合解決は選択したメモ・ファイル・確認済みhashだけに限定し、保留中は候補を残す", () => {
   assert.match(app, /const localConflictResolutions = new Map\(\)/);
-  assert.match(app, /!resolvedConflicts\.has\(note\.id\) && previous\.hash/);
+  const saveFlow = extractFunction(app, "performLocalWorkspaceSave");
+  assert.match(saveFlow, /const resolution = resolvedConflicts\.get\(note\.id\);[\s\S]*?if \(!resolution\) \{[\s\S]*?hasExternalModification\(previous\.hash/);
   assert.match(app, /localConflictResolutionMatches\(resolution/);
   assert.match(app, /invalidatedResolutionNoteIds\.forEach/);
   assert.doesNotMatch(app, /forceNextLocalSave/);
@@ -1634,7 +1636,7 @@ test("権限は起動時に照会だけ行い、利用者操作時の再接続�
 test("IndexedDB成功後は要保存だけを記録し、ローカル書込みを予約しない", () => {
   assert.match(app, /transaction\.oncomplete = \(\) => \{\s*notifyMemoChanged\(savedNote\);\s*markLocalWorkspacePending\(\)/);
   assert.equal((app.match(/queueLocalWorkspaceSave\(/g) || []).length, 2);
-  assert.match(app, /async function saveLocalWorkspaceNow[\s\S]*queueLocalWorkspaceSave\(reason\)/);
+  assert.match(app, /async function saveLocalWorkspaceNow[\s\S]*queueLocalWorkspaceSave\(reason, request\)/);
   assert.match(app, /await putNote\(note\)[\s\S]*setSaveStatus\("saved", note\.updatedAt\)/);
   assert.doesNotMatch(extractFunction(app, "performLocalWorkspaceSave"), /deleteAttachmentRecord|deleteCurrentNote/);
 });

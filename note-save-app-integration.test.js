@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { webcrypto } = require("node:crypto");
 const fs = require("node:fs");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -47,6 +48,7 @@ const scheduleSaveSource = sourceBetween("function scheduleSave(", "function cap
 const typingInputSource = sourceBetween("function handleTitleTypingInput", "function shouldForceUndoSnapshot");
 const updateTagsSource = sourceBetween("async function updateCurrentNoteTags", "function setNoteTagStatus");
 const localSaveTargetSource = sourceBetween("async function localSaveTargetsMatch", "async function persistLocalSaveSettings");
+const localSavePreflightSource = sourceBetween("async function optionalLocalText", "function buildLocalSaveLiveNoteIndex");
 const localSaveMetadataSource = sourceBetween("function buildLocalSaveLiveNoteIndex", "async function performLocalWorkspaceSave");
 const performLocalWorkspaceSaveSource = sourceBetween("async function performLocalWorkspaceSave", "async function selectLocalSaveFolder");
 const updateNotesTransactionSource = sourceBetween("function prepareNoteSnapshotsInTransaction", "function collectionExists");
@@ -276,6 +278,7 @@ function createHarness({
   const defaultLocalFsDriver = {
     name: "mock-local-folder",
     async queryPermission() { return "granted"; },
+    async resolveWorkspaceRoot() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async ensureWorkspaceLayout(root) { return { root }; },
     async readJson(_root, _path, fallback) { return structuredClone(fallback); },
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
@@ -327,7 +330,8 @@ function createHarness({
     rewriteMemoLinksFromRenameNotification,
     structuredClone,
     initialNotes,
-    crypto: { randomUUID: () => `request-${Math.random()}` },
+    Blob,
+    crypto: { randomUUID: () => `request-${Math.random()}`, subtle: webcrypto.subtle },
     writer: persistingWriter,
     persistCodexThread,
     storedNotesForHarness: async () => [...storedNotesById.values()].map((note) => structuredClone(note)),
@@ -590,14 +594,6 @@ function createHarness({
       localSaveState = transitionLocalSaveState(localSaveState, status, patch);
       localSaveStatusHistory.push(status);
     }
-    async function optionalLocalText(root, path) {
-      try { return await localFs.readText(root, path); }
-      catch (error) {
-        if (error?.name === "NotFoundError") return null;
-        throw error;
-      }
-    }
-
     function saveCurrentDraftMirror(noteId = currentId) {
       if (!noteId || noteId !== currentId) return false;
       const note = currentNote();
@@ -630,6 +626,7 @@ function createHarness({
     ${typingInputSource}
     ${updateTagsSource}
     ${localSaveTargetSource}
+    ${localSavePreflightSource}
     ${localSaveMetadataSource}
     ${performLocalWorkspaceSaveSource}
 
@@ -833,14 +830,17 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
     files,
     jsonFiles,
     async queryPermission() { return "granted"; },
+    async resolveWorkspaceRoot(root) { return root; },
     async ensureWorkspaceLayout(root) { return { root }; },
     async readJson(_root, path, fallback) {
       return jsonFiles.has(path) ? structuredClone(jsonFiles.get(path)) : structuredClone(fallback);
     },
     async readText(_root, path) {
       if (files.has(path)) return files.get(path);
+      if (jsonFiles.has(path)) return `${JSON.stringify(jsonFiles.get(path), null, 2)}\n`;
       throw Object.assign(new Error(`not found: ${path}`), { name: "NotFoundError" });
     },
+    async readFile(root, path) { return new Blob([await this.readText(root, path)]); },
     async writeFile(_root, path, content) {
       await beforeWriteFile(path, content);
       files.set(path, content);
@@ -1463,7 +1463,7 @@ test("実performLocalWorkspaceSaveのファイル待機中編集は固定snapsho
   assert.equal(harness.foundation.getState("A").dirty, false);
 });
 
-test("実performLocalWorkspaceSaveのmetadata transaction失敗はdraft・dirtyを保ち保存中からerrorへ遷移する", async () => {
+test("実performLocalWorkspaceSaveは出力後のmetadata transaction失敗でdraft・dirtyと保存意図を保持する", async () => {
   const metadataStarted = deferred();
   const releaseMetadata = deferred();
   const metadataError = new Error("actual metadata transaction aborted");
@@ -1493,8 +1493,9 @@ test("実performLocalWorkspaceSaveのmetadata transaction失敗はdraft・dirty�
   const syncState = localFs.jsonFiles.get("sync-state.json");
   const aMarkdown = localFs.files.get(`notes/${syncState.notes.A.fileName}`);
   assert.equal(syncState.notes.A.hash, contentHash(aMarkdown));
-  assert.deepEqual(Array.from(harness.state().localSaveStatusHistory), ["saving", "error"]);
-  assert.equal(harness.state().localSaveState.status, "error");
+  assert.deepEqual(Array.from(harness.state().localSaveStatusHistory), ["saving", "save-unknown"]);
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(await localFs.claimWriteIntent(null, "local-config", "second-owner"), false);
   assert.equal(harness.state().renderListCount, 0);
 });
 
@@ -1528,8 +1529,9 @@ test("実performLocalWorkspaceSaveはファイル待機中にtombstone化され�
   assert.equal(harness.foundation.isTerminal("A"), true);
   assert.equal(harness.foundation.terminalError("A")?.tombstone?.deletionId, tombstone.deletionId);
   assert.equal((await harness.storedNotes())[0].localSavedAt, undefined);
-  assert.equal(harness.state().localSaveState.status, "error");
-  assert.equal(harness.state().localSaveStatusHistory.at(-1), "error");
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(harness.state().localSaveStatusHistory.at(-1), "save-unknown");
+  assert.equal(await localFs.claimWriteIntent(null, "local-config", "second-owner"), false);
 });
 
 test("ローカル保存メタデータ200件のbatchは一覧を1回だけ更新し語句索引を無効化しない", async () => {

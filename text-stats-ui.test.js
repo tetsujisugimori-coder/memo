@@ -48,7 +48,7 @@ test("下部保存チップは実際のブラウザ状態と未設定ローカ�
   assert.match(html, /id="localSaveStatusBtn"[^>]*aria-controls="localSavePopover"/);
   assert.match(html, /id="localSaveStatusBtn"[\s\S]*id="localSaveSuccessTime"[^>]*>—<\/time>/);
   assert.match(html, /id="browserSaveStatusBtn"[\s\S]*id="browserSaveSuccessTime"[^>]*>—<\/time>/);
-  assert.match(app, /function performLocalWorkspaceSave\(reason = "change"\)/);
+  assert.match(app, /function performLocalWorkspaceSave\(reason = "change", request = createLocalSaveRequest\(reason\)\)/);
   assert.match(app, /function browserSaveStatusModel\(\)/);
   assert.match(app, /function localSaveStatusModel\(\)/);
   assert.match(app, /localSaveLabel\(localSaveState\.status\)/);
