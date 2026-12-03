@@ -1137,6 +1137,8 @@ let localSavePermissionApprovedGeneration = -1;
 let localSaveAttemptEpoch = 0;
 let localSaveOutcomeUnknown = false;
 let localSaveConfigVerified = false;
+let localLegacyRecoveryHandle = null;
+let localFolderSelectionInProgress = false;
 let localSaveSettings = { enabled: false };
 let localSaveState = createLocalSaveState();
 let localSyncState = normalizeSyncState();
@@ -2902,7 +2904,7 @@ function deleteCollectionRecord(id) {
   });
 }
 
-function setLocalSaveState(status, patch = {}) {
+function setLocalSaveState(status, patch = {}, { persist = true } = {}) {
   // An unresolved write is a stronger state than a permission or UI status.
   // Do not persist a weaker status which would authorize retry after reload.
   if (localSaveOutcomeUnknown && status !== "save-unknown") {
@@ -2914,7 +2916,7 @@ function setLocalSaveState(status, patch = {}) {
   // The write intent is stored separately. Observing another tab's intent
   // must not turn a normal in-progress save into a persisted legacy failure.
   const transient = status === "saving" || (status === "save-unknown" && localSaveState.errorCode === "write-intent-pending");
-  if (!transient && db && localSaveConfigVerified && !startupRecoveryActive) void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState).catch((error) => console.warn("Local save state persistence failed", error));
+  if (persist && !transient && db && localSaveConfigVerified && !startupRecoveryActive) void localFs.putConfig(db, LOCAL_CONFIG_STORE_NAME, "state", localSaveState).catch((error) => console.warn("Local save state persistence failed", error));
   renderSaveStatus();
   renderLocalFolderSettings();
   renderLocalSaveWarning();
@@ -2986,6 +2988,27 @@ function localSavePermissionIsApproved() {
     && !startupRecoveryActive && !localSaveOutcomeUnknown
     && localSaveState.status !== "save-unknown";
 }
+
+function recordLocalConfigFailure(error, stage) {
+  const name = /^[A-Za-z]+Error$/.test(error?.name) ? error.name : "Error";
+  startupJournal.record(error?.localConfigStage || error?.stage || stage, "error:" + name);
+}
+
+function showLocalTargetWriteBlock(code) {
+  localSaveOutcomeUnknown = code === "write-outcome-unknown";
+  setLocalSaveState("save-unknown", {
+    pendingChanges: true, errorCode: code,
+    errorMessage: "別のタブの保存中か、前回の保存結果が未確認です。完了を確認してからページを再読み込みしてください。",
+    requiresUserAction: true
+  }, { persist: false });
+}
+
+function canChangeLocalSaveFolder() {
+  return (localSaveConfigVerified || Boolean(localLegacyRecoveryHandle))
+    && !startupRecoveryActive && !localSaveOutcomeUnknown && !localFolderSelectionInProgress
+    && !["saving", "save-unknown"].includes(localSaveState.status);
+}
+
 function startLocalFolderInitialization() {
   const epoch = ++localFolderInitEpoch;
   startupJournal.record("localFolderInitialization", "start");
@@ -2998,12 +3021,19 @@ function startLocalFolderInitialization() {
     ++localFolderInitEpoch; // Reject callbacks from a previously timed-out attempt.
     localSavePermissionApprovedGeneration = -1;
     startupJournal.record("localFolderInitialization", error?.code === "STARTUP_TIMEOUT" ? "timeout" : "error");
+    recordLocalConfigFailure(error, "localFolderInitialization");
+    if (["write-outcome-unknown", "write-intent-pending"].includes(error?.code)) {
+      showLocalTargetWriteBlock(error.code);
+      return;
+    }
     setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : "error", {
       pendingChanges: localSaveState.pendingChanges || localWorkspaceChangeVersion > 0,
       errorCode: error?.code || error?.name || "local-init",
-      errorMessage: "保存先の確認を完了できませんでした。メモの閲覧は可能ですが、ローカル保存は停止しています。",
+      errorMessage: localLegacyRecoveryHandle
+        ? "以前の保存先を登録できませんでした。「再接続」するか、フォルダを選び直してください。"
+        : "保存先の確認を完了できませんでした。メモの閲覧は可能ですが、ローカル保存は停止しています。",
       requiresUserAction: true
-    });
+    }, { persist: false });
   });
 }
 
@@ -3013,22 +3043,23 @@ async function persistLocalSaveSettings() {
 
 async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
   const current = () => epoch === localFolderInitEpoch && !startupRecoveryActive;
-  const readConfig = (key) => startupResilience.withDeadline(
-    () => localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, key),
-    startupResilience.LIMITS.localConfig, "localConfig:" + key
-  );
   localSaveConfigVerified = false;
   const support = localSupport();
-  const settings = await readConfig("settings");
-  const { handle, binding } = await startupResilience.withDeadline(
+  const { settings, storedState, writeBlock, handle, binding, exclusions, legacyHandle, migrationError } = await startupResilience.withDeadline(
     () => localFs.initializeLocalTarget(db, LOCAL_CONFIG_STORE_NAME), startupResilience.LIMITS.localConfig, "localTargetConfig"
   );
-  const exclusions = binding?.activeId ? await startupResilience.withDeadline(
-    () => localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, binding), startupResilience.LIMITS.localConfig, "localTargetExclusions"
-  ) : null;
-  const storedState = await readConfig("state");
-  const writeIntent = await readConfig("writeIntent");
   if (!current()) return false;
+  localSaveState = createLocalSaveState({
+    ...storedState, pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
+  });
+  if (writeBlock) {
+    showLocalTargetWriteBlock(writeBlock);
+    return true;
+  }
+  if (migrationError) {
+    localLegacyRecoveryHandle = legacyHandle;
+    throw migrationError;
+  }
   await setLocalSaveTarget(handle, current);
   if (!current()) return false;
   localSaveSettings = { enabled: Boolean(settings?.enabled) };
@@ -3039,36 +3070,18 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
     pendingChanges: Boolean(storedState?.pendingChanges) || localWorkspaceChangeVersion > 0
   });
   localSaveConfigVerified = true;
-  // A browser closed during a previous write has no confirmed outcome either.
-  if (["save-unknown", "saving"].includes(storedState?.status)) {
-    localSaveOutcomeUnknown = true;
-    setLocalSaveState("save-unknown", {
-      pendingChanges: true, errorCode: "write-outcome-unknown",
-      errorMessage: "前回のローカル保存の完了が確認できません。照合が終わるまで再保存しません。",
-      requiresUserAction: true
-    });
-    return true;
-  }
-  if (writeIntent) {
-    setLocalSaveState("save-unknown", {
-      pendingChanges: true, errorCode: "write-intent-pending",
-      errorMessage: "別のタブの保存中か、前回の保存結果が未確認です。完了を確認してからページを再読み込みしてください。",
-      requiresUserAction: true
-    });
-    return true;
-  }
   if (!support.supported) {
-    setLocalSaveState("unsupported", { errorCode: "unsupported", errorMessage: support.reason, requiresUserAction: false });
+    setLocalSaveState("unsupported", { errorCode: "unsupported", errorMessage: support.reason, requiresUserAction: false }, { persist: false });
     return true;
   }
   if (!localDirectoryHandle || !localSaveSettings.enabled) {
     // Do not wipe pendingChanges when there is no configured folder.
-    setLocalSaveState("unconfigured", { directoryName: localDirectoryHandle?.name || "", requiresUserAction: false });
+    setLocalSaveState("unconfigured", { directoryName: localDirectoryHandle?.name || "", requiresUserAction: false }, { persist: false });
     return true;
   }
   setLocalSaveState("permission-checking", {
     directoryName: localDirectoryHandle.name, pendingChanges: localSaveState.pendingChanges
-  });
+  }, { persist: false });
   const generation = localSaveTargetGeneration;
   const permission = await startupResilience.withDeadline(
     () => localFs.queryPermission(localDirectoryHandle, "readwrite"),
@@ -3079,7 +3092,7 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
     setLocalSaveState("permission-required", {
       directoryName: localDirectoryHandle.name, errorCode: "permission",
       errorMessage: "保存先への読み書き権限を再接続してください。"
-    });
+    }, { persist: false });
     return true;
   }
   localSavePermissionApprovedGeneration = generation;
@@ -3156,6 +3169,70 @@ async function optionalLocalText(root, path) {
     if (error?.name === "NotFoundError") return null;
     throw error;
   }
+}
+
+function localOutputConflict(path) {
+  return Object.assign(new Error(`保存予定の「${path}」を安全に更新できません。既存ファイルと除外設定を確認してください。`), { code: "local-output-conflict" });
+}
+
+async function localOutputHash(content) {
+  const bytes = await new Blob([content]).arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isLegacyWorkspaceManifest(text, savedAt, plannedManifest) {
+  if (!savedAt || !text) return false;
+  let existing;
+  try { existing = JSON.parse(text); } catch { return false; }
+  const counts = ["notesCount", "collectionsCount", "tagsCount", "assetsCount"];
+  if (typeof existing?.appVersion !== "string" || !counts.every((key) => Number.isSafeInteger(existing[key]) && existing[key] >= 0)) return false;
+  const expected = { ...plannedManifest, appVersion: existing.appVersion, savedAt, exportedAt: savedAt };
+  for (const key of counts) expected[key] = existing[key];
+  return text === `${JSON.stringify(expected, null, 2)}\n`;
+}
+
+async function preflightLocalOutput({ root, storedSync, nextSync, backupFiles, manifest }) {
+  const pathKey = (path) => String(path).replace(/\\/g, "/").toLowerCase();
+  const reserved = new Set(nextSync.excluded.map(pathKey));
+  const managedAssets = new Set(Object.values(storedSync.assets).map((asset) => pathKey(`assets/${asset?.fileName}`)));
+  const unchanged = new Set();
+  const metadataHashes = {};
+  for (const file of [...backupFiles, { name: "sync-state.json" }]) {
+    const key = pathKey(file.name);
+    if (reserved.has(key)) throw localOutputConflict(file.name);
+    reserved.add(key);
+    if (key.startsWith("notes/") || key === "sync-state.json") continue;
+
+    const current = root ? await localFs.readFile(root, file.name).catch((error) => {
+      if (error?.name === "NotFoundError") return null;
+      throw error;
+    }) : null;
+    if (key.startsWith("assets/")) {
+      if (!current && managedAssets.has(key)) throw localOutputConflict(file.name);
+      if (current) {
+        if (await localOutputHash(current) !== await localOutputHash(file.content)) throw localOutputConflict(file.name);
+        unchanged.add(file.name);
+      }
+      continue;
+    }
+
+    const plannedHash = await localOutputHash(file.content);
+    metadataHashes[file.name] = plannedHash;
+    const previousHash = storedSync.metadataHashes?.[file.name];
+    if (!current) {
+      if (previousHash || storedSync.savedAt) throw localOutputConflict(file.name);
+      continue;
+    }
+    const currentHash = await localOutputHash(current);
+    if (currentHash === plannedHash) {
+      unchanged.add(file.name);
+      continue;
+    }
+    if (previousHash ? currentHash === previousHash : key === "manifest.json" && isLegacyWorkspaceManifest(await current.text(), storedSync.savedAt, manifest)) continue;
+    throw localOutputConflict(file.name);
+  }
+  return { metadataHashes, unchanged };
 }
 
 function buildLocalSaveLiveNoteIndex(onVisit = null) {
@@ -3357,10 +3434,19 @@ async function performLocalWorkspaceSave(reason = "change") {
     // Check the shared target and snapshot exclusions before touching the folder.
     const sharedExclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding);
     if (!localSaveRequestIsCurrent(request)) return false;
-    const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
-    const storedSync = await localFs.readJson(layout.root, "sync-state.json", normalizeSyncState());
+    const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false).catch((error) => {
+      if (error?.name === "NotFoundError") return null;
+      throw error;
+    });
+    const syncText = root ? await optionalLocalText(root, "sync-state.json") : null;
+    const rawSync = syncText === null ? normalizeSyncState() : JSON.parse(syncText);
+    if (rawSync?.formatVersion !== 1 || [rawSync.notes, rawSync.assets].some((section) =>
+      !section || typeof section !== "object" || Array.isArray(section)) || !Array.isArray(rawSync.excluded)) {
+      throw localOutputConflict("sync-state.json");
+    }
+    const storedSync = normalizeSyncState(rawSync);
     const acceptedExclusions = sharedExclusions.pending;
-    const nextSync = normalizeSyncState(storedSync);
+    const nextSync = { ...storedSync, notes: { ...storedSync.notes }, assets: { ...storedSync.assets } };
     nextSync.excluded = [...new Set([...nextSync.excluded, ...sharedExclusions.committed, ...acceptedExclusions])];
     const storedCollections = await getAllCollections();
     const storedTags = await getAllTagDefinitions();
@@ -3381,8 +3467,12 @@ async function performLocalWorkspaceSave(reason = "change") {
       });
       const markdown = serializeLocalNote(savedNote, savedNote.body, attachmentFiles);
       const hash = contentHash(markdown);
-      if (!resolvedConflicts.has(note.id) && previous.hash) {
-        const currentText = await optionalLocalText(layout.root, `notes/${fileName}`);
+      if (!resolution) {
+        const writePath = `notes/${fileName}`;
+        const currentText = root ? await optionalLocalText(root, writePath) : null;
+        if ((currentText === null && previous.hash) || (currentText !== null && !previous.hash)) {
+          throw localOutputConflict(writePath);
+        }
         const currentHash = currentText == null ? null : contentHash(currentText);
         const currentComparableHash = currentText == null ? null : managedMarkdownComparableHash(currentText);
         const nextComparableHash = managedMarkdownComparableHash(markdown);
@@ -3419,7 +3509,7 @@ async function performLocalWorkspaceSave(reason = "change") {
       const resolution = resolvedConflicts.get(plan.note.id);
       if (!resolution) continue;
       const writePath = `notes/${plan.fileName}`;
-      const currentText = await optionalLocalText(layout.root, resolution.confirmedPath);
+      const currentText = root ? await optionalLocalText(root, resolution.confirmedPath) : null;
       const currentLocalHash = currentText == null ? null : contentHash(currentText);
       if (localConflictResolutionMatches(resolution, {
         noteId: plan.note.id,
@@ -3432,9 +3522,14 @@ async function performLocalWorkspaceSave(reason = "change") {
       conflict.code = "conflict";
       throw conflict;
     }
+    const preflight = await preflightLocalOutput({ root, storedSync, nextSync, backupFiles, manifest });
+    nextSync.metadataHashes = preflight.metadataHashes;
+    if (!localSaveRequestIsCurrent(request)) return false;
+    filesMayBePartial = true;
+    const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
     for (const file of backupFiles) {
       if (!localSaveRequestIsCurrent(request)) return false;
-      filesMayBePartial = true;
+      if (preflight.unchanged.has(file.name)) continue;
       await localFs.writeFile(layout.root, file.name, file.content, assertCurrent);
     }
     if (!localSaveRequestIsCurrent(request)) return false;
@@ -3496,49 +3591,87 @@ async function performLocalWorkspaceSave(reason = "change") {
   }
 }
 
-async function selectLocalSaveFolder() {
-  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
+async function selectLocalSaveFolder(reconnectLegacy = false) {
+  if (!canChangeLocalSaveFolder() || !localSupport().supported) return false;
+  const legacyHandle = localLegacyRecoveryHandle;
+  const expected = localSaveTargetBinding;
   ++localFolderInitEpoch;
   const selectionEpoch = ++localFolderSelectionEpoch;
-  const support = localSupport();
-  if (!support.supported) {
-    setLocalSaveState("unsupported", { errorCode: "unsupported", errorMessage: support.reason, requiresUserAction: false });
-    return;
-  }
+  const current = () => selectionEpoch === localFolderSelectionEpoch && !startupRecoveryActive && !localSaveOutcomeUnknown;
+  localFolderSelectionInProgress = true;
+  renderLocalFolderSettings();
+  let stage = "selectDirectory";
+  let connected = false;
   try {
-    const handle = await localFs.selectDirectory(window);
+    const handle = reconnectLegacy ? legacyHandle : await localFs.selectDirectory(window);
+    stage = reconnectLegacy ? "reconnectLegacyPermission" : "selectFolderPermission";
     const permission = await startupResilience.withDeadline(
-      () => localFs.queryPermission(handle, "readwrite"), startupResilience.LIMITS.permission, "selectFolderPermission"
+      () => reconnectLegacy ? localFs.requestPermission(handle, "readwrite") : localFs.queryPermission(handle, "readwrite"),
+      startupResilience.LIMITS.permission, stage
     );
-    if (permission !== "granted" && await startupResilience.withDeadline(
-      () => localFs.requestPermission(handle, "readwrite"), startupResilience.LIMITS.permission, "selectFolderRequest"
-    ) !== "granted") throw new Error("保存先への読み書き権限が許可されませんでした");
-    if (selectionEpoch !== localFolderSelectionEpoch) return false;
-    const binding = await localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, handle,
-      (left, right) => localSaveTargetsMatch(left, right, true), () => selectionEpoch === localFolderSelectionEpoch);
-    await setLocalSaveTarget(handle, () => selectionEpoch === localFolderSelectionEpoch);
-    if (selectionEpoch !== localFolderSelectionEpoch || localDirectoryHandle !== handle) return false;
-    localSavePermissionApprovedGeneration = localSaveTargetGeneration;
+    if (permission !== "granted") {
+      if (!reconnectLegacy) stage = "selectFolderRequest";
+      if (reconnectLegacy || await startupResilience.withDeadline(
+        () => localFs.requestPermission(handle, "readwrite"), startupResilience.LIMITS.permission, stage
+      ) !== "granted") {
+        throw Object.assign(new Error(), { name: "NotAllowedError" });
+      }
+    }
+    if (!current()) return false;
+    stage = "localTargetRegistration";
+    const { binding, pending, state } = await startupResilience.withDeadline(
+      () => localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, handle,
+        (left, right) => localSaveTargetsMatch(left, right, true), current, expected, { legacyHandle, updateSettings: true }),
+      startupResilience.LIMITS.localInit, stage
+    );
+    await setLocalSaveTarget(handle, current);
+    if (!current() || localDirectoryHandle !== handle) return false;
+    localSaveTargetBinding = binding;
+    localLegacyRecoveryHandle = null;
+    localPendingExclusions = new Set(pending);
     localSyncState = normalizeSyncState();
     localScanCandidates = [];
     localConflictResolutions.clear();
-    localSaveTargetBinding = binding;
-    const exclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, binding);
-    if (selectionEpoch !== localFolderSelectionEpoch) return false;
-    localPendingExclusions = new Set(exclusions.pending);
     localSaveSettings = { enabled: true };
-    await persistLocalSaveSettings();
-    setLocalSaveState("pending", { directoryName: handle.name, pendingChanges: true, requiresUserAction: false });
-    localFolderStatus.textContent = "保存先を選択しました。「ローカルへ保存」を押すまでファイルは変更しません。";
+    localSaveConfigVerified = true;
+    localSavePermissionApprovedGeneration = localSaveTargetGeneration;
+    setLocalSaveState("pending", state, { persist: false });
+    renderLocalScanResults();
+    connected = true;
     return true;
   } catch (error) {
-    if (selectionEpoch !== localFolderSelectionEpoch || error?.name === "AbortError") return;
-    setLocalSaveState("error", { errorCode: error?.name || "select", errorMessage: error?.message || String(error) });
+    if (!current() || (stage === "selectDirectory" && error?.name === "AbortError")) return false;
+    recordLocalConfigFailure(error, stage);
+    if (["write-outcome-unknown", "write-intent-pending"].includes(error?.code)) {
+      localSavePermissionApprovedGeneration = -1;
+      showLocalTargetWriteBlock(error.code);
+      return false;
+    }
+    const reload = error?.code === "local-target-changed" || (stage === "localTargetRegistration" && error?.code === "STARTUP_TIMEOUT");
+    if (reload) {
+      ++localFolderSelectionEpoch;
+      localSaveConfigVerified = false;
+      localLegacyRecoveryHandle = null;
+      localSavePermissionApprovedGeneration = -1;
+    }
+    setLocalSaveState(error?.name === "NotAllowedError" ? "permission-required" : "error", {
+      errorCode: error?.code || error?.name || "Error",
+      errorMessage: reload ? "保存先の設定を確認するため、ページを再読み込みしてください。"
+        : error?.name === "NotAllowedError" ? "保存先への読み書き権限が許可されませんでした。"
+        : "保存先を登録できませんでした。フォルダを選び直してください。",
+      requiresUserAction: true
+    }, { persist: false });
+    return false;
+  } finally {
+    localFolderSelectionInProgress = false;
+    renderLocalFolderSettings();
+    if (connected) localFolderStatus.textContent = "接続しました。「ローカルへ保存」を押すまでファイルは変更しません。";
   }
 }
 
 async function reconnectLocalSaveFolder() {
-  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!canChangeLocalSaveFolder()) return false;
+  if (localLegacyRecoveryHandle) return selectLocalSaveFolder(true);
   if (!localDirectoryHandle) return selectLocalSaveFolder();
   const epoch = ++localFolderInitEpoch;
   localSavePermissionApprovedGeneration = -1;
@@ -3552,53 +3685,79 @@ async function reconnectLocalSaveFolder() {
     if (permission !== "granted") {
       const denied = Object.assign(new Error("保存先への読み書き権限が許可されませんでした"), { code: "permission" });
       const failure = classifyLocalSaveFailure(denied);
-      setLocalSaveState(failure.status, { directoryName: localDirectoryHandle.name, ...failure });
+      recordLocalConfigFailure(denied, "reconnectPermission");
+      setLocalSaveState(failure.status, { directoryName: localDirectoryHandle.name, ...failure }, { persist: false });
       return false;
     }
+    const storedState = await startupResilience.withDeadline(
+      () => localFs.verifyLocalTarget(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding),
+      startupResilience.LIMITS.localConfig, "verifyLocalTarget"
+    );
+    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
     localSavePermissionApprovedGeneration = localSaveTargetGeneration;
-    const status = localSaveState.pendingChanges || !localSaveState.lastSuccessAt ? "pending" : "saved";
+    const status = localSaveState.pendingChanges || storedState?.pendingChanges || !localSaveState.lastSuccessAt ? "pending" : "saved";
     setLocalSaveState(status, {
       directoryName: localDirectoryHandle.name,
       lastSuccessAt: localSaveState.lastSuccessAt,
       errorCode: "",
       errorMessage: "",
       requiresUserAction: false
-    });
+    }, { persist: false });
     localFolderStatus.textContent = "再接続しました。外部変更の確認または保存は、対応するボタンを押したときに実行します。";
     return true;
   } catch (error) {
     if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
-    if (error?.localSaveStage === "save" && ["conflict", "permission-required", "error"].includes(localSaveState.status)) return false;
-    const failure = classifyLocalSaveFailure(error);
-    setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : failure.status, { directoryName: request.directoryName, ...failure });
+    recordLocalConfigFailure(error, "reconnectPermission");
+    if (["write-outcome-unknown", "write-intent-pending"].includes(error?.code)) {
+      showLocalTargetWriteBlock(error.code);
+      return false;
+    }
+    if (error?.code === "local-target-changed") localSaveConfigVerified = false;
+    setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : "error", {
+      errorCode: error?.code || error?.name || "Error",
+      errorMessage: "保存先を確認できませんでした。ページを再読み込みしてください。"
+    }, { persist: false });
     return false;
   }
 }
 
 async function disconnectLocalSaveFolder() {
-  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || !canChangeLocalSaveFolder()) return false;
   localSavePermissionApprovedGeneration = -1;
   ++localFolderInitEpoch;
   const selectionEpoch = ++localFolderSelectionEpoch;
-  if (localSaveTargetBinding?.activeId) {
-    await localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, null, localSaveTargetsMatch,
-      () => selectionEpoch === localFolderSelectionEpoch, localSaveTargetBinding);
+  try {
+    const { binding, state } = await localFs.selectLocalTarget(db, LOCAL_CONFIG_STORE_NAME, null, localSaveTargetsMatch,
+      () => selectionEpoch === localFolderSelectionEpoch, localSaveTargetBinding, { updateSettings: true });
+    if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    localSaveTargetBinding = binding;
+    localSaveSettings = { enabled: false };
+    await setLocalSaveTarget(null);
+    if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    localSyncState = normalizeSyncState();
+    localScanCandidates = [];
+    localConflictResolutions.clear();
+    localPendingExclusions.clear();
+    setLocalSaveState("unconfigured", state, { persist: false });
+  } catch (error) {
+    if (selectionEpoch !== localFolderSelectionEpoch) return false;
+    recordLocalConfigFailure(error, "disconnectLocalTarget");
+    if (["write-outcome-unknown", "write-intent-pending"].includes(error?.code)) {
+      showLocalTargetWriteBlock(error.code);
+      return false;
+    }
+    if (error?.code === "local-target-changed") localSaveConfigVerified = false;
+    setLocalSaveState("error", {
+      errorCode: error?.code || error?.name || "Error",
+      errorMessage: "保存先の接続を解除できませんでした。ページを再読み込みしてください。"
+    }, { persist: false });
+    return false;
   }
-  if (selectionEpoch !== localFolderSelectionEpoch) return false;
-  localSaveTargetBinding = null;
-  localSaveSettings = { enabled: false };
-  await setLocalSaveTarget(null);
-  localSyncState = normalizeSyncState();
-  localScanCandidates = [];
-  localConflictResolutions.clear();
-  localPendingExclusions.clear();
-  await persistLocalSaveSettings();
-  setLocalSaveState("unconfigured", { directoryName: "", pendingChanges: false, errorCode: "", errorMessage: "", requiresUserAction: false });
   renderLocalScanResults();
 }
 
 async function setLocalSaveEnabled(enabled) {
-  if (!localSaveConfigVerified || localSaveOutcomeUnknown || startupRecoveryActive) return false;
+  if (!localSaveConfigVerified || !canChangeLocalSaveFolder()) return false;
   const epoch = ++localFolderInitEpoch;
   if (!enabled) ++localSaveAttemptEpoch;
   ++localFolderSelectionEpoch;
@@ -3726,7 +3885,8 @@ async function reconcileLocalScanCandidates({
       ...(markPendingChanges ? { pendingChanges: true } : {})
     });
   } else if (markPendingChanges) {
-    const protectedStatus = ["permission-required", "error", "unsupported"].includes(localSaveState.status);
+    const protectedStatus = localSaveState.errorCode === "local-output-conflict"
+      || ["permission-required", "error", "unsupported"].includes(localSaveState.status);
     setLocalSaveState(protectedStatus ? localSaveState.status : "pending", {
       pendingChanges: true,
       lastAttemptAt: localSaveState.lastAttemptAt,
@@ -4107,7 +4267,7 @@ function renderLocalScanResults() {
 function renderLocalFolderSettings() {
   if (!localFolderDetails) return;
   const support = localSupport();
-  const blocked = !localSaveConfigVerified || startupRecoveryActive || localSaveOutcomeUnknown;
+  const blocked = !localSaveConfigVerified || !canChangeLocalSaveFolder();
   const permissionLabel = localSaveState.status === "permission-required" ? "再接続が必要"
     : localSaveState.status === "permission-timeout" ? "権限確認タイムアウト"
     : localSaveState.status === "permission-checking" ? "権限確認中"
@@ -4116,8 +4276,8 @@ function renderLocalFolderSettings() {
     : localSavePermissionIsApproved() ? "接続済み" : "未確認・未接続";
   localSaveEnabled.checked = Boolean(localSaveSettings.enabled);
   localSaveEnabled.disabled = blocked || !support.supported;
-  selectLocalFolderBtn.disabled = blocked || !support.supported;
-  reconnectLocalFolderBtn.disabled = blocked || !support.supported || !localDirectoryHandle;
+  selectLocalFolderBtn.disabled = !canChangeLocalSaveFolder() || !support.supported;
+  reconnectLocalFolderBtn.disabled = selectLocalFolderBtn.disabled || !(localDirectoryHandle || localLegacyRecoveryHandle);
   saveLocalNowBtn.disabled = blocked || !support.supported || !localSavePermissionIsApproved();
   if (saveLocalQuickBtn) {
     saveLocalQuickBtn.disabled = blocked || !support.supported || localSaveState.status === "saving";

@@ -286,7 +286,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
   assert.match(saveFlow, /catch \(error\) \{\s*if \(localSaveRequestIsCurrent\(request\)\)/);
   assert.match(initializeFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(initializeFlow, /localFs\.initializeLocalTarget\(db, LOCAL_CONFIG_STORE_NAME\)/);
-  assert.match(selectFlow, /await setLocalSaveTarget\(handle, \(\) => selectionEpoch === localFolderSelectionEpoch\)/);
+  assert.match(selectFlow, /await setLocalSaveTarget\(handle, current\)/);
   assert.match(disconnectFlow, /await setLocalSaveTarget\(null\)/);
   assert.doesNotMatch(reconnectFlow, /setLocalSaveTarget/);
 });
@@ -640,10 +640,10 @@ test("最後に書いたハッシュと異なる外部変更を自動上書き�
 });
 
 test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", () => {
-  assert.match(html, /local-save-state\.js\?v=0\.5\.0-5/);
+  assert.match(html, /local-save-state\.js\?v=0\.5\.0-6/);
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-3/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
-  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
+  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
   assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
@@ -1549,7 +1549,8 @@ test("フォーカス復帰では走査せず、手動再スキャンだけが�
 
 test("競合解決は選択したメモ・ファイル・確認済みhashだけに限定し、保留中は候補を残す", () => {
   assert.match(app, /const localConflictResolutions = new Map\(\)/);
-  assert.match(app, /!resolvedConflicts\.has\(note\.id\) && previous\.hash/);
+  const saveFlow = extractFunction(app, "performLocalWorkspaceSave");
+  assert.match(saveFlow, /const resolution = resolvedConflicts\.get\(note\.id\);[\s\S]*?if \(!resolution\) \{[\s\S]*?hasExternalModification\(previous\.hash/);
   assert.match(app, /localConflictResolutionMatches\(resolution/);
   assert.match(app, /invalidatedResolutionNoteIds\.forEach/);
   assert.doesNotMatch(app, /forceNextLocalSave/);
