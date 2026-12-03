@@ -3171,6 +3171,70 @@ async function optionalLocalText(root, path) {
   }
 }
 
+function localOutputConflict(path) {
+  return Object.assign(new Error(`保存予定の「${path}」を安全に更新できません。既存ファイルと除外設定を確認してください。`), { code: "local-output-conflict" });
+}
+
+async function localOutputHash(content) {
+  const bytes = await new Blob([content]).arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function isLegacyWorkspaceManifest(text, savedAt, plannedManifest) {
+  if (!savedAt || !text) return false;
+  let existing;
+  try { existing = JSON.parse(text); } catch { return false; }
+  const counts = ["notesCount", "collectionsCount", "tagsCount", "assetsCount"];
+  if (typeof existing?.appVersion !== "string" || !counts.every((key) => Number.isSafeInteger(existing[key]) && existing[key] >= 0)) return false;
+  const expected = { ...plannedManifest, appVersion: existing.appVersion, savedAt, exportedAt: savedAt };
+  for (const key of counts) expected[key] = existing[key];
+  return text === `${JSON.stringify(expected, null, 2)}\n`;
+}
+
+async function preflightLocalOutput({ root, storedSync, nextSync, backupFiles, manifest }) {
+  const pathKey = (path) => String(path).replace(/\\/g, "/").toLowerCase();
+  const reserved = new Set(nextSync.excluded.map(pathKey));
+  const managedAssets = new Set(Object.values(storedSync.assets).map((asset) => pathKey(`assets/${asset?.fileName}`)));
+  const unchanged = new Set();
+  const metadataHashes = {};
+  for (const file of [...backupFiles, { name: "sync-state.json" }]) {
+    const key = pathKey(file.name);
+    if (reserved.has(key)) throw localOutputConflict(file.name);
+    reserved.add(key);
+    if (key.startsWith("notes/") || key === "sync-state.json") continue;
+
+    const current = root ? await localFs.readFile(root, file.name).catch((error) => {
+      if (error?.name === "NotFoundError") return null;
+      throw error;
+    }) : null;
+    if (key.startsWith("assets/")) {
+      if (!current && managedAssets.has(key)) throw localOutputConflict(file.name);
+      if (current) {
+        if (await localOutputHash(current) !== await localOutputHash(file.content)) throw localOutputConflict(file.name);
+        unchanged.add(file.name);
+      }
+      continue;
+    }
+
+    const plannedHash = await localOutputHash(file.content);
+    metadataHashes[file.name] = plannedHash;
+    const previousHash = storedSync.metadataHashes?.[file.name];
+    if (!current) {
+      if (previousHash || storedSync.savedAt) throw localOutputConflict(file.name);
+      continue;
+    }
+    const currentHash = await localOutputHash(current);
+    if (currentHash === plannedHash) {
+      unchanged.add(file.name);
+      continue;
+    }
+    if (previousHash ? currentHash === previousHash : key === "manifest.json" && isLegacyWorkspaceManifest(await current.text(), storedSync.savedAt, manifest)) continue;
+    throw localOutputConflict(file.name);
+  }
+  return { metadataHashes, unchanged };
+}
+
 function buildLocalSaveLiveNoteIndex(onVisit = null) {
   // Values are live references for this metadata batch, not local-file snapshots.
   const liveNotesById = new Map();
@@ -3370,10 +3434,19 @@ async function performLocalWorkspaceSave(reason = "change") {
     // Check the shared target and snapshot exclusions before touching the folder.
     const sharedExclusions = await localFs.getTargetExclusions(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding);
     if (!localSaveRequestIsCurrent(request)) return false;
-    const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
-    const storedSync = await localFs.readJson(layout.root, "sync-state.json", normalizeSyncState());
+    const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false).catch((error) => {
+      if (error?.name === "NotFoundError") return null;
+      throw error;
+    });
+    const syncText = root ? await optionalLocalText(root, "sync-state.json") : null;
+    const rawSync = syncText === null ? normalizeSyncState() : JSON.parse(syncText);
+    if (rawSync?.formatVersion !== 1 || [rawSync.notes, rawSync.assets].some((section) =>
+      !section || typeof section !== "object" || Array.isArray(section)) || !Array.isArray(rawSync.excluded)) {
+      throw localOutputConflict("sync-state.json");
+    }
+    const storedSync = normalizeSyncState(rawSync);
     const acceptedExclusions = sharedExclusions.pending;
-    const nextSync = normalizeSyncState(storedSync);
+    const nextSync = { ...storedSync, notes: { ...storedSync.notes }, assets: { ...storedSync.assets } };
     nextSync.excluded = [...new Set([...nextSync.excluded, ...sharedExclusions.committed, ...acceptedExclusions])];
     const storedCollections = await getAllCollections();
     const storedTags = await getAllTagDefinitions();
@@ -3394,8 +3467,12 @@ async function performLocalWorkspaceSave(reason = "change") {
       });
       const markdown = serializeLocalNote(savedNote, savedNote.body, attachmentFiles);
       const hash = contentHash(markdown);
-      if (!resolvedConflicts.has(note.id) && previous.hash) {
-        const currentText = await optionalLocalText(layout.root, `notes/${fileName}`);
+      if (!resolution) {
+        const writePath = `notes/${fileName}`;
+        const currentText = root ? await optionalLocalText(root, writePath) : null;
+        if ((currentText === null && previous.hash) || (currentText !== null && !previous.hash)) {
+          throw localOutputConflict(writePath);
+        }
         const currentHash = currentText == null ? null : contentHash(currentText);
         const currentComparableHash = currentText == null ? null : managedMarkdownComparableHash(currentText);
         const nextComparableHash = managedMarkdownComparableHash(markdown);
@@ -3432,7 +3509,7 @@ async function performLocalWorkspaceSave(reason = "change") {
       const resolution = resolvedConflicts.get(plan.note.id);
       if (!resolution) continue;
       const writePath = `notes/${plan.fileName}`;
-      const currentText = await optionalLocalText(layout.root, resolution.confirmedPath);
+      const currentText = root ? await optionalLocalText(root, resolution.confirmedPath) : null;
       const currentLocalHash = currentText == null ? null : contentHash(currentText);
       if (localConflictResolutionMatches(resolution, {
         noteId: plan.note.id,
@@ -3445,9 +3522,14 @@ async function performLocalWorkspaceSave(reason = "change") {
       conflict.code = "conflict";
       throw conflict;
     }
+    const preflight = await preflightLocalOutput({ root, storedSync, nextSync, backupFiles, manifest });
+    nextSync.metadataHashes = preflight.metadataHashes;
+    if (!localSaveRequestIsCurrent(request)) return false;
+    filesMayBePartial = true;
+    const layout = await localFs.ensureWorkspaceLayout(request.directoryHandle, assertCurrent);
     for (const file of backupFiles) {
       if (!localSaveRequestIsCurrent(request)) return false;
-      filesMayBePartial = true;
+      if (preflight.unchanged.has(file.name)) continue;
       await localFs.writeFile(layout.root, file.name, file.content, assertCurrent);
     }
     if (!localSaveRequestIsCurrent(request)) return false;

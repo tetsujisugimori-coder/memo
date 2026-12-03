@@ -388,6 +388,7 @@ test("an old folder save cannot commit note metadata after another tab switches"
   const id = await first.evaluate(async () => {
     const saved = await createNote("Synthetic save", "Old folder body");
     localFs.ensureWorkspaceLayout = async handle => ({ root: handle });
+    localFs.readFile = async () => { throw new DOMException("synthetic empty workspace", "NotFoundError"); };
     localFs.writeFile = async () => {};
     localFs.writeJson = async () => {};
     performLocalWorkspaceSave.beforeMetadataTransaction = () => new Promise(resolve => { window.resumeOldWrite = resolve; });

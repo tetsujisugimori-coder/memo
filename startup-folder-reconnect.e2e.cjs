@@ -401,3 +401,97 @@ test("a write intent acquired during the picker blocks registration", async t =>
   assert.deepEqual(cfg.state, seededState);
   await assertNoFileWork(page, external);
 });
+
+test("explicit save preflight protects occupied, excluded and deleted output paths", async t => {
+  for (const scenario of ["unmanaged note", "excluded note", "attachment", "legacy metadata", "deleted note", "changed managed metadata"]) {
+    await t.test(scenario, async t => {
+      const { page } = await fixture(t, "none");
+      await waitStatus(page, "pending");
+      await openSettings(page);
+      const initialSave = ["deleted note", "changed managed metadata"].includes(scenario);
+      if (initialSave) {
+        await page.locator("#saveLocalNowBtn").click();
+        await waitStatus(page, "saved");
+      }
+      await page.evaluate(async ({ scenario, initialSave }) => {
+        const opfs = await navigator.storage.getDirectory();
+        const selected = await opfs.getDirectoryHandle("legacy");
+        const root = await selected.getDirectoryHandle("Memo-Nexus", { create: true });
+        const note = (await getAllNotes()).find((item) => item.id === "issue460-fixture");
+        const sync = await localFs.readJson(root, "sync-state.json", normalizeSyncState());
+        const fileName = sync.notes[note.id]?.fileName || safeStableNoteFileName(note, sanitizeWindowsName);
+        const path = `notes/${fileName}`;
+        if (scenario === "deleted note") {
+          const notes = await root.getDirectoryHandle("notes");
+          await notes.removeEntry(fileName);
+        } else if (scenario === "attachment") {
+          await localFs.writeFile(root, "assets/issue460-fixture-attachment.pdf", "unrelated PDF");
+        } else if (scenario === "legacy metadata" || scenario === "changed managed metadata") {
+          await localFs.writeFile(root, "collections.json", '[{"id":"unmanaged","name":"別のコレクション"}]\n');
+        } else {
+          await localFs.writeFile(root, path, "# 保存対象外の本文");
+          if (scenario === "excluded note") {
+            const registry = await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "directoryTargets");
+            await localFs.appendPendingExclusion(db, LOCAL_CONFIG_STORE_NAME, path, registry);
+          }
+        }
+        if (initialSave) markLocalWorkspacePending();
+      }, { scenario, initialSave });
+      const before = await externalSnapshot(page);
+      const outcome = await page.evaluate(async () => {
+        try { return { saved: await saveLocalWorkspaceNow("manual") }; }
+        catch (error) { return { code: error.code }; }
+      });
+      assert.deepEqual(await externalSnapshot(page), before, "collision must leave every fixture file untouched");
+      assert.deepEqual(outcome, { code: "local-output-conflict" });
+      await waitStatus(page, "conflict");
+      await page.waitForFunction(async () => !await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "writeIntent"));
+      const config = await readConfig(page);
+      assert.equal(config.state.errorCode, "local-output-conflict");
+      assert.equal(config.state.pendingChanges, true);
+    });
+  }
+});
+
+test("explicit save adopts a matching legacy workspace and resaves with its attachment untouched", async t => {
+  const { page } = await fixture(t, "none");
+  await waitStatus(page, "pending");
+  await openSettings(page);
+  await page.locator("#saveLocalNowBtn").click();
+  await waitStatus(page, "saved");
+  const initial = await externalSnapshot(page);
+  await page.evaluate(async () => {
+    const selected = await (await navigator.storage.getDirectory()).getDirectoryHandle("legacy");
+    const root = await localFs.resolveWorkspaceRoot(selected, false);
+    const sync = await localFs.readJson(root, "sync-state.json");
+    delete sync.metadataHashes;
+    await localFs.writeJson(root, "sync-state.json", sync);
+  });
+  await page.reload();
+  await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+  await assertReadable(page);
+  await page.locator("#editor").fill("日本語の更新済み本文");
+  await page.waitForFunction(async () => (await getStoredNotes()).some((note) =>
+    note.id === "issue460-fixture" && note.body === "日本語の更新済み本文"));
+  await openSettings(page);
+  await page.locator("#saveLocalNowBtn:enabled").click();
+  await page.waitForFunction(async () => {
+    const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
+    const sync = await localFs.readJson(root, "sync-state.json");
+    return Boolean(sync.metadataHashes?.["manifest.json"]) && localSaveState.status === "saved";
+  });
+  const output = await page.evaluate(async () => {
+    const root = await localFs.resolveWorkspaceRoot(localDirectoryHandle, false);
+    const sync = await localFs.readJson(root, "sync-state.json");
+    return {
+      body: parseLocalNote(await localFs.readText(root, `notes/${sync.notes["issue460-fixture"].fileName}`)).body,
+      excluded: sync.excluded
+    };
+  });
+  assert.equal(output.body.trim(), "日本語の更新済み本文");
+  assert.deepEqual(output.excluded, legacyPending);
+  const final = await externalSnapshot(page);
+  const protectedFiles = (files) => files.filter(([name]) => /(?:synthetic-sentinel\.bin|issue460-fixture-attachment\.pdf)$/.test(name));
+  assert.equal(protectedFiles(initial).length, 2);
+  assert.deepEqual(protectedFiles(final), protectedFiles(initial));
+});
