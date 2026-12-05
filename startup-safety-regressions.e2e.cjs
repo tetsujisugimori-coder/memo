@@ -219,9 +219,10 @@ async function configureFolder(page, useCurrent = false) {
     localFs.resolveWorkspaceRoot = async handle => handle;
     localFs.readJson = async (_root, _name, fallback) => fallback;
     localFs.readText = async () => { throw new DOMException("synthetic no metadata", "NotFoundError"); };
-    localFs.scanMarkdownFiles = async () => ["first.md", "second.md"].map(name => ({
-      name, path: name, file: { text: async () => "Synthetic " + name, lastModified: 1 }
-    }));
+    localFs.scanMarkdownFiles = async () => ["first.md", "second.md"].map(name => {
+      const file = new File(["Synthetic " + name], name, { lastModified: 1 });
+      return { name, path: name, file, handle: { getFile: async () => file } };
+    });
     // The handles are serializable test doubles. File equality is represented by their fixture name.
     localSaveTargetsMatch = async (left, right) => Boolean(left && right && left.name === right.name);
     if (join) {
@@ -452,4 +453,36 @@ test("manual local choice preserves an edit committed during attachment preparat
   const result = await first.evaluate(() => { window.resumeChoice(); return window.localChoice; });
   assert.equal(result.code, "local-choice-base-changed");
   assert.equal((await storedNote(second, id)).body, "fresh user typing");
+});
+
+
+test("bulk folder restore visits 631 fixed candidates and keeps unreferenced managed PDF", { skip: baseline }, async t => {
+  const { first } = await folderFixture(t);
+  const result = await first.evaluate(async () => {
+    const notes = Array.from({ length: 631 }, (_, index) => {
+      const id = `synthetic-folder-${index}`;
+      const name = `${id}.md`;
+      const attachments = index === 630 ? [{ id: "synthetic-pdf", fileName: "synthetic.pdf", mimeType: "application/pdf" }] : [];
+      const text = serializeLocalNote({ id, title: id }, `synthetic body ${index}`, attachments);
+      const file = new File([text], name, { lastModified: 1 });
+      return { name, path: `notes/${name}`, file, handle: { getFile: async () => file } };
+    });
+    localFs.scanMarkdownFiles = async () => notes;
+    localFs.readFile = async (_root, path) => {
+      if (path !== "assets/synthetic.pdf") throw new Error("unexpected attachment");
+      return new File(["synthetic fixture bytes"], "synthetic.pdf", { type: "application/pdf" });
+    };
+    await restoreFromLocalFolder();
+    const added = (await getStoredNotes()).filter((item) => item.id.startsWith("synthetic-folder-"));
+    const files = await getAttachmentsForMemo("synthetic-folder-630");
+    const firstStatus = localFolderStatus.textContent;
+    await restoreFromLocalFolder();
+    const afterRetry = (await getStoredNotes()).filter((item) => item.id.startsWith("synthetic-folder-"));
+    return { added: added.length, afterRetry: afterRetry.length, firstStatus,
+      pdf: files[0] && { id: files[0].id, mime: files[0].mimeType, text: await files[0].blob.text() } };
+  });
+  assert.equal(result.added, 631);
+  assert.equal(result.afterRetry, 631);
+  assert.match(result.firstStatus, /631\/631/);
+  assert.deepEqual(result.pdf, { id: "synthetic-pdf", mime: "application/pdf", text: "synthetic fixture bytes" });
 });

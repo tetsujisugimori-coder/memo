@@ -275,7 +275,7 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         assert.equal(backup.restoreCompatibility, "NOT_VERIFIED");
         assert.equal(backup.complete, false);
         assert.equal(backup.stores.notes.length, 673);
-        assert.equal(backup.statuses["local-config"], "partial_directory_handle_excluded");
+        assert.equal(backup.statuses["local-config"], "device_settings_omitted");
         assert.equal(backup.draftRaw, draftFixture, "emergency export preserves the draft present at export time");
         // The standalone, explicitly confirmed restore must add a missing item
         // without changing the 673 existing synthetic records.

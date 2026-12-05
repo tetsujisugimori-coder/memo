@@ -137,10 +137,11 @@
       try {
         const records = await withDeadline(() => readStore(db, name), perStoreMs, "export:" + name);
         if (name === "local-config") {
-          // Remove stored directory handles. Their names and access grants do not
-          // constitute portable backup settings.
-          result.stores[name] = await withDeadline(() => serialize(records.filter((r) => r?.key !== "directoryHandle")), perStoreMs, "encode:" + name);
-          result.statuses[name] = "partial_directory_handle_excluded";
+          // Folder registries, permissions, exclusions and write intents are
+          // device-bound. Keep only the observed enable flag for support.
+          const enabled = records.find((record) => record?.key === "settings")?.value?.enabled;
+          result.stores[name] = typeof enabled === "boolean" ? [{ key: "settings", value: { enabled } }] : [];
+          result.statuses[name] = "device_settings_omitted";
         } else {
           result.stores[name] = await withDeadline(() => serialize(records), perStoreMs, "encode:" + name);
           result.statuses[name] = "collected";

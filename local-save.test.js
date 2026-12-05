@@ -644,7 +644,7 @@ test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", ()
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-3/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-11/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
     notes: {
@@ -810,6 +810,8 @@ test("画像付き競合を両方残すと元添付を奪わず別IDへ複製す
     localSyncState: syncState,
     crypto: { randomUUID: () => "asset-copy-1" },
     localMimeType: (fileName, fallback = "") => fallback || (fileName.endsWith(".png") ? "image/png" : "application/octet-stream"),
+    backupAttachmentMedia: loadAppFunction("backupAttachmentMedia", {}),
+    originalMimeType: require("./backup-bundle-utils.js").originalMimeType,
     getAttachmentRecord: persistence.getAttachmentRecord,
     resolveImportedAttachmentId
   }, { async: true });
@@ -887,6 +889,8 @@ test("ローカル版読込は同じメモ所有の既存添付IDを複製しな
     localSyncState: syncState,
     crypto: { randomUUID: () => "unnecessary-copy" },
     localMimeType: () => "image/png",
+    backupAttachmentMedia: loadAppFunction("backupAttachmentMedia", {}),
+    originalMimeType: require("./backup-bundle-utils.js").originalMimeType,
     getAttachmentRecord: persistence.getAttachmentRecord,
     resolveImportedAttachmentId
   }, { async: true });
@@ -1677,7 +1681,8 @@ test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落�
   assert.match(saveFlow, /buildPortableBackupFiles\([\s\S]*tagDefinitions: storedTags/);
   assert.match(restoreTagsFlow, /optionalLocalText\(root, "tags\.json"\)/);
   assert.match(restoreTagsFlow, /if \(!text\) return \{ restored: 0, total: 0, skipped: false \}/);
-  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal(request)") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
+  assert.ok(restoreFlow.indexOf("scanExternalLocalMarkdown") < restoreFlow.indexOf("restoreTagsFromLocal(request)"));
+  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal(request)") < restoreFlow.indexOf("applyLocalCandidate("));
   assert.match(restoreFlow, /synchronizeRegisteredTagsForNotes\(\)/);
 });
 

@@ -75,15 +75,22 @@ async function storedNote(page, id) {
     await page.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
     assert.equal((await storedNote(page, "restore-a")).body, "復元本文");
     await page.locator("#cancelBackupPreviewBtn").click();
+    // The peer-write fixture should not also create an active editor conflict.
+    await page.evaluate((id) => openNote(id), editingId);
 
     const conflictBuffer = await zipBytes(page, { id: "restore-b", title: "競合", body: "バックアップ本文", updatedAt: "2030-01-01T00:00:00.000Z" });
     await selectZip(page, conflictBuffer);
     const otherPage = await context.newPage();
     await otherPage.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: "domcontentloaded" });
     await otherPage.locator("#appStartupGuard").waitFor({ state: "hidden" });
-    await otherPage.evaluate(async () => {
-      await putNote({ id: "restore-b", title: "別タブ", body: "別タブの本文", createdAt: "2031-01-01T00:00:00.000Z", updatedAt: "2031-01-01T00:00:00.000Z", bodyUpdatedAt: "2031-01-01T00:00:00.000Z", collectionId: "unclassified", tags: [], deletedAt: null });
-    });
+    await otherPage.evaluate(() => new Promise((resolve, reject) => {
+      const tx = db.transaction("notes", "readwrite");
+      tx.objectStore("notes").add({ id: "restore-b", title: "別タブ", body: "別タブの本文",
+        createdAt: "2031-01-01T00:00:00.000Z", updatedAt: "2031-01-01T00:00:00.000Z",
+        bodyUpdatedAt: "2031-01-01T00:00:00.000Z", collectionId: "unclassified", tags: [], deletedAt: null, revision: 1 });
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    }));
     await page.locator("#confirmBackupPreviewBtn").click();
     await page.locator("#backupPreviewStatus").getByText(/再確認してください/).waitFor();
     assert.equal((await storedNote(page, "restore-b")).body, "別タブの本文", "stale plan must not overwrite");
@@ -95,7 +102,12 @@ async function storedNote(page, id) {
     assert.match(await page.locator("#backupPreviewContent").innerText(), /更新するメモ（1件）/);
     await otherPage.evaluate(async () => {
       const note = (await getStoredNotes()).find((item) => item.id === "restore-a");
-      await putNote({ ...note, body: "日時を変えない別タブ編集" });
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("notes", "readwrite");
+        tx.objectStore("notes").put({ ...note, body: "日時を変えない別タブ編集" });
+        tx.oncomplete = resolve;
+        tx.onabort = () => reject(tx.error);
+      });
     });
     await page.locator("#confirmBackupPreviewBtn").click();
     await page.locator("#backupPreviewStatus").getByText(/再確認してください/).waitFor();
@@ -252,13 +264,23 @@ async function storedNote(page, id) {
       await page.locator("#cancelBackupPreviewBtn").click();
     }
 
+    const ordinaryZip = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await makeZip([
+      { name: "ordinary.md", content: "# 通常ZIP\n\n通常本文" }
+    ])).arrayBuffer()))));
     await page.evaluate(() => {
       editor.value = "通常保存に失敗しても残す編集";
+      window.backupSaveCalls = 0;
       window.originalBackupTestSave = saveCurrentNote;
-      saveCurrentNote = async () => { throw new Error("テスト用の通常保存失敗"); };
+      saveCurrentNote = async () => { window.backupSaveCalls += 1; throw new Error("テスト用の通常保存失敗"); };
     });
-    await page.locator("#importMarkdownZipInput").setInputFiles({ name: "save-fail.zip", mimeType: "application/zip", buffer: attachmentConflict });
+    const corruptZip = Buffer.from(ordinaryZip);
+    corruptZip[42] ^= 1;
+    await page.locator("#importMarkdownZipInput").setInputFiles({ name: "bad-crc.zip", mimeType: "application/zip", buffer: corruptZip });
+    await page.locator("#backupImportStatus").getByText(/CRC/).waitFor();
+    assert.equal(await page.evaluate(() => window.backupSaveCalls), 0);
+    await page.locator("#importMarkdownZipInput").setInputFiles({ name: "save-fail.zip", mimeType: "application/zip", buffer: ordinaryZip });
     await page.locator("#backupImportStatus").getByText(/通常保存失敗/).waitFor();
+    assert.equal(await page.evaluate(() => window.backupSaveCalls), 1);
     assert.equal(await page.locator("#backupPreviewDialog").isVisible(), false);
     assert.equal(await storedNote(page, "restore-c"), null);
     assert.equal(await page.locator("#editor").inputValue(), "通常保存に失敗しても残す編集");
@@ -277,9 +299,6 @@ async function storedNote(page, id) {
     await page.locator("#backupImportStatus").getByText(/キャンセルしました/).waitFor();
     assert.equal(await page.locator("#backupPreviewDialog").isVisible(), false, "late parse cannot reopen preview");
 
-    const ordinaryZip = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await makeZip([
-      { name: "ordinary.md", content: "# 通常ZIP\n\n通常本文" }
-    ])).arrayBuffer()))));
     await page.locator("#importMarkdownZipInput").setInputFiles({ name: "ordinary.zip", mimeType: "application/zip", buffer: ordinaryZip });
     await page.waitForFunction(async () => (await getStoredNotes()).some((note) => note.body.includes("通常本文")));
     assert.equal(await page.locator("#backupPreviewDialog").isVisible(), false, "ordinary Markdown ZIP keeps old path");

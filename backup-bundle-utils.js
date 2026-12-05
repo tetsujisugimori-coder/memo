@@ -52,10 +52,58 @@
   }
 
   function isPortableBackup(entries) {
-    return entryMap(entries).has("manifest.json");
+    const files = entryMap(entries);
+    if (files.has("manifest.json")) return true;
+    if (files.has("collections.json") && (files.has("tags.json") ||
+        entries.some((entry) => entry.name.startsWith("notes/") || entry.name.startsWith("assets/")))) {
+      throw new Error("バックアップのmanifest.jsonがありません");
+    }
+    return false;
   }
 
-  function buildPortableBackupFiles({ manifest, collections = [], tagDefinitions = [], notePlans = [], assetPlans = [], normalizeTagDefinitions } = {}) {
+  function inspectPortableBackup(entries) {
+    const manifest = parseManifest(entries);
+    if (!manifest) throw new Error("バックアップのmanifest.jsonがありません");
+    const files = entryMap(entries);
+    const notes = entries.filter(({ name }) => /^notes\/.+\.md$/i.test(name)).length;
+    const attachments = entries.filter(({ name }) => name.startsWith("assets/")).length;
+    const verifyCount = (field, actual) => {
+      if (Object.hasOwn(manifest, field) && (!Number.isSafeInteger(manifest[field]) || manifest[field] !== actual)) {
+        throw new Error("manifestとZIP内の件数が一致しません");
+      }
+    };
+    const optionalList = (path) => {
+      const file = files.get(path);
+      if (!file) return null;
+      const records = JSON.parse(asText(file));
+      if (!Array.isArray(records)) throw new Error("バックアップのメタデータが不正です");
+      return records;
+    };
+    const collections = optionalList("collections.json");
+    const tags = optionalList("tags.json");
+    const deletions = optionalList("deletions.json");
+    verifyCount("notesCount", notes);
+    verifyCount("assetsCount", attachments);
+    verifyCount("collectionsCount", collections?.length);
+    verifyCount("tagsCount", tags?.length);
+    verifyCount("deletionsCount", deletions?.length);
+    const deletionIds = new Set();
+    for (const row of deletions || []) {
+      if (row?.schemaVersion !== 1 || typeof row.noteId !== "string" || !row.noteId
+          || typeof row.deletionId !== "string" || !row.deletionId || !Number.isFinite(Date.parse(row.deletedAt))
+          || deletionIds.has(row.noteId)) throw new Error("完全削除履歴が不正です");
+      deletionIds.add(row.noteId);
+    }
+    if (manifest.coverage && (manifest.coverage.deletions !== "included" || !deletions ||
+        !collections || !tags || manifest.coverage.kind !== "partial")) {
+      throw new Error("manifestの収録範囲が不正です");
+    }
+    return { version: manifest.version, notes, attachments, collections: collections?.length ?? null,
+      tags: tags?.length ?? null, deletions, deletionCount: deletions?.length ?? null,
+      settings: manifest.coverage ? "omitted" : "unobserved" };
+  }
+
+  function buildPortableBackupFiles({ manifest, collections = [], tagDefinitions = [], notePlans = [], assetPlans = [], deletions, normalizeTagDefinitions } = {}) {
     if (typeof normalizeTagDefinitions !== "function") {
       throw new Error("タグ定義の正規化処理が指定されていないため、安全なバックアップを生成できません");
     }
@@ -66,6 +114,7 @@
       { name: "collections.json", content: `${JSON.stringify(collections, null, 2)}\n`, updatedAt: manifest.exportedAt },
       { name: "tags.json", content: `${JSON.stringify(normalizedTags, null, 2)}\n`, updatedAt: manifest.exportedAt }
     ];
+    if (deletions) files.push({ name: "deletions.json", content: `${JSON.stringify(deletions, null, 2)}\n`, updatedAt: manifest.exportedAt });
     notePlans.forEach((plan) => files.push({ name: `notes/${plan.fileName}`, content: plan.markdown, updatedAt: plan.updatedAt || manifest.exportedAt }));
     assetPlans.forEach((asset) => files.push({ name: `assets/${asset.fileName}`, content: asset.blob || asset.data, updatedAt: asset.updatedAt || manifest.exportedAt }));
     return files;
@@ -91,6 +140,12 @@
   function mimeForAsset(path) {
     const extension = String(path).split(".").pop().toLowerCase();
     return IMAGE_MIME_BY_EXTENSION[extension] || "application/octet-stream";
+  }
+
+  function originalMimeType(value) {
+    const token = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+    const mediaType = new RegExp(`^${token}/${token}(?:[ \t]*;[ \t]*${token}=(?:${token}|"[^"\\r\\n]*"))*$`);
+    return typeof value === "string" && value.length <= 255 && mediaType.test(value) && !/[\x00-\x1f\x7f]/.test(value) ? value : "";
   }
 
   function attachmentIdsToReplace(notePlans, existingAttachmentsByMemo) {
@@ -147,6 +202,7 @@
 
     const notes = [];
     const noteIds = new Set();
+    const ownedAssetIds = new Set();
     for (const [path, entry] of files) {
       if (!path.startsWith("notes/") || !/\.md$/i.test(path)) continue;
       try {
@@ -156,16 +212,21 @@
           .filter((asset) => asset && asset.id && asset.fileName)
           .map((asset) => [String(asset.fileName), asset]));
         const referencedPaths = new Set(firstPass.assetPaths);
-        attachmentMetadata.forEach((asset) => referencedPaths.add(`../assets/${encodeURIComponent(asset.fileName)}`));
+        attachmentMetadata.forEach((asset) => referencedPaths.add(`../assets/${asset.fileName}`));
         const noteAssets = [];
         const missingAttachmentPaths = [];
         referencedPaths.forEach((assetPath) => {
           const assetEntry = files.get(assetPath.replace(/^\.\.\//, ""));
           if (!assetEntry) { skipped.push(`${path}:${assetPath}`); missingAttachmentPaths.push(assetPath); return; }
-          const id = idFactory();
+          const storedName = assetPath.split("/").pop();
+          const sourceMetadata = attachmentMetadata.get(storedName);
+          const originalName = sourceMetadata?.originalFileName;
+          const hasOriginalName = typeof originalName === "string" && originalName.length > 0 && !/[/\\\x00-\x1f\x7f]/.test(originalName);
+          const id = hasOriginalName && /^[A-Za-z0-9-]+$/.test(sourceMetadata.id) ? sourceMetadata.id : idFactory();
           attachmentByPath.set(assetPath, id);
-          const sourceMetadata = attachmentMetadata.get(decodeURIComponent(String(assetPath).replace(/^\.\.\/assets\//, ""))) || {};
-          noteAssets.push({ id, fileName: decodeURIComponent(assetPath.split("/").pop()), mimeType: sourceMetadata.mimeType || mimeForAsset(assetPath), kind: sourceMetadata.kind || null, data: assetEntry.data });
+          const mimeType = sourceMetadata ? originalMimeType(sourceMetadata.mimeType) : mimeForAsset(assetPath);
+          noteAssets.push({ id, fileName: hasOriginalName ? originalName : storedName, mimeType,
+            kind: sourceMetadata?.kind || null, archivePath: assetEntry.name, data: assetEntry.data });
         });
         const parsed = parseNote(asText(entry), { assets: [...attachmentByPath].map(([assetPath, id]) => ({ path: assetPath, id })) });
         const metadata = parsed.metadata || {};
@@ -179,10 +240,15 @@
           sortOrder: Number(metadata.sortOrder || 0), source: metadata.source || undefined,
           tags: Array.isArray(metadata.tags) ? metadata.tags : [],
           explanations: Array.isArray(metadata.explanations) ? metadata.explanations : undefined,
-          fontSettings: metadata.fontSettings || undefined
+          fontSettings: metadata.fontSettings || undefined,
+          ...(Number.isSafeInteger(metadata.revision) && metadata.revision >= 0 ? { revision: metadata.revision } : {})
         };
         if (noteIds.has(note.id)) throw new Error(`メモIDが重複しています: ${note.id}`);
         noteIds.add(note.id);
+        for (const asset of noteAssets) {
+          if (ownedAssetIds.has(asset.id)) throw new Error("添付IDが重複しています");
+          ownedAssetIds.add(asset.id);
+        }
         notes.push({
           note,
           attachments: noteAssets,
@@ -191,17 +257,36 @@
           missingAttachmentPaths
         });
       } catch (error) {
-        if (String(error.message).includes("メモIDが重複")) throw error;
+        if (/メモIDが重複|添付IDが重複/.test(String(error.message))) throw error;
         skipped.push(path);
       }
+    }
+    const assignments = notes.flatMap((plan) => plan.attachments.map((asset) => asset.archivePath));
+    const assigned = new Set(assignments);
+    const unresolvedAsset = assigned.size !== assignments.length
+      || entries.some(({ name }) => name.startsWith("assets/") && !assigned.has(name));
+    if (manifest.coverage) {
+      const inventory = inspectPortableBackup(entries);
+      if (unresolvedAsset || notes.length !== inventory.notes || notes.some((item) => !item.attachmentsComplete)) {
+        throw new Error("バックアップの目録とメモ・添付の対応が一致しません");
+      }
+    } else if (unresolvedAsset) {
+      skipped.push("所有メモを確定できない添付があるため、既存添付を置換しません");
+      notes.forEach((plan) => { plan.attachmentsComplete = false; });
     }
     return { ...migrateBackup(manifest, { collections, tags, tagsFilePresent, notes, skipped }), sourceVersion: manifest.version };
   }
 
-  function timestamp(value) { const time = Date.parse(value); return Number.isFinite(time) ? time : 0; }
-  function importedWins(existing, incoming) { return !existing || timestamp(incoming?.updatedAt) > timestamp(existing?.updatedAt); }
+  function backupTimestamp(value) {
+    if (typeof value === "number") return Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? value : NaN;
+    return typeof value === "string" && value.trim() ? Date.parse(value) : NaN;
+  }
 
-  const api = { BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, migrateBackup, parseManifest, parsePortableBackup };
+  function importedWins(existing, incoming) {
+    return !existing || backupTimestamp(incoming?.updatedAt) > backupTimestamp(existing?.updatedAt);
+  }
+
+  const api = { backupTimestamp, inspectPortableBackup, originalMimeType, BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, migrateBackup, parseManifest, parsePortableBackup };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (globalScope) globalScope.MemoNexusBackupBundleUtils = api;
 })(typeof window !== "undefined" ? window : globalThis);

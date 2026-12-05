@@ -26,7 +26,7 @@ test("タグバックアップ関連スクリプトのキャッシュ番号を�
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-11/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 
@@ -415,6 +415,8 @@ test("ID衝突ではimport側のupdatedAtが厳密に新しい場合だけ採用
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "不正な日時" }), false);
   assert.equal(importedWins({ updatedAt: null }, { updatedAt: null }), false);
+  assert.equal(importedWins({ updatedAt: null }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
+  assert.equal(importedWins({ updatedAt: Date.parse("2026-08-03T00:00:00Z") }, { updatedAt: "2026-08-02T00:00:00.000Z" }), false);
 });
 
 test("重複するZIPパス・メモID・コレクションIDは計画前に中止する", () => {
@@ -442,4 +444,35 @@ test("同じタイトルでも異なるメモIDを別々に解析する", () => 
   assert.deepEqual(parsed.notes.map((item) => [item.note.id, item.note.title]), [
     ["first-id", "同じタイトル"], ["second-id", "同じタイトル"]
   ]);
+});
+
+test("新規ZIPの添付は格納名と元の名前・MIME・ID・実バイトを往復する", () => {
+  const cases = [
+    ["photo", "出典画像.png", "image/png", "image/png"],
+    ["manual", "資料.pdf", "application/pdf", "application/pdf"],
+    ["plain", "覚え書き.txt", "text/plain;charset=utf-8", "text/plain;charset=utf-8"],
+    ["binary", "試験.bin", "", ""],
+    ["unknown", "不正.bin", "bad MIME", ""]
+  ];
+  const bytes = Uint8Array.of(7, 4, 2);
+  const attachments = cases.map(([id, originalFileName, mimeType]) => ({ id, originalFileName, mimeType, fileName: id + ".bin" }));
+  const markdown = serializeLocalNote({ id: "source-note", title: "添付試験", revision: 12 },
+    "本文と![画像](attachment://photo)", attachments, { includeRevision: true });
+  const payload = { ...manifest(), notesCount: 1, collectionsCount: 0, tagsCount: 0, assetsCount: cases.length, deletionsCount: 1,
+    coverage: { kind: "partial", deletions: "included" } };
+  const deletions = [{ schemaVersion: 1, noteId: "deleted-note", deletionId: "deleted-event", deletedAt: "2026-08-19T00:00:00.000Z" }];
+  const files = buildPortableBackupFiles({ manifest: payload, notePlans: [{ fileName: "test.md", markdown }], deletions,
+    assetPlans: attachments.map(({ fileName }) => ({ fileName, data: bytes })), normalizeTagDefinitions });
+  const entries = files.map((file) => entry(file.name, file.content));
+  const { inspectPortableBackup } = require("./backup-bundle-utils.js");
+  assert.deepEqual(inspectPortableBackup(entries).deletions, deletions);
+  assert.throws(() => inspectPortableBackup(entries.filter((file) => file.name !== "assets/photo.bin")), /件数が一致/);
+  const missingOwner = entries.map((file) => file.name === "notes/test.md"
+    ? entry(file.name, serializeLocalNote({ id: "source-note", title: "添付試験" }, "添付が割り当てられていない")) : file);
+  assert.throws(() => parsePortableBackup(missingOwner, { parseNote: parseLocalNote, normalizeTagDefinitions }), /添付の対応が一致/);
+  const [plan] = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions }).notes;
+  assert.equal(plan.note.revision, 12);
+  assert.match(plan.note.body, /attachment:\/\/photo/);
+  assert.deepEqual(plan.attachments.map(({ id, fileName, mimeType, data }) => [id, fileName, mimeType, ...data]),
+    cases.map(([id, name, , expected]) => [id, name, expected, ...bytes]));
 });

@@ -104,14 +104,16 @@
     if (!directory?.values) return;
     for await (const handle of directory.values()) {
       if (handle.kind === "file" && /\.md$/i.test(handle.name)) {
-        const file = await handle.getFile();
-        results.push({ path: `${prefix}${handle.name}`, name: handle.name, file, handle });
+        results.push({ path: `${prefix}${handle.name}`, name: handle.name, handle });
       }
     }
   }
 
   async function scanMarkdownFiles(selectedHandle) {
-    const root = await resolveWorkspaceRoot(selectedHandle, false).catch(() => null);
+    const root = await resolveWorkspaceRoot(selectedHandle, false).catch((error) => {
+      if (error?.name === "NotFoundError") return null;
+      throw error;
+    });
     const results = [];
     await collectMarkdown(selectedHandle, "", results);
     if (root) {
@@ -120,7 +122,10 @@
         catch (error) { if (error?.name !== "NotFoundError") throw error; }
       }
     }
-    return results.filter((item, index, all) => all.findIndex((candidate) => candidate.path === item.path && candidate.file.lastModified === item.file.lastModified) === index);
+    const unique = new Map(results.map((item) => [item.path, item]));
+    const files = [];
+    for (const item of unique.values()) files.push({ ...item, file: await item.handle.getFile() });
+    return files;
   }
 
   function configStore(db, storeName, mode = "readonly") {

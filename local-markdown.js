@@ -10,7 +10,7 @@
   const FRONT_MATTER_KEYS = [
     "memoNexusId", "title", "collectionId", "createdAt", "localCreatedAt", "updatedAt",
     "bodyUpdatedAt", "localSavedAt", "flagged", "trashed", "deletedAt", "sortOrder",
-    "source", "tags", "explanations", "fontSettings", "attachments", "formatVersion"
+    "source", "tags", "explanations", "fontSettings", "attachments", "revision", "formatVersion"
   ];
 
   function normalizeTags(value) {
@@ -65,7 +65,8 @@
       attachments: (attachments || []).map((attachment) => ({
         id: String(attachment.id || ""),
         fileName: String(attachment.fileName || ""),
-        mimeType: String(attachment.mimeType || attachment.blob?.type || "application/octet-stream"),
+        mimeType: String(attachment.mimeType ?? attachment.blob?.type ?? ""),
+        ...(typeof attachment.originalFileName === "string" ? { originalFileName: attachment.originalFileName } : {}),
         kind: attachment.kind || null
       })).filter((attachment) => attachment.id && attachment.fileName),
       formatVersion: 1
@@ -73,7 +74,7 @@
   }
 
   function serializeFrontMatter(metadata) {
-    const lines = FRONT_MATTER_KEYS.map((key) => `${key}: ${yamlScalar(metadata[key])}`);
+    const lines = FRONT_MATTER_KEYS.filter((key) => key !== "revision" || Object.hasOwn(metadata, key)).map((key) => `${key}: ${yamlScalar(metadata[key])}`);
     return `---\n${lines.join("\n")}\n---`;
   }
 
@@ -85,8 +86,10 @@
     });
   }
 
-  function serializeLocalNote(note, body = note?.body || "", attachments = []) {
-    return `${serializeFrontMatter(localNoteMetadata(note, attachments))}\n\n${replaceAttachmentReferences(body, attachments)}`;
+  function serializeLocalNote(note, body = note?.body || "", attachments = [], { includeRevision = false } = {}) {
+    const metadata = localNoteMetadata(note, attachments);
+    if (includeRevision && Number.isSafeInteger(note.revision) && note.revision >= 0) metadata.revision = note.revision;
+    return `${serializeFrontMatter(metadata)}\n\n${replaceAttachmentReferences(body, attachments)}`;
   }
 
   function parseFrontMatter(text) {
