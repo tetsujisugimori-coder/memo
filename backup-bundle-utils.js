@@ -208,9 +208,12 @@
       try {
         const firstPass = parseNote(asText(entry), {});
         const attachmentByPath = new Map();
-        const attachmentMetadata = new Map((Array.isArray(firstPass.metadata?.attachments) ? firstPass.metadata.attachments : [])
-          .filter((asset) => asset && asset.id && asset.fileName)
-          .map((asset) => [String(asset.fileName), asset]));
+        const declared = firstPass.metadata?.attachments;
+        const validMetadata = Array.isArray(declared) ? declared.filter((asset) =>
+          typeof asset?.id === "string" && asset.id && typeof asset.fileName === "string" && asset.fileName) : [];
+        const attachmentMetadata = new Map(validMetadata.map((asset) => [asset.fileName, asset]));
+        const declarationComplete = Array.isArray(declared) && attachmentMetadata.size === declared.length;
+        if (!declarationComplete) skipped.push(`${path}:添付の収録範囲が不明です`);
         const referencedPaths = new Set(firstPass.assetPaths);
         attachmentMetadata.forEach((asset) => referencedPaths.add(`../assets/${asset.fileName}`));
         const noteAssets = [];
@@ -253,7 +256,7 @@
           note,
           attachments: noteAssets,
           attachmentTotal: referencedPaths.size,
-          attachmentsComplete: missingAttachmentPaths.length === 0,
+          attachmentsComplete: declarationComplete && missingAttachmentPaths.length === 0,
           missingAttachmentPaths
         });
       } catch (error) {

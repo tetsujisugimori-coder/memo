@@ -476,3 +476,16 @@ test("新規ZIPの添付は格納名と元の名前・MIME・ID・実バイト�
   assert.deepEqual(plan.attachments.map(({ id, fileName, mimeType, data }) => [id, fileName, mimeType, ...data]),
     cases.map(([id, name, , expected]) => [id, name, expected, ...bytes]));
 });
+
+
+test("旧形式で添付の目録が省略された場合は既存添付を削除しない", () => {
+  const markdown = serializeLocalNote({ id: "legacy-note", title: "旧形式" }, "本文")
+    .replace(/^attachments:.*\n/m, "");
+  const { notes } = parsePortableBackup([
+    entry("manifest.json", JSON.stringify(manifest({ version: 2, formatVersion: 2 }))),
+    entry("collections.json", "[]"), entry("tags.json", "[]"),
+    entry("notes/legacy.md", markdown)
+  ], { parseNote: parseLocalNote, normalizeTagDefinitions });
+  assert.equal(notes[0].attachmentsComplete, false);
+  assert.deepEqual(attachmentIdsToReplace(notes, new Map([["legacy-note", [{ id: "keep-this-asset" }]]])), []);
+});
