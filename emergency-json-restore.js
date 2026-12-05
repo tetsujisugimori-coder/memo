@@ -18,8 +18,22 @@
   const { extractAttachmentReferenceIds } = typeof module !== "undefined" && module.exports
     ? require("./attachment-utils.js") : root.MemoNexusAttachmentUtils;
   const MAX_JSON_BYTES = 256 * 1024 * 1024;
+  function isLegacyBackup(value) {
+    return value && Object.getPrototypeOf(value) === Object.prototype
+      && Object.keys(value).length === 4
+      && typeof value.backupAt === "string" && Number.isFinite(Date.parse(value.backupAt))
+      && Array.isArray(value.notes) && Array.isArray(value.collections)
+      && Object.hasOwn(value, "draftRaw") && (value.draftRaw === null || typeof value.draftRaw === "string");
+  }
+
   function parseBackup(source) {
-    const backup = typeof source === "string" ? JSON.parse(source) : source;
+    const input = typeof source === "string" ? JSON.parse(source) : source;
+    const legacy = isLegacyBackup(input);
+    const backup = legacy ? {
+      format: "memo-nexus-emergency-readonly", version: 1, exportedAt: input.backupAt,
+      stores: { notes: input.notes, collections: input.collections },
+      statuses: { notes: "memory_snapshot_only", collections: "memory_snapshot_only" }, draftRaw: input.draftRaw
+    } : input;
     if (!backup || backup.format !== "memo-nexus-emergency-readonly" || backup.version !== 1
         || !backup.stores || typeof backup.stores !== "object"
         || !backup.statuses || typeof backup.statuses !== "object") {
@@ -43,6 +57,10 @@
             || seen.has(record[keyPath])) {
           throw new Error(name + "のIDが不正または重複しています");
         }
+        if (legacy && name === "notes" && (typeof record.body !== "string" || typeof record.title !== "string"
+            || !Object.hasOwn(record, "deletedAt") || (record.deletedAt != null && !Number.isFinite(Date.parse(record.deletedAt))))) {
+          throw new Error("旧緊急JSONの本文・タイトル・ゴミ箱状態が不正です");
+        }
         seen.add(record[keyPath]);
       }
       groups[name] = MANUAL_ONLY_STORES.has(name) ? [] : records;
@@ -51,8 +69,11 @@
     if (!groups.notes.length && !groups.collections.length) {
       throw new Error("メモまたはコレクションの復元可能なデータがありません");
     }
+    const referenceWarnings = noteReferenceWarnings(groups.notes,
+      new Set(groups.collections.map(item => item.id)), new Set(normalizeTagIds(groups.tags.map(item => item.id))),
+      new Map(groups.attachments.map(item => [item.id, item])));
     return {
-      groups, total, sourceDeletedIds: (backup.statuses[TOMBSTONES] === "collected"
+      groups, total, legacy, referenceWarnings, sourceDeletedIds: (backup.statuses[TOMBSTONES] === "collected"
         ? backup.stores[TOMBSTONES] : []).map(record => record.noteId), exportedAt: String(backup.exportedAt || ""),
       skippedStores: Object.keys(STORE_KEYS).filter(name => !["collected", "memory_snapshot_only"].includes(backup.statuses[name])),
       manualOnlyStores: [...MANUAL_ONLY_STORES].filter(name => backup.statuses[name] === "collected" && backup.stores[name]?.length),
@@ -111,6 +132,26 @@
       };
     });
   }
+
+  async function previewDestination(plan, factory) {
+    const db = await openExistingDatabase(factory);
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(["notes", TOMBSTONES], "readonly");
+        const notes = tx.objectStore("notes").getAll();
+        const tombstones = tx.objectStore(TOMBSTONES).getAllKeys();
+        tx.onabort = () => reject(tx.error || new Error("復元先の読み取りを中止しました"));
+        tx.oncomplete = () => {
+          const stored = new Map(notes.result.map(row => [row.id, row]));
+          const deleted = new Set([...tombstones.result, ...plan.sourceDeletedIds]);
+          resolve({ existing: plan.groups.notes.filter(note => stored.has(note.id)).length,
+            conflicts: plan.groups.notes.filter(note => stored.has(note.id)
+              && (stored.get(note.id).body !== note.body || stored.get(note.id).title !== note.title)).map(note => note.id),
+            deleted: plan.groups.notes.filter(note => !stored.has(note.id) && deleted.has(note.id)).length });
+        };
+      });
+    } finally { db.close(); }
+  }
   function prepareRecords(plan) {
     return Object.fromEntries(RESTORABLE.map(name => {
       const records = plan.groups[name] ?? [];
@@ -158,20 +199,23 @@
     const tags = new Set(normalizeTagIds([...stored.tags, ...additions.tags.map(tag => tag.id)]));
     const notes = new Set([...stored.notes, ...additions.notes.map(note => note.id)]);
     const attachments = new Map([...stored.attachments.values(), ...additions.attachments].map(item => [item.id, item]));
-    for (const note of additions.notes) {
-      if (note.collectionId && note.collectionId !== SYSTEM_COLLECTION && !collections.has(note.collectionId)) {
-        throw new Error("メモの所属コレクションが見つかりません");
-      }
-      if (normalizeTagIds(note.tags).some(id => !tags.has(id))) {
-        throw new Error("メモが参照するタグが見つかりません");
-      }
-      for (const id of extractAttachmentReferenceIds(note.body)) {
-        if (attachments.get(id)?.memoId !== note.id) throw new Error("メモが参照する添付が見つからないか、所有メモが異なります");
-      }
-    }
+    const [warning] = noteReferenceWarnings(additions.notes, collections, tags, attachments);
+    if (warning) throw new Error(warning.reasons.join("、") + "が見つからないか、所有メモが異なります");
     for (const item of additions.attachments) {
       if (!notes.has(item.memoId)) throw new Error("添付の所有メモが見つかりません");
     }
+  }
+
+  function noteReferenceWarnings(notes, collections, tags, attachments) {
+    const warnings = [];
+    for (const note of notes) {
+      const reasons = [];
+      if (note.collectionId && note.collectionId !== SYSTEM_COLLECTION && !collections.has(note.collectionId)) reasons.push("所属コレクション");
+      if (normalizeTagIds(note.tags).some(id => !tags.has(id))) reasons.push("タグ定義");
+      if ([...extractAttachmentReferenceIds(note.body)].some(id => attachments.get(id)?.memoId !== note.id)) reasons.push("添付本体");
+      if (reasons.length) warnings.push({ id: note.id, reasons });
+    }
+    return warnings;
   }
 
   async function restoreMissingOnly(plan, factory) {
@@ -186,7 +230,7 @@
       // permanent deletions serialize on the same notes and tombstone stores.
       return await new Promise((resolve, reject) => {
         const transaction = db.transaction(names, "readwrite");
-        const totals = { added: 0, existing: 0, deleted: 0, byStore: {} };
+        const totals = { added: 0, existing: 0, deleted: 0, held: [], byStore: {} };
         let failure;
         const abort = error => {
           failure ??= error;
@@ -240,6 +284,13 @@
               return true;
             });
           }
+          if (plan.legacy) {
+            const collectionIds = new Set([...existing.collections, ...additions.collections.map(item => item.id)]);
+            const tagIds = new Set(normalizeTagIds([...existing.tags, ...additions.tags.map(item => item.id)]));
+            totals.held = noteReferenceWarnings(additions.notes, collectionIds, tagIds, stored.attachments);
+            const heldIds = new Set(totals.held.map(item => item.id));
+            additions.notes = additions.notes.filter(note => !heldIds.has(note.id));
+          }
           validateReferences(additions, stored);
           for (const name of RESTORABLE) {
             const store = transaction.objectStore(name);
@@ -265,7 +316,7 @@
       db.close();
     }
   }
-  const api = { STORE_KEYS, MAX_JSON_BYTES, parseBackup, revive, restoreMissingOnly };
+  const api = { STORE_KEYS, MAX_JSON_BYTES, parseBackup, previewDestination, revive, restoreMissingOnly };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.MemoNexusEmergencyRestore = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

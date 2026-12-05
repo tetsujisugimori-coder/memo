@@ -473,7 +473,8 @@
         <h2>バックアップ</h2>
         <p class="settings-note"><a class="storage-guide-link" href="storage-guide.html" tabindex="0" target="_blank" rel="noopener noreferrer">データ保存・バックアップの使い方（別タブ）</a></p>
         <div class="settings-actions">
-          <button id="settingsBackupBtn" type="button">完全バックアップZIPを書き出す</button>
+          <button id="settingsBackupBtn" type="button">バックアップZIPを書き出す</button>
+          <p class="settings-note">メモと添付、コレクション、タグを収録します。保存先設定、完全削除の履歴、未保存の原稿は収録対象外です。</p>
           <p id="backupImportStatus" class="settings-note" role="status" aria-live="polite"></p>
           <button type="button" class="soon-button" disabled>JSON全体を書き出す <span>Coming soon</span></button>
         </div>
@@ -1072,16 +1073,16 @@
   <script src="memo-popout-utils.js?v=0.5.0-4"></script>
   <script src="note-flag-utils.js?v=0.5.0-1"></script>
   <script src="text-stats-utils.js?v=0.5.0-2"></script>
-  <script src="markdown-bundle-utils.js?v=0.5.0-1"></script>
+  <script src="markdown-bundle-utils.js?v=0.5.0-2"></script>
   <script src="local-save-state.js?v=0.5.0-6"></script>
   <script src="local-save-queue.js?v=0.5.0-4"></script>
   <script src="note-tombstone.js?v=0.5.0-2"></script>
   <script src="note-save-foundation.js?v=0.5.0-8"></script>
   <script src="note-conflict-store.js?v=0.5.0-1"></script>
   <script src="note-conflict-ui.js?v=0.5.0-1"></script>
-  <script src="local-markdown.js?v=0.5.0-4"></script>
+  <script src="local-markdown.js?v=0.5.0-5"></script>
   <script src="local-sync-utils.js?v=0.5.0-15"></script>
-  <script src="backup-bundle-utils.js?v=0.5.0-10"></script>
+  <script src="backup-bundle-utils.js?v=0.5.0-12"></script>
   <script src="local-fs-adapter.js?v=0.5.0-7"></script>
   <script src="indexeddb-lifecycle.js?v=0.5.0-1"></script>
   <script src="manual-local-save.js?v=0.5.0-2"></script>
@@ -1092,7 +1093,7 @@
   <script src="layout-resize-utils.js?v=0.5.0-2"></script>
   <script src="feature-palette.js?v=0.5.0-2"></script>
   <script src="startup-resilience.js?v=20261129-3"></script>
-  <script src="app.js?v=0.5.0-220"></script>
+  <script src="app.js?v=0.5.0-223"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

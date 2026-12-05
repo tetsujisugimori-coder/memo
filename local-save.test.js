@@ -644,7 +644,7 @@ test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", ()
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-12/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
     notes: {
@@ -811,7 +811,9 @@ test("画像付き競合を両方残すと元添付を奪わず別IDへ複製す
     crypto: { randomUUID: () => "asset-copy-1" },
     localMimeType: (fileName, fallback = "") => fallback || (fileName.endsWith(".png") ? "image/png" : "application/octet-stream"),
     getAttachmentRecord: persistence.getAttachmentRecord,
-    resolveImportedAttachmentId
+    resolveImportedAttachmentId,
+    sha256FileBytes: loadAppFunction("sha256FileBytes", { crypto: globalThis.crypto }, { async: true }),
+    attachmentRestoreKind: loadAppFunction("attachmentRestoreKind", {})
   }, { async: true });
 
   const imported = await candidateAttachments(candidate, duplicateNote.id);
@@ -888,10 +890,12 @@ test("ローカル版読込は同じメモ所有の既存添付IDを複製しな
     crypto: { randomUUID: () => "unnecessary-copy" },
     localMimeType: () => "image/png",
     getAttachmentRecord: persistence.getAttachmentRecord,
-    resolveImportedAttachmentId
+    resolveImportedAttachmentId,
+    sha256FileBytes: loadAppFunction("sha256FileBytes", { crypto: globalThis.crypto }, { async: true }),
+    attachmentRestoreKind: loadAppFunction("attachmentRestoreKind", {})
   }, { async: true });
   const imported = await candidateAttachments({
-    parsed: { assetPaths: ["../assets/asset-1.png"] }
+    parsed: { assetPaths: ["../assets/asset-1.png"], metadata: { memoNexusId: "original-note" } }
   }, "original-note");
   await persistence.putAttachments(imported.records);
   assert.deepEqual(imported.assets, [{ path: "../assets/asset-1.png", id: "asset-1", sourceId: "asset-1" }]);
@@ -1679,7 +1683,7 @@ test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落�
   assert.match(saveFlow, /buildPortableBackupFiles\([\s\S]*tagDefinitions: storedTags/);
   assert.match(restoreTagsFlow, /optionalLocalText\(root, "tags\.json"\)/);
   assert.match(restoreTagsFlow, /if \(!text\) return \{ restored: 0, total: 0, skipped: false \}/);
-  assert.ok(restoreFlow.indexOf("restoreTagsFromLocal(request)") < restoreFlow.indexOf("scanExternalLocalMarkdown"));
+  assert.match(restoreFlow, /await scanExternalLocalMarkdown[\s\S]*if \(!localSaveRequestIsCurrent\(request\)\) return;\s*const restoredTags = await restoreTagsFromLocal\(request\)/);
   assert.match(restoreFlow, /synchronizeRegisteredTagsForNotes\(\)/);
 });
 

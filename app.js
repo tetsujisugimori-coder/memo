@@ -349,7 +349,7 @@ const {
   updateTagDefinitionColor
 } = window.MemoNexusTags;
 const { buildMemoListView } = window.MemoNexusMemoListUtils;
-const { buildMarkdownBundleImport, parseStoredZipEntries } = window.MemoNexusMarkdownBundleUtils;
+const { buildMarkdownBundleImport, crc32, MAX_IMPORT_ZIP_BYTES, parseStoredZipEntries } = window.MemoNexusMarkdownBundleUtils;
 const { attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, parsePortableBackup } = window.MemoNexusBackupBundleUtils;
 const { parseFlaggedMarkdown, serializeNoteForMarkdown, withNormalizedFlag } = window.MemoNexusNoteFlagUtils;
 const {
@@ -3991,30 +3991,75 @@ async function candidateAttachments(candidate, memoId, directoryHandle = localDi
   const root = await localFs.resolveWorkspaceRoot(directoryHandle, false);
   const assets = [];
   const records = [];
+  const held = [];
   const occupiedIds = new Set(Object.keys(syncAssets));
-  for (const relativePath of candidate.parsed.assetPaths) {
+  const sourceOwner = candidate.parsed.metadata.memoNexusId;
+  const paths = new Map(candidate.parsed.assetPaths.map(path => [path, null]));
+  const declarations = candidate.parsed.metadata.attachments;
+  for (const claim of Array.isArray(declarations) ? declarations : []) {
+    const name = claim?.fileName;
+    const record = Object.hasOwn(syncAssets, claim?.id) ? syncAssets[claim.id] : null;
+    const relativePath = `../assets/${name}`;
+    // A hand-copied Markdown file can still identify a body-linked file by
+    // its path. A declaration alone needs the separate ownership record.
+    if (!record && paths.has(relativePath)) continue;
+    if (!sourceOwner || !name || name === "." || name === ".." || /[\\/:\u0000-\u001f]/.test(name)
+        || !record || record.memoId !== sourceOwner || record.fileName !== name
+        || paths.get(relativePath)) {
+      held.push("管理添付の所有関係を確認できません");
+      continue;
+    }
+    paths.set(relativePath, claim);
+  }
+  for (const [relativePath, claim] of paths) {
     const fileName = relativePath.split("/").pop();
-    const known = Object.entries(syncAssets).find(([, value]) => value.fileName === fileName);
+    if (relativePath !== `../assets/${fileName}` || !fileName || fileName === "." || fileName === ".." || /[\\:\u0000-\u001f]/.test(fileName)) {
+      held.push("添付パスを確認できません");
+      continue;
+    }
+    const matching = Object.entries(syncAssets).filter(([, value]) => value?.fileName === fileName);
+    const known = matching.length === 1 ? matching[0] : null;
+    if ((matching.length && (!known || known[1].memoId !== sourceOwner)) || (claim && known?.[0] !== claim.id)) {
+      held.push("添付の所有関係が競合しています");
+      continue;
+    }
     const knownId = known?.[0] || "";
     const existingAttachment = knownId ? await getAttachmentRecord(knownId) : null;
-    const id = resolveImportedAttachmentId({
-      knownId,
-      existingAttachment,
-      targetMemoId: memoId,
-      occupiedIds,
-      createId: () => crypto.randomUUID()
-    });
-    occupiedIds.add(id);
     try {
       const file = await localFs.readFile(root, relativePath.replace(/^\.\.\//, ""));
-      const mimeType = localMimeType(fileName, file.type);
+      if (existingAttachment && (existingAttachment.memoId !== sourceOwner || !existingAttachment.blob
+          || await sha256FileBytes(existingAttachment.blob) !== await sha256FileBytes(file))) {
+        held.push("既存の添付IDまたはバイトが競合しています");
+        continue;
+      }
+      const id = knownId && memoId === sourceOwner ? knownId : resolveImportedAttachmentId({
+        knownId, existingAttachment, targetMemoId: memoId, occupiedIds, createId: () => crypto.randomUUID()
+      });
+      occupiedIds.add(id);
+      const mimeType = known?.[1].mimeType || claim?.mimeType || localMimeType(fileName, file.type);
       assets.push({ path: relativePath, id, sourceId: knownId || null });
-      records.push({ id, memoId, fileName, mimeType, kind: mimeType.startsWith("image/") ? "image" : "pdf", size: file.size, blob: file, createdAt: new Date().toISOString() });
-    } catch (error) {
-      console.warn("Local attachment restore skipped", { relativePath, error });
+      const kind = mimeType === "application/pdf" ? attachmentRestoreKind(mimeType, new Uint8Array(await file.slice(0, 5).arrayBuffer()))
+        : attachmentRestoreKind(mimeType);
+      records.push({ id, memoId, fileName, mimeType, kind,
+        size: file.size, blob: file.slice(0, file.size, mimeType), createdAt: new Date().toISOString() });
+    } catch {
+      held.push("添付本体を読み込めません");
     }
   }
-  return { assets, records };
+  return { assets, records, held };
+}
+
+function attachmentRestoreKind(mimeType, bytes) {
+  const mediaType = mimeType.split(";", 1)[0].trim().toLowerCase();
+  if (/^image\/(png|jpeg|gif|webp|svg\+xml)$/.test(mediaType)) return "image";
+  if (mediaType === "application/pdf" && bytes?.length >= 5
+      && new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-") return "pdf";
+  return "file";
+}
+
+async function sha256FileBytes(blob) {
+  const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function noteFromLocalCandidate(candidate, { preserveId = false, overwrite = null } = {}) {
@@ -4147,6 +4192,12 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
   const preserveId = action === "restore" || Boolean(overwrite);
   const draft = noteFromLocalCandidate(candidate, { preserveId, overwrite });
   const attachmentResult = await candidateAttachments(candidate, draft.id, request.directoryHandle);
+  if (attachmentResult.held?.length) {
+    candidate.restoreHold = [...new Set(attachmentResult.held)].join("、");
+    localFolderStatus.textContent = `添付を確認できないため保留しました。${candidate.restoreHold}`;
+    renderLocalScanResults();
+    return false;
+  }
   draft.body = remapImportedAttachmentReferences(
     restoreAttachmentReferences(candidate.parsed.body, attachmentResult.assets),
     attachmentResult.assets
@@ -4171,6 +4222,7 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
     } else {
       const saved = await writeLocalRestoreCandidate(request, candidate, draft, attachmentResult.records);
       if (!saved) return false;
+      candidate.restoreCommittedId = saved.id;
       notes.unshift(saved);
       registerNoteSaveState(saved);
       noteSaveBases.set(saved.id, cloneNoteSnapshot(saved));
@@ -4284,22 +4336,39 @@ async function restoreFromLocalFolder() {
     setLocalSaveState("permission-required", { errorCode: "permission", errorMessage: "再接続して読み取り権限を許可してください。" });
     return;
   }
+  const { candidates } = await scanExternalLocalMarkdown({ automatic: true, throwOnError: true, request });
+  if (!localSaveRequestIsCurrent(request)) return;
   const restoredTags = await restoreTagsFromLocal(request);
   const restoredCollections = await restoreCollectionsFromLocal(request);
-  const { candidates } = await scanExternalLocalMarkdown({ automatic: true, throwOnError: true, request });
-  let restoredNotes = 0;
-  for (const candidate of candidates) {
-    if (!["restore", "new"].includes(candidate.classification.type)) continue;
+  const report = { restored: [], held: [], failed: [], pending: [], refreshFailed: [] };
+  for (const candidate of [...candidates]) {
+    const identity = candidate.parsed.metadata.memoNexusId || candidate.path;
+    if (!localSaveRequestIsCurrent(request)) { report.pending.push(identity); continue; }
+    if (!["restore", "new"].includes(candidate.classification.type)) { report.held.push(identity); continue; }
     const index = localScanCandidates.indexOf(candidate);
-    if (await applyLocalCandidate(index, candidate.classification.type, request)) restoredNotes += 1;
+    if (index < 0) { report.pending.push(identity); continue; }
+    try {
+      if (await applyLocalCandidate(index, candidate.classification.type, request)) report.restored.push(candidate.restoreCommittedId || identity);
+      else report.held.push(identity);
+    } catch (error) {
+      if (error?.code === "local-target-changed" || !localSaveRequestIsCurrent(request)) throw error;
+      if (candidate.restoreCommittedId) {
+        report.restored.push(candidate.restoreCommittedId);
+        report.refreshFailed.push(candidate.restoreCommittedId);
+      } else report.failed.push(identity);
+    }
   }
+  if (!localSaveRequestIsCurrent(request)) return report;
   notes = await getAllNotes();
   const supplementedTags = await synchronizeRegisteredTagsForNotes();
   renderAll();
   const tagMessage = restoredTags.skipped
     ? "タグ定義は読み込めませんでした。"
     : `${restoredTags.restored + supplementedTags.length}/${restoredTags.total + supplementedTags.length}件のタグを追加・更新しました。`;
-  localFolderStatus.textContent = `${restoredCollections}件のコレクションと${restoredNotes}件のメモを追加・統合しました。${tagMessage} 競合は変更していません。`;
+  localFolderStatus.textContent = `復元結果: メモ ${report.restored.length}件、保留 ${report.held.length}件、失敗 ${report.failed.length}件、未処理 ${report.pending.length}件。コレクション ${restoredCollections}件。${tagMessage}`;
+  if (report.refreshFailed.length) localFolderStatus.textContent += ` 保存後の画面更新に失敗したメモ ${report.refreshFailed.length}件。`;
+  localFolderStatus.title = Object.entries(report).map(([status, ids]) => `${status}: ${ids.join(", ")}`).join("\n");
+  return report;
 }
 
 function renderLocalScanResults() {
@@ -4317,7 +4386,8 @@ function renderLocalScanResults() {
         ? [["local", "ローカル版を読み込む"], ["app", "Memo-Nexus版で上書き"], ["separate", "両方を残す"], ["hold", "保留する"]]
         : [["exclude", "除外"], ["hold", "保留する"]])
       : [[type === "restore" ? "restore" : "new", type === "restore" ? "復元" : "新規取込"], ["separate", "別メモとして取込"], ["exclude", "除外"]];
-    item.innerHTML = `<strong>${title}</strong><span>${typeLabels[type] || type}</span><p>${preview}</p><div class="settings-actions">${actions.map(([value, label]) => `<button type="button" data-local-candidate="${index}" data-local-action="${value}">${label}</button>`).join("")}</div>`;
+    const held = candidate.restoreHold ? `<p>${escapeHtml(candidate.restoreHold)}</p>` : "";
+    item.innerHTML = `<strong>${title}</strong><span>${typeLabels[type] || type}</span><p>${preview}</p>${held}<div class="settings-actions">${actions.map(([value, label]) => `<button type="button" data-local-candidate="${index}" data-local-action="${value}">${label}</button>`).join("")}</div>`;
     localScanResults.appendChild(item);
   });
 }
@@ -4819,16 +4889,17 @@ async function importMarkdownZip(file) {
   const session = ++backupImportSession;
   cancelBackupReadBtn.hidden = false;
   if (backupImportStatus) backupImportStatus.textContent = "ZIPを読み込んでいます…";
-  await saveCurrentNote();
-  if (session !== backupImportSession) return false;
+  if (file.size > MAX_IMPORT_ZIP_BYTES) throw new Error("ZIPは100MB以下にしてください");
   const entries = parseStoredZipEntries(new Uint8Array(await file.arrayBuffer()));
   if (session !== backupImportSession) return false;
   if (isPortableBackup(entries)) {
     const imported = parsePortableBackup(entries, {
       parseNote: parseLocalNote,
       normalizeTagDefinitions,
+      verifyInventory: true,
       idFactory: () => crypto.randomUUID()
     });
+    if (!imported) throw new Error("バックアップのmanifest.jsonが見つかりません");
     const plan = await createPortableBackupPlan(imported, file.name);
     if (session !== backupImportSession) return false;
     activeBackupPreview = { session, imported, plan, busy: false, committed: false };
@@ -4842,6 +4913,8 @@ async function importMarkdownZip(file) {
   cancelBackupReadBtn.hidden = true;
   if (backupImportStatus) backupImportStatus.textContent = "Markdown ZIPを取り込んでいます…";
   const plans = buildMarkdownBundleImport(entries, () => crypto.randomUUID());
+  await saveCurrentNote();
+  if (session !== backupImportSession) return false;
   const importedNotes = [];
   let failedImages = 0;
 
@@ -5038,8 +5111,17 @@ async function createPortableBackupPlan(imported, fileName) {
     }
     return { ...plan, note: restoreMissingBackupAttachmentReferences(plan.note, existingAttachments, plan.missingAttachmentPaths) };
   });
+  const existingAssetsById = new Map(state[ATTACHMENT_STORE_NAME].map(item => [item.id, item]));
+  for (const plan of notePlans) {
+    for (const asset of plan.attachments) {
+      const existing = existingAssetsById.get(asset.id);
+      if (existing && (existing.memoId !== plan.note.id || !plan.attachmentsComplete)) {
+        throw new Error("端末内の添付IDまたは所有メモが競合しています");
+      }
+    }
+  }
   const attachmentRecords = notePlans.flatMap((plan) => plan.attachments.map((asset) => ({
-    id: asset.id, memoId: plan.note.id, fileName: asset.fileName, kind: asset.mimeType === "application/pdf" ? "pdf" : "image",
+    id: asset.id, memoId: plan.note.id, fileName: asset.fileName, kind: attachmentRestoreKind(asset.mimeType, asset.data),
     mimeType: asset.mimeType, size: asset.data.byteLength, blob: new Blob([asset.data], { type: asset.mimeType }), createdAt: plan.note.updatedAt
   })));
   const importedTags = normalizeTagDefinitions(imported.tags);
@@ -12818,7 +12900,7 @@ function renderAttachmentList() {
       const icon = document.createElement("div");
       icon.className = "attachment-pdf-icon";
       icon.setAttribute("aria-hidden", "true");
-      icon.textContent = "PDF";
+      icon.textContent = attachment.kind === "pdf" ? "PDF" : "FILE";
       card.appendChild(icon);
     }
 
@@ -12826,9 +12908,14 @@ function renderAttachmentList() {
     actions.className = "attachment-actions";
     const openButton = document.createElement("button");
     openButton.type = "button";
-    openButton.textContent = "開く";
-    openButton.setAttribute("aria-label", `${attachment.fileName}を開く`);
-    openButton.addEventListener("click", () => attachment.kind === "image" ? openImagePreview(attachment) : openPdfAttachment(attachment));
+    const actionLabel = attachment.kind === "file" ? "ダウンロード" : "開く";
+    openButton.textContent = actionLabel;
+    openButton.setAttribute("aria-label", `${attachment.fileName}を${actionLabel}`);
+    openButton.addEventListener("click", () => {
+      if (attachment.kind === "image") openImagePreview(attachment);
+      else if (attachment.kind === "pdf") openPdfAttachment(attachment);
+      else downloadBlob(attachment.blob, attachment.fileName);
+    });
     const deleteButton = document.createElement("button");
     deleteButton.type = "button";
     deleteButton.className = "danger-button";
@@ -15952,6 +16039,9 @@ function buildDiscoveryMessage(note) {
 async function downloadMarkdownZip() {
   try {
     await flushSave();
+    if ([...noteLiveDrafts.keys()].some(id => noteSaveFoundation.isDirty(id))) {
+      throw new Error("未保存の原稿があります。保存状態を確認してからZIPを書き出してください");
+    }
     const files = await buildPortableBackupZipFiles();
     console.log("ZIP backup", {
       fileCount: files.length,
@@ -15967,17 +16057,31 @@ async function downloadMarkdownZip() {
 
 async function buildPortableBackupZipFiles() {
   const exportedAt = new Date().toISOString();
-  const storedNotes = await getAllNotes();
-  const storedCollections = await getAllCollections();
-  const storedTags = await getAllTagDefinitions();
+  const state = await readPortableBackupState();
+  const storedNotes = state[STORE_NAME].map(withNormalizedFlag).map(withNormalizedMemoTags)
+    .sort((a, b) => compareDateTimes(a.updatedAt, b.updatedAt, "desc") || String(a.id).localeCompare(String(b.id)));
+  const storedCollections = state[COLLECTION_STORE_NAME];
+  const storedTags = normalizeTagDefinitions(state[TAG_STORE_NAME]);
+  const attachmentsByMemo = new Map();
+  for (const attachment of state[ATTACHMENT_STORE_NAME]) {
+    if (!attachmentsByMemo.has(attachment.memoId)) attachmentsByMemo.set(attachment.memoId, []);
+    attachmentsByMemo.get(attachment.memoId).push(attachment);
+  }
   const assetPlans = new Map();
   const notePlans = [];
   for (const note of storedNotes) {
-    const attachments = await getAttachmentsForMemo(note.id);
+    const attachments = (attachmentsByMemo.get(note.id) || [])
+      .sort((a, b) => compareDateTimes(a.createdAt, b.createdAt) || String(a.id).localeCompare(String(b.id)));
+    const assetIds = new Set(attachments.map(item => item.id));
+    if ([...extractAttachmentReferenceIds(note.body)].some(id => !assetIds.has(id))) {
+      throw new Error("添付本体がないメモがあります。ZIP出力を中止しました");
+    }
     const attachmentFiles = attachments.map((attachment) => {
+      if (!(attachment.blob instanceof Blob)) throw new Error("添付本体の形式が不正なためZIP出力を中止しました");
       const fileName = `${attachment.id}.${attachmentExtension(attachment)}`;
       assetPlans.set(attachment.id, { ...attachment, fileName, updatedAt: note.updatedAt || exportedAt });
-      return { id: attachment.id, fileName };
+      return { id: attachment.id, fileName, originalFileName: attachment.fileName,
+        mimeType: attachment.mimeType || attachment.blob?.type || "application/octet-stream", kind: attachment.kind };
     });
     notePlans.push({
       fileName: safeStableNoteFileName(note, sanitizeWindowsName),
@@ -15986,6 +16090,7 @@ async function buildPortableBackupZipFiles() {
     });
   }
   const manifest = buildManifest({ appVersion: APP_VERSION, savedAt: exportedAt, exportedAt, notes: storedNotes, collections: storedCollections, tags: storedTags, assetsCount: assetPlans.size });
+  manifest.attachmentIdentity = 1;
   return buildPortableBackupFiles({
     manifest,
     collections: JSON.parse(serializeCollections(storedCollections)),
@@ -16038,24 +16143,6 @@ async function exportFileBytes(content, encoder = new TextEncoder()) {
   if (content instanceof Blob) return new Uint8Array(await content.arrayBuffer());
   return encoder.encode(String(content == null ? "" : content));
 }
-
-// ZIP形式で必要になるCRC32チェックサムを計算します。
-function crc32(data) {
-  let crc = -1;
-  for (let i = 0; i < data.length; i += 1) {
-    crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ data[i]) & 0xff];
-  }
-  return (crc ^ -1) >>> 0;
-}
-
-// CRC32計算を速くするための事前計算テーブルです。
-const CRC_TABLE = Array.from({ length: 256 }, (_, index) => {
-  let value = index;
-  for (let bit = 0; bit < 8; bit += 1) {
-    value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-  }
-  return value >>> 0;
-});
 
 // 16bit整数をZIP仕様のリトルエンディアン形式にします。
 function u16(value) {

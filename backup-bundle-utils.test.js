@@ -5,7 +5,7 @@ const { buildManifest } = require("./local-sync-utils.js");
 const { parseLocalNote, serializeLocalNote } = require("./local-markdown.js");
 const { mergeTagDefinitionsFromNotes, normalizeTagDefinitions, tagColorFromId } = require("./tags.js");
 const {
-  BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, parsePortableBackup
+  BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, inspectPortableBackup, isPortableBackup, parsePortableBackup
 } = require("./backup-bundle-utils.js");
 const { createGeometryBlock, serializeGeometryBlock } = require("./geometry-block-utils.js");
 const { normalizeChartBlock, parseChartBlockLine, serializeChartBlock } = require("./chart-block-utils.js");
@@ -22,11 +22,27 @@ function manifest(overrides = {}) {
   }), ...overrides };
 }
 
+test("添付目録を省略した旧ZIPのメモは既存添付を置換しない", () => {
+  const markdown = serializeLocalNote({ id: "legacy", title: "旧形式" }, "本文")
+    .replace(/^attachments:.*\n/m, "");
+  const entries = [entry("manifest.json", JSON.stringify(manifest({ version: 2 }))),
+    entry("collections.json", "[]"), entry("notes/legacy.md", markdown)];
+  const { notes } = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
+  assert.equal(notes[0].attachmentsComplete, false);
+  assert.deepEqual(attachmentIdsToReplace(notes, new Map([["legacy", [{ id: "keep" }]]])), []);
+});
+
+test("設定入りのZIPは診断で存在を示し、設定を黙って省いた復元を拒む", () => {
+  const entries = [entry("manifest.json", JSON.stringify(manifest())), entry("settings.json", "{}")];
+  assert.equal(inspectPortableBackup(entries).settings, "present_unverified");
+  assert.throws(() => parsePortableBackup(entries, { parseNote: parseLocalNote }), /設定を含むZIP/);
+});
+
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-12/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 
