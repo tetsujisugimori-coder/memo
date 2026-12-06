@@ -47,6 +47,7 @@
   function localNoteMetadata(note, attachments = []) {
     return {
       memoNexusId: note.id,
+      ...(note.backupRevision !== undefined && { revision: note.backupRevision }),
       title: note.title || "無題のメモ",
       collectionId: note.collectionId || null,
       createdAt: note.createdAt || null,
@@ -67,6 +68,8 @@
         fileName: String(attachment.fileName || ""),
         mimeType: String(attachment.mimeType || attachment.blob?.type || "application/octet-stream"),
         ...(attachment.originalFileName && { originalFileName: String(attachment.originalFileName) }),
+        ...(attachment.width != null && { width: attachment.width }),
+        ...(attachment.height != null && { height: attachment.height }),
         kind: attachment.kind || null
       })).filter((attachment) => attachment.id && attachment.fileName),
       formatVersion: 1
@@ -75,6 +78,7 @@
 
   function serializeFrontMatter(metadata) {
     const lines = FRONT_MATTER_KEYS.map((key) => `${key}: ${yamlScalar(metadata[key])}`);
+    if (metadata.revision !== undefined) lines.push(`revision: ${yamlScalar(metadata.revision)}`);
     return `---\n${lines.join("\n")}\n---`;
   }
 

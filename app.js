@@ -7,7 +7,7 @@ const ATTACHMENT_STORE_NAME = "attachments";
 const LOCAL_CONFIG_STORE_NAME = "local-config";
 const TAG_STORE_NAME = "tags";
 const TOMBSTONE_STORE_NAME = "note-tombstones";
-const DB_VERSION = 7;
+const DB_VERSION = 8;
 const APP_VERSION = "0.5.0";
 const APP_LABEL = "Bridge Update";
 const APP_BUILD = "2026-08-19";
@@ -1110,6 +1110,8 @@ const noteConflictOwnerId = (() => {
 })();
 let noteConflictUi = null;
 let noteConflictRenderSequence = 0;
+let orphanConflictSelection = null;
+const failedDeletedDraftRecoveries = new Map();
 // 入力時は解析せず変更前本文の参照だけを保持し、リンク増加判定は保存成功側で行います。
 const noteSaveBeforeBodies = new Map();
 const noteSaveUiChanges = new Map();
@@ -1489,7 +1491,7 @@ async function init() {
   renderAiUi();
 
   const localStorageAvailable = checkLocalStorageAvailable();
-  db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);
+  db = await startupStage("openDb", openDb, startupResilience.LIMITS.openDb);
   // Capture readable notes before any optional collection initialization can stall.
   notes = await startupStage("getAllNotes", () => getAllNotes());
   captureStartupRecoverySnapshot();
@@ -2454,14 +2456,45 @@ function focusLayoutPanel(panel) {
 }
 
 // IndexedDBを開きます。初回起動時だけnotesストアと検索用indexを作ります。
-function openDb() {
+async function openDb(signal) {
+  const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
+  let confirmedVersion = null;
+  if (typeof indexedDB.databases === "function") {
+    const previous = (await indexedDB.databases()).find(entry => entry.name === DB_NAME);
+    if (signal?.aborted) throw signal.reason;
+    if (previous && previous.version < DB_VERSION) {
+      if (isPopoutWindow || !window.confirm("旧版の全タブ・別窓・PWAを終了し、ブラウザーを完全に再起動しましたか。旧保存先の書込み完了とバックアップを照合してください。旧版の種類、保存結果、他の書込み元のいずれかが不明ならキャンセルしてください。確認した場合のみ保存形式を更新します。")) {
+        throw migrationError("保存形式の更新を中止しました。旧版と保存先を確認してから再起動してください。");
+      }
+      confirmedVersion = previous.version;
+    }
+  }
   return openManagedDatabase({
     indexedDB,
+    signal,
     name: DB_NAME,
     version: DB_VERSION,
     onBlocked: showDatabaseBlocked,
     onVersionChange: handleDatabaseVersionChange,
-    upgrade: (database) => {
+    upgrade: (database, event, transaction, abort) => {
+      if (event.oldVersion > 0) {
+        if (event.oldVersion !== confirmedVersion) {
+          throw migrationError("旧版の保存状態を確認できないため、更新を停止しました。");
+        }
+        if (database.objectStoreNames.contains(LOCAL_CONFIG_STORE_NAME)) {
+          const config = transaction.objectStore(LOCAL_CONFIG_STORE_NAME);
+          const pending = config.count("writeIntent");
+          const state = config.get("state");
+          // Both requests run in the exclusive versionchange transaction, after old connections drain.
+          state.onsuccess = () => {
+            const status = state.result?.value?.status;
+            const settled = ["unconfigured", "saved", "pending", "permission-required", "permission-checking", "permission-timeout", "unsupported"];
+            if (pending.result || (state.result && !settled.includes(status))) {
+              abort(migrationError("進行中または結果不明の保存があります。旧保存先の照合まで更新を停止します。"));
+            }
+          };
+        }
+      }
       if (!database.objectStoreNames.contains(STORE_NAME)) {
         const store = database.createObjectStore(STORE_NAME, { keyPath: "id" });
         store.createIndex("updatedAt", "updatedAt");
@@ -2559,7 +2592,22 @@ function noteConflictUiError(error) {
 }
 
 async function chooseConflictDraft(draft) {
-  if (draft.noteId !== currentId) return;
+  const failed = failedDeletedDraftRecoveries.get(draft.requestId);
+  if (failed) {
+    orphanConflictSelection = failed;
+    if (draft.noteId === currentId) noteConflictStates.set(draft.noteId, failed);
+    await renderNoteConflictUi();
+    return;
+  }
+  if (draft.noteId !== currentId) {
+    const recovery = await noteConflictStore.readRecovery(db, draft.requestId);
+    const stored = (await getStoredNoteSnapshots([draft.noteId])).get(draft.noteId);
+    if (stored) return;
+    orphanConflictSelection = { recovery, preserved: true };
+    await renderNoteConflictUi();
+    return;
+  }
+  orphanConflictSelection = null;
   if (noteSaveFoundation.isDirty(draft.noteId) && !noteConflictStates.has(draft.noteId)) {
     throw new Error("現在の未保存原稿があります。先に保存または書出しで保全してください。");
   }
@@ -2615,12 +2663,33 @@ function ensureNoteConflictUi() {
 
 async function renderNoteConflictUi() {
   const sequence = ++noteConflictRenderSequence, noteId = currentId;
-  if (!db || !noteId || !ensureNoteConflictUi()) return;
-  const drafts = await noteConflictStore.readDrafts(db, noteId);
-  const committed = (await getStoredNoteSnapshots([noteId])).get(noteId);
+  if (!db || !ensureNoteConflictUi()) return;
+  let durableDrafts, stored;
+  try {
+    durableDrafts = await noteConflictStore.readDrafts(db, null);
+    stored = await getStoredNoteSnapshots([...new Set([noteId, ...durableDrafts.map((draft) => draft.noteId)].filter(Boolean))]);
+  } catch (error) {
+    // Failed deletion recoveries are known to belong to deleted notes. Their
+    // export picker must not depend on the unavailable database that failed them.
+    const failed = [...failedDeletedDraftRecoveries.values()];
+    if (!failed.length) throw error;
+    if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
+    const currentBlocked = noteConflictStates.has(noteId) || noteSaveFoundation.isTerminal(noteId);
+    editor.readOnly = currentBlocked;
+    titleInput.readOnly = currentBlocked;
+    const state = orphanConflictSelection?.preserved === false ? orphanConflictSelection : failed[0];
+    noteConflictUi.render({ noteId: state.recovery.draft.noteId, state,
+      drafts: failed.map((item) => item.recovery.draft), committed: null, missing: true });
+    setSaveStatus("preservation-error");
+    return;
+  }
+  const allDrafts = [...durableDrafts, ...[...failedDeletedDraftRecoveries.values()].map((state) => state.recovery.draft)
+    .filter((draft) => !durableDrafts.some((row) => row.requestId === draft.requestId))];
+  const drafts = allDrafts.filter((draft) => draft.noteId === noteId || !stored.has(draft.noteId));
+  const committed = stored.get(noteId);
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
   if (!noteConflictStates.has(noteId) && !noteConflictResolutions.has(noteId)) {
-    const owned = drafts.find((draft) => draft.ownerId === noteConflictOwnerId);
+    const owned = drafts.find((draft) => draft.noteId === noteId && draft.ownerId === noteConflictOwnerId);
     if (owned) noteConflictStates.set(noteId, { recovery: await noteConflictStore.readRecovery(db, owned.requestId), preserved: true });
   }
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
@@ -2632,7 +2701,11 @@ async function renderNoteConflictUi() {
     if (isMobileWritingMode()) setMobileWritingMode(false);
     setSaveStatus(state.preserved ? "conflict" : "preservation-error");
   }
-  noteConflictUi.render({ noteId, state, drafts, committed, editing: noteConflictResolutions.has(noteId) });
+  const orphan = orphanConflictSelection;
+  const displayState = orphan && !stored.has(orphan.recovery.draft.noteId) ? orphan : state;
+  const displayId = displayState?.recovery.draft.noteId || noteId;
+  noteConflictUi.render({ noteId: displayId, state: displayState, drafts, committed: stored.get(displayId),
+    missing: !stored.has(displayId), editing: noteConflictResolutions.has(noteId) });
 }
 
 function refreshNoteConflictUi() {
@@ -4267,6 +4340,7 @@ async function readLocalRestoreMetadata(request) {
   };
   const collectionRows = rows(collectionText, "collections.json");
   const incomingCollections = parseCollections(JSON.stringify(collectionRows));
+  window.MemoNexusBackupBundleUtils.validateCollectionTree(incomingCollections);
   const tagRows = rows(tagText, "tags.json");
   const incomingTags = normalizeTagDefinitions(tagRows);
   if (incomingCollections.length !== collectionRows.length
@@ -4288,6 +4362,7 @@ async function restoreLocalMetadata(request, metadata) {
         if (!localSaveRequestIsCurrent(request)) return;
         const currentIds = new Set(currentCollections.map(item => item.id));
         const additions = incomingCollections.filter(item => !currentIds.has(item.id));
+        window.MemoNexusBackupBundleUtils.validateCollectionTree([...currentCollections, ...additions]);
         const existing = normalizeTagDefinitions(currentTags);
         const existingById = new Map(existing.map(item => [item.id, item]));
         const updates = mergeTagDefinitions(existing, incomingTags)
@@ -4574,7 +4649,7 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
 
 function updateNotesTransaction(items, {
   markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
-  localRequest = null, localCandidate = null
+  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null
 } = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
@@ -4582,7 +4657,7 @@ function updateNotesTransaction(items, {
     const recoveries = new Map(), observed = new Map();
     let conflictDetected = false;
     let firstConflict = null;
-    const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE];
+    const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE, ...additionalStores];
     if (localRequest) stores.push(LOCAL_CONFIG_STORE_NAME);
     const attachments = localCandidate?.attachments ?? [];
     if (attachments.length) stores.push(ATTACHMENT_STORE_NAME);
@@ -4633,6 +4708,7 @@ function updateNotesTransaction(items, {
               };
             }
           }
+          if (stageSideEffects) stageSideEffects(transaction, abortWithValidationError);
           savedItems = preparedItems;
           savedItems.forEach((note) => store.put(note));
         } catch (error) {
@@ -4744,7 +4820,7 @@ function forceFlushDraftMirror(noteId = currentId) {
 }
 
 // IndexedDBより新しいドラフトだけを復元し、古すぎるものは削除します。
-async function restoreCurrentDraftMirror(signal) {
+async function restoreCurrentDraftMirror(signal, onlyNoteId = null, { preserveOnly = false } = {}) {
   let rawDraft;
   try {
     rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
@@ -4763,7 +4839,12 @@ async function restoreCurrentDraftMirror(signal) {
     return null;
   }
 
-  if (!draft || typeof draft !== "object" || !draft.id) return null;
+  if (!draft || typeof draft !== "object" || !draft.id || (onlyNoteId && draft.id !== onlyNoteId)) return null;
+  if (preserveOnly) {
+    const preserved = await preservePermanentlyDeletedDraft(draft, draft.conflictBase, draft.conflictRequestId);
+    if (preserved) removeDraftMirrorForNote(draft.id);
+    return null;
+  }
 
   const now = Date.now();
   const draftSavedAt = Number(draft.draftSavedAt);
@@ -4830,8 +4911,10 @@ async function restoreCurrentDraftMirror(signal) {
   } catch (error) {
     signal?.throwIfAborted();
     if (error?.code !== "NOTE_PERMANENTLY_DELETED") throw error;
+    const preserved = await preservePermanentlyDeletedDraft(restoredNote, draft.conflictBase, draft.conflictRequestId);
+    signal?.throwIfAborted();
     noteSaveFoundation.finishPermanentDeletion([error.noteId || restoredNote.id], error.tombstone);
-    removeDraftMirrorForNote(restoredNote.id);
+    if (preserved) removeDraftMirrorForNote(restoredNote.id);
     notes = notes.filter((note) => note.id !== restoredNote.id);
     return null;
   }
@@ -4884,6 +4967,7 @@ async function importMarkdownZip(file) {
   const entries = parseStoredZipEntries(new Uint8Array(await file.arrayBuffer()));
   if (session !== backupImportSession) return false;
   if (isPortableBackup(entries)) {
+    await window.MemoNexusBackupBundleUtils.verifyPortableFiles(entries);
     const imported = parsePortableBackup(entries, {
       parseNote: parseLocalNote,
       normalizeTagDefinitions,
@@ -5057,6 +5141,9 @@ async function createPortableBackupPlan(imported, fileName) {
   const existingByCollectionId = new Map(existingCollections.map((collection) => [collection.id, collection]));
   const tombstoneIds = new Set(state[TOMBSTONE_STORE_NAME].map((item) => item.noteId));
   const collectionUpdates = imported.collections.filter((collection) => !collection.isSystem && importedWins(existingByCollectionId.get(collection.id), collection));
+  const projectedCollections = new Map(existingByCollectionId);
+  for (const collection of collectionUpdates) projectedCollections.set(collection.id, collection);
+  window.MemoNexusBackupBundleUtils.validateCollectionTree(projectedCollections.values());
   const availableCollectionIds = new Set([...existingByCollectionId.keys(), ...collectionUpdates.map((collection) => collection.id), UNCLASSIFIED_COLLECTION_ID]);
   const skipped = [...imported.skipped];
   const keptExisting = [];
@@ -5081,6 +5168,9 @@ async function createPortableBackupPlan(imported, fileName) {
       continue;
     }
     const note = normalizedBackupNote(plan.note, availableCollectionIds);
+    const previousRevision = noteConflictStore.revisionOf(existing);
+    if (previousRevision === undefined || previousRevision === Number.MAX_SAFE_INTEGER) throw new Error("保存先のrevisionを安全に更新できません");
+    note.revision = Math.max(note.revision ?? 0, previousRevision === null ? 0 : previousRevision + 1);
     noteDecisions.push({ ...detail, kind: existing ? "update" : "add", reason: existing ? "バックアップの更新日時が新しい" : "現在の保存データにないID" });
     if (plan.note.collectionId && note.collectionId === UNCLASSIFIED_COLLECTION_ID) skipped.push(`notes/${plan.note.id}（不明なコレクションを未分類へ移動）`);
     importedNotePlans.push({
@@ -5113,6 +5203,7 @@ async function createPortableBackupPlan(imported, fileName) {
   }
   const attachmentRecords = notePlans.flatMap((plan) => plan.attachments.map((asset) => ({
     id: asset.id, memoId: plan.note.id, fileName: asset.fileName, kind: attachmentRestoreKind(asset.mimeType, asset.data),
+    ...(asset.width != null && { width: asset.width }), ...(asset.height != null && { height: asset.height }),
     mimeType: asset.mimeType, size: asset.data.byteLength, blob: new Blob([asset.data], { type: asset.mimeType }), createdAt: plan.note.updatedAt
   })));
   const importedTags = normalizeTagDefinitions(imported.tags);
@@ -6619,26 +6710,14 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
 
   try {
     if (existingNote) {
-      const writeWebClipTransaction = ([note]) => new Promise((resolve, reject) => {
-        let savedNote = note;
-        const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
-        const noteStore = transaction.objectStore(STORE_NAME);
-        const attachmentStore = transaction.objectStore(ATTACHMENT_STORE_NAME);
-        guardNoteWrites(transaction, [note.id], () => {
-          prepareNoteSnapshotsInTransaction(noteStore, [note], { preserveStoredCodexThread: true }, ([preparedNote]) => {
-            savedNote = preparedNote;
-            prepared.forEach((attachment) => attachmentStore.put(attachment));
-            previousWebClipAttachments.forEach((attachment) => attachmentStore.delete(attachment.id));
-            noteStore.put(savedNote);
-          });
-        }, TOMBSTONE_STORE_NAME);
-        transaction.oncomplete = () => {
-          notifyMemoChanged(savedNote);
-          markLocalWorkspacePending();
-          resolve([savedNote]);
-        };
-        transaction.onerror = () => reject(noteTransactionError(transaction));
-        transaction.onabort = () => reject(noteTransactionError(transaction));
+      const writeWebClipTransaction = (noteSnapshots) => updateNotesTransaction(noteSnapshots, {
+        preserveStoredCodexThread: true,
+        additionalStores: [ATTACHMENT_STORE_NAME],
+        stageSideEffects: (transaction) => {
+          const attachmentStore = transaction.objectStore(ATTACHMENT_STORE_NAME);
+          prepared.forEach((attachment) => attachmentStore.put(attachment));
+          previousWebClipAttachments.forEach((attachment) => attachmentStore.delete(attachment.id));
+        }
       });
       await mutateNotesAtomically([memoId], (note) => {
         note.title = title;
@@ -6651,7 +6730,7 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
     }
     return await createNote(title, body, { id: memoId, collectionId, createdAt: clip.capturedAt, source: { ...source, webClipVersion: 3, images: sourceImages } });
   } catch (error) {
-    if (prepared.length) await deleteAttachmentRecords(prepared.map((attachment) => attachment.id)).catch(() => {});
+    if (prepared.length && !existingNote) await deleteAttachmentRecords(prepared.map((attachment) => attachment.id)).catch(() => {});
     throw error;
   }
 }
@@ -7592,7 +7671,7 @@ function openNote(id) {
 // ポップアウトは本体のペイン・AI・モーダルを初期化せず、同じメモの編集だけを起動します。
 async function initPopout() {
   restoreGlobalFontSettings();
-  db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);
+  db = await startupStage("openDb", openDb, startupResilience.LIMITS.openDb);
   notes = await startupStage("getAllNotes", () => getAllNotes());
   captureStartupRecoverySnapshot();
   collections = await startupStage("getAllCollections", () => getAllCollections());
@@ -7603,7 +7682,15 @@ async function initPopout() {
   startLocalFolderInitialization();
   const note = notes.find((item) => item.id === popoutMemoId && !item.deletedAt);
   if (!note) {
-    showPopoutUnavailable();
+    currentId = popoutMemoId;
+    editor.readOnly = true;
+    titleInput.readOnly = true;
+    await startupStage("restoreDeletedMirror", signal => restoreCurrentDraftMirror(signal, popoutMemoId, { preserveOnly: true }), startupResilience.LIMITS.write);
+    await renderNoteConflictUi();
+    editor.readOnly = true;
+    titleInput.readOnly = true;
+    editorCard.hidden = false;
+    popoutUnavailable.hidden = false;
     return;
   }
 
@@ -8874,6 +8961,28 @@ function cleanupPermanentlyDeletedMemos(memoIds, tombstone = {}, options = {}) {
   return task;
 }
 
+async function preservePermanentlyDeletedDraft(note, base = noteSaveBases.get(note.id), requestId = null) {
+  try {
+    const recovery = await noteConflictStore.preserveDeletedDraft({ database: db, note: cloneNoteSnapshot(note), base,
+      requestId: requestId || noteConflictAttemptId(note), ownerId: noteConflictOwnerId });
+    const state = { recovery, preserved: true };
+    failedDeletedDraftRecoveries.delete(recovery.draft.requestId);
+    if (noteConflictStates.get(note.id)?.preserved !== false) noteConflictStates.set(note.id, state);
+    if (orphanConflictSelection?.preserved !== false) orphanConflictSelection = state;
+    return true;
+  } catch (error) {
+    const state = { recovery: error.recovery, preserved: false };
+    failedDeletedDraftRecoveries.set(state.recovery.draft.requestId, state);
+    noteConflictStates.set(note.id, state);
+    orphanConflictSelection = state;
+    setSaveStatus("preservation-error");
+    setSaveStatusNotice("完全削除されたメモの原稿を保全できませんでした。このタブを閉じず、原稿全文を書き出してください。");
+    ensureNoteConflictUi()?.render({ noteId: note.id, state,
+      drafts: [...failedDeletedDraftRecoveries.values()].map((item) => item.recovery.draft), committed: null, missing: true });
+    return false;
+  }
+}
+
 async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNotice = true } = {}) {
   const ids = [...new Set(memoIds || [])].filter(Boolean);
   if (!ids.length) return;
@@ -8881,6 +8990,33 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
     globalThis.MemoNexusTypingDerivedUiScheduler?.cancelNote(noteId);
     if (typingPerformanceEnabled) typingPerformance.discardNote(noteId);
   });
+  // Block all further same-ID saves before asynchronous preservation, but retain
+  // live drafts and mirrors until the separate recovery transaction completes.
+  noteSaveFoundation.beginExternalTerminalDelete(ids, tombstone);
+  if (ids.includes(currentId)) { editor.readOnly = true; titleInput.readOnly = true; }
+  let preservationFailed = false;
+  for (const noteId of ids) {
+    clearScheduledNoteSave(noteId);
+    let live = noteForSave(noteId);
+    // A delete-started notification blocks scheduling, but the textarea may
+    // already contain further input. Capture those visible bytes as well.
+    const editorChanged = live && noteId === currentId && (live.body !== editor.value || live.title !== titleInput.value);
+    if (editorChanged) live = { ...live, body: editor.value, title: titleInput.value };
+    let mirror = null;
+    try {
+      const candidate = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY) || "null");
+      if (candidate?.id === noteId) mirror = candidate;
+    } catch { /* The live manuscript remains available even if mirror reads fail. */ }
+    const candidates = [live && (editorChanged || noteLiveDrafts.has(noteId) || noteSaveFoundation.isDirty(noteId)) ? live : null, mirror].filter(Boolean);
+    const seen = new Set();
+    for (const draft of candidates) {
+      const content = JSON.stringify([draft.body, draft.title]);
+      if (seen.has(content)) continue;
+      seen.add(content);
+      if (!await preservePermanentlyDeletedDraft(draft, draft.conflictBase ?? noteSaveBases.get(noteId), draft.conflictRequestId)) preservationFailed = true;
+    }
+  }
+  if (preservationFailed) return;
   noteSaveFoundation.finishPermanentDeletion(ids, tombstone);
   ids.forEach((noteId) => {
     clearScheduledNoteSave(noteId);
@@ -8895,7 +9031,8 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
   invalidateTermRelationIndex();
   if (ids.includes(currentId)) {
     if (isPopoutWindow) {
-      showPopoutUnavailable();
+      if (orphanConflictSelection) refreshNoteConflictUi();
+      else showPopoutUnavailable();
     } else {
       let next = activeNotes()[0];
       if (!next) {
@@ -16069,8 +16206,11 @@ async function buildPortableBackupZipFiles() {
     .sort((a, b) => compareDateTimes(a.updatedAt, b.updatedAt, "desc") || String(a.id).localeCompare(String(b.id)));
   const storedCollections = state[COLLECTION_STORE_NAME];
   const storedTags = normalizeTagDefinitions(state[TAG_STORE_NAME]);
+  window.MemoNexusBackupBundleUtils.validateMemberships(storedNotes, storedCollections, storedTags);
+  const noteIds = new Set(storedNotes.map(note => note.id));
   const attachmentsByMemo = new Map();
   for (const attachment of state[ATTACHMENT_STORE_NAME]) {
+    if (!noteIds.has(attachment.memoId)) throw new Error("所有メモのない添付があるためZIP出力を中止しました");
     if (!attachmentsByMemo.has(attachment.memoId)) attachmentsByMemo.set(attachment.memoId, []);
     attachmentsByMemo.get(attachment.memoId).push(attachment);
   }
@@ -16088,18 +16228,19 @@ async function buildPortableBackupZipFiles() {
       const fileName = `${attachment.id}.${attachmentExtension(attachment)}`;
       assetPlans.set(attachment.id, { ...attachment, fileName, updatedAt: note.updatedAt || exportedAt });
       return { id: attachment.id, fileName, originalFileName: attachment.fileName,
+        width: attachment.width, height: attachment.height,
         mimeType: attachment.mimeType || attachment.blob?.type || "application/octet-stream", kind: attachment.kind };
     });
     notePlans.push({
       fileName: safeStableNoteFileName(note, sanitizeWindowsName),
-      markdown: serializeLocalNote(note, note.body, attachmentFiles),
+      markdown: serializeLocalNote({ ...note, backupRevision: note.revision }, note.body, attachmentFiles),
       updatedAt: note.bodyUpdatedAt || note.updatedAt || note.createdAt || exportedAt
     });
   }
   const manifest = buildManifest({ appVersion: APP_VERSION, savedAt: exportedAt, exportedAt, notes: storedNotes, collections: storedCollections, tags: storedTags, assetsCount: assetPlans.size });
   manifest.attachmentIdentity = 1;
-  manifest.coverage = { settings: "theme", deletions: "omitted", conflictDrafts: "omitted", folderAccess: "omitted" };
-  return buildPortableBackupFiles({
+  manifest.coverage = { inventory: "sha256", purpose: "portable", settings: "theme", deletions: "omitted", conflictDrafts: "omitted", unsavedDrafts: "omitted", deviceSettings: "omitted", folderAccess: "omitted" };
+  return window.MemoNexusBackupBundleUtils.sealPortableFiles(buildPortableBackupFiles({
     settings: { version: 1, theme: currentTheme() },
     manifest,
     collections: JSON.parse(serializeCollections(storedCollections)),
@@ -16107,7 +16248,7 @@ async function buildPortableBackupZipFiles() {
     notePlans,
     assetPlans: [...assetPlans.values()],
     normalizeTagDefinitions
-  });
+  }));
 }
 
 // 追加ライブラリなしでZIPを作る処理です。各Markdownを無圧縮のZIPエントリにします。
@@ -17508,27 +17649,30 @@ async function deleteCollectionSafely(id) {
   const collection = collections.find((item) => item.id === id);
   if (!collection || collection.isSystem) return;
   const subtreeIds = [id, ...descendantCollectionIds(id)];
-  const affected = activeNotes().filter((note) => subtreeIds.includes(normalizedCollectionId(note)));
+  const subtree = new Set(subtreeIds);
+  const parents = new Map(collections.filter(row => subtree.has(row.id)).map(row => [row.id, row.parentId ?? null]));
+  const affected = notes.filter(note => subtree.has(note.collectionId));
+  const memberships = new Map(affected.map(note => [note.id, note.collectionId]));
   if (!confirm(`「${collection.name}」と子コレクションを削除しますか？\n配下のメモ ${affected.length}件は未分類へ移動します。メモ本体は削除されません。`)) return;
-  const writeDeletionTransaction = (noteSnapshots) => new Promise((resolve, reject) => {
-    let savedSnapshots = noteSnapshots;
-    const transaction = db.transaction([STORE_NAME, COLLECTION_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
-    const noteStore = transaction.objectStore(STORE_NAME);
-    const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
-    guardNoteWrites(transaction, noteSnapshots.map((note) => note.id), () => {
-      prepareNoteSnapshotsInTransaction(noteStore, noteSnapshots, { preserveStoredCodexThread: true }, (preparedNotes) => {
-        savedSnapshots = preparedNotes;
-        savedSnapshots.forEach((note) => noteStore.put(note));
-        subtreeIds.forEach((collectionId) => collectionStore.delete(collectionId));
-      });
-    }, TOMBSTONE_STORE_NAME);
-    transaction.oncomplete = () => {
-      savedSnapshots.forEach((note) => notifyMemoChanged(note));
-      markLocalWorkspacePending();
-      resolve(savedSnapshots);
-    };
-    transaction.onerror = () => reject(noteTransactionError(transaction));
-    transaction.onabort = () => reject(noteTransactionError(transaction));
+  const writeDeletionTransaction = (noteSnapshots) => updateNotesTransaction(noteSnapshots, {
+    preserveStoredCodexThread: true,
+    additionalStores: [COLLECTION_STORE_NAME],
+    stageSideEffects: (transaction, abort) => {
+      const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
+      const folders = collectionStore.getAll();
+      const members = transaction.objectStore(STORE_NAME).getAll();
+      members.onsuccess = () => {
+        try {
+          const actual = folders.result.filter(row => subtree.has(row.id) || subtree.has(row.parentId));
+          const assigned = members.result.filter(note => subtree.has(note.collectionId));
+          if (actual.length !== parents.size || actual.some(row => row.isSystem || !parents.has(row.id) || parents.get(row.id) !== (row.parentId ?? null))
+            || assigned.length !== memberships.size || assigned.some(note => memberships.get(note.id) !== note.collectionId)) {
+            throw new Error("コレクションの階層または所属が変更されました。再読み込みして確認してください。");
+          }
+          for (const collectionId of subtree) collectionStore.delete(collectionId);
+        } catch (error) { abort(error); }
+      };
+    }
   });
   if (affected.length) {
     await mutateNotesAtomically(affected.map((note) => note.id), (note) => {

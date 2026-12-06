@@ -108,7 +108,7 @@ test("起動完了まで編集UIを隠し、ガード解除後の描画フレー
   assert.deepEqual(events, ["loading", "ready-data"]);
   assert.match(html, /<body class="app-starting">/);
   assert.match(html, /id="appStartupGuard"[^>]*aria-busy="true"/);
-  assert.match(html, /indexeddb-lifecycle\.js\?v=0\.5\.0-1/);
+  assert.match(html, /indexeddb-lifecycle\.js\?v=0\.5\.0-2/);
   assert.match(app, /onReady: handleStartupReady/);
   const readyHandler = app.match(/function handleStartupReady\(\) \{[\s\S]*?\n\}/)?.[0] || "";
   assert.match(readyHandler, /hideStartupGuard\(\)/);

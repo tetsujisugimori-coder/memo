@@ -61,6 +61,7 @@ test("B2 rejects corrupt folder metadata before applying notes or management dat
       startupResilience: { withDeadline: fn => fn(), LIMITS: {} },
       localFs: { queryPermission: async () => "granted", resolveWorkspaceRoot: async () => ({}) },
       optionalLocalText: (_root, name) => name === "collections.json" ? collections : tags,
+      window: { MemoNexusBackupBundleUtils: require("./backup-bundle-utils.js") },
       parseCollections: require("./local-sync-utils.js").parseCollections, normalizeTagDefinitions,
       scanExternalLocalMarkdown: async () => ({ candidates: [{ classification: { type: "restore" } }] }),
       withLocalRestoreTransaction: () => assert.fail("Unexpected metadata write"),
@@ -140,6 +141,7 @@ test("B3 formal export keeps attachment MIME before restoring", async () => {
     ATTACHMENT_STORE_NAME: "attachments", readPortableBackupState: async () => ({ notes: [note], collections: [], tags: [], attachments: fixtures }),
     Blob, withNormalizedFlag: value => value, withNormalizedMemoTags: value => value, compareDateTimes: () => 0, attachmentExtension: () => "bin",
     safeStableNoteFileName: () => "n.md", sanitizeWindowsName: () => "n", serializeLocalNote, buildManifest, serializeCollections: () => "[]",
+    window: { MemoNexusBackupBundleUtils: require("./backup-bundle-utils.js") },
     buildPortableBackupFiles, normalizeTagDefinitions, currentTheme: () => "dark",
     extractAttachmentReferenceIds: require("./attachment-utils.js").extractAttachmentReferenceIds };
   const files = await vm.runInNewContext(`${part("async function buildPortableBackupZipFiles()", "async function makeZip(files)")}; buildPortableBackupZipFiles()`, sandbox);

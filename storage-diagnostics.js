@@ -2,7 +2,7 @@
   "use strict";
 
   const DATABASE = "memo-nexus";
-  const VERSION = 7;
+  const SUPPORTED_VERSIONS = [7, 8];
   const APP_VERSION = "0.5.0";
   const STORES = ["notes", "collections", "tags", "attachments", "note-tombstones", "note-conflicts", "local-config"];
   const CONFIG_KEYS = ["settings", "state", "directoryHandle", "directoryTargets", "writeIntent"];
@@ -29,7 +29,7 @@
     });
   }
 
-  function openExisting(engine, signal) {
+  function openExisting(engine, signal, expectedVersion) {
     return new Promise((resolve, reject) => {
       let abandoned = false;
       closeOnStop(signal, (remove) => {
@@ -47,7 +47,7 @@
         request.onsuccess = () => {
           remove();
           const db = request.result;
-          if (abandoned || signal.aborted || db.version !== VERSION) {
+          if (abandoned || signal.aborted || db.version !== expectedVersion) {
             db.close();
             reject(failure("VERSION_CHANGED"));
             return;
@@ -122,9 +122,9 @@
       if (!matches.length) throw failure("DATABASE_MISSING");
       if (matches.length !== 1) throw failure("DATABASE_LIST_AMBIGUOUS");
       result.database.version = matches[0].version;
-      if (matches[0].version !== VERSION) throw failure("SCHEMA_VERSION_MISMATCH");
+      if (!SUPPORTED_VERSIONS.includes(matches[0].version)) throw failure("SCHEMA_VERSION_MISMATCH");
       await verifyWorkerScope();
-      db = await openExisting(engine, signal);
+      db = await openExisting(engine, signal, matches[0].version);
       const names = [...db.objectStoreNames];
       result.database.stores = Object.fromEntries(STORES.map((name) => [name, names.includes(name)]));
       if (STORES.some((name) => !names.includes(name))) throw failure("STORE_MISSING");
@@ -178,8 +178,9 @@
       const inspect = scope.MemoNexusBackupBundleUtils?.inspectPortableBackup;
       const parse = scope.MemoNexusMarkdownBundleUtils?.parseStoredZipEntries;
       if (!inspect || !parse) return { status: "BLOCKED", reason: "STRICT_ZIP_VALIDATOR_UNAVAILABLE" };
-      const { notes, attachments, collections, tags, deletionCount, settings } =
-        inspect(parse(new Uint8Array(await file.arrayBuffer())));
+      const entries = parse(new Uint8Array(await file.arrayBuffer()));
+      await scope.MemoNexusBackupBundleUtils.verifyPortableFiles(entries);
+      const { notes, attachments, collections, tags, deletionCount, settings } = inspect(entries);
       return { status: "INVENTORY_ONLY", format: "portable-zip", notes, attachments, collections, tags, deletionCount, settings };
     } catch (_) {
       return { status: "BLOCKED", reason: "INVALID_BACKUP" };

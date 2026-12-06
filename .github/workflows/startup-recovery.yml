@@ -37,6 +37,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -68,6 +69,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -79,6 +81,8 @@ jobs:
         run: node --test startup-folder-reconnect.e2e.cjs
       - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
         run: node startup-edge-native.e2e.cjs
+      - name: Old database clients and interrupted migration
+        run: node storage-migration.e2e.cjs
 
   restore-and-exclusions:
     name: Restore and exclusions (${{ matrix.browser }})
@@ -102,6 +106,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
