@@ -12,6 +12,10 @@ on:
       - emergency-json-restore.test.cjs
       - emergency-restore.html
       - emergency-restore-ui.js
+      - backup-workspace/**
+      - backup-workspace.e2e.cjs
+      - local-generation.js
+      - local-generation.e2e.cjs
       - startup-recovery.e2e.cjs
       - startup-safety-regressions.e2e.cjs
       - scripts/stage-ci-evidence.cjs
@@ -55,6 +59,11 @@ jobs:
         run: |
           MEMO_NEXUS_E2E_BROWSER=chromium node storage-diagnostics.e2e.cjs
           MEMO_NEXUS_E2E_BROWSER=webkit node storage-diagnostics.e2e.cjs
+      - name: Complete backup and verified isolated restore
+        timeout-minutes: 4
+        run: |
+          node backup-workspace.e2e.cjs chromium
+          node backup-workspace.e2e.cjs webkit
       - name: Synthetic unit failure controls
         if: ${{ !cancelled() }}
         run: node --test startup-resilience.test.cjs
@@ -81,6 +90,11 @@ jobs:
         run: node --test startup-folder-reconnect.e2e.cjs
       - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
         run: node startup-edge-native.e2e.cjs
+      - name: Isolated restore and generation receipt on Microsoft Edge
+        run: |
+          node backup-workspace.e2e.cjs edge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node local-generation.e2e.cjs
       - name: Old database clients and interrupted migration
         run: node storage-migration.e2e.cjs
 

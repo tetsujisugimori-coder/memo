@@ -160,7 +160,7 @@
             <button id="manageSourcesMobileBtn" type="button">出典を管理</button>
             <button id="undoBtn" class="undo-button" title="元に戻す" disabled>Undo</button>
             <button id="redoBtn" class="undo-button" title="やり直す" disabled>Redo</button>
-            <button id="backupBtn" title="完全バックアップZIP出力">ZIP</button>
+            <button id="backupBtn" title="移植用バックアップZIP出力">ZIP</button>
             <button id="linkStatsBtn" title="語句統計">語句</button>
             <button id="graphBtn" title="グラフを開く">Graph</button>
             <button id="settingsBtn" title="設定">設定</button>
@@ -476,7 +476,7 @@
           <button id="settingsBackupBtn" type="button">バックアップZIPを書き出す</button>
           <p class="settings-note">メモと添付、コレクション、タグを収録します。保存先設定、完全削除の履歴、未保存の原稿は収録対象外です。</p>
           <p id="backupImportStatus" class="settings-note" role="status" aria-live="polite"></p>
-          <button type="button" class="soon-button" disabled>JSON全体を書き出す <span>Coming soon</span></button>
+          <a href="backup-workspace/index.html">完全バックアップ・隔離復元</a>
         </div>
       </section>
       <section class="settings-section">
@@ -773,9 +773,12 @@
             <button id="rescanLocalMarkdownBtn" type="button">外部Markdownを再スキャン</button>
             <button id="restoreFromLocalBtn" type="button">ローカルから復元</button>
             <button id="disconnectLocalFolderBtn" type="button">接続を解除</button>
+            <button id="localGenerationSaveButton" type="button">空フォルダーに新しい世代を保存</button>
+            <button id="localGenerationVerifyButton" type="button">保存世代を読み取り照合</button>
           </div>
           <dl id="localFolderDetails" class="settings-details local-folder-details"></dl>
           <p id="localFolderStatus" class="settings-note" role="status" aria-live="polite"></p>
+          <p id="localGenerationStatus" class="settings-note" role="status"></p>
           <div id="localScanResults" class="local-scan-results" aria-live="polite"></div>
           <p class="settings-note">接続解除ではフォルダ内のファイルを削除しません。非対応環境ではMarkdown ZIPの書出し・取込を利用できます。</p>
         </section>
@@ -1083,7 +1086,7 @@
   <script src="local-markdown.js?v=0.5.0-6"></script>
   <script src="local-sync-utils.js?v=0.5.0-15"></script>
   <script src="backup-bundle-utils.js?v=0.5.0-16"></script>
-  <script src="local-fs-adapter.js?v=0.5.0-7"></script>
+  <script src="local-fs-adapter.js?v=0.5.0-8"></script>
   <script src="indexeddb-lifecycle.js?v=0.5.0-2"></script>
   <script src="manual-local-save.js?v=0.5.0-2"></script>
   <script src="codex-chat-utils.js?v=0.5.0-6"></script>
@@ -1093,7 +1096,9 @@
   <script src="layout-resize-utils.js?v=0.5.0-2"></script>
   <script src="feature-palette.js?v=0.5.0-2"></script>
   <script src="startup-resilience.js?v=20261129-3"></script>
-  <script src="app.js?v=0.5.0-227"></script>
+  <script src="local-generation.js?v=0.5.0-1"></script>
+  <script src="backup-workspace/snapshot-lock.js?v=0.5.0-1"></script>
+  <script src="app.js?v=0.5.0-228"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

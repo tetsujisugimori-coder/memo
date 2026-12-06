@@ -2457,6 +2457,7 @@ function focusLayoutPanel(panel) {
 
 // IndexedDBを開きます。初回起動時だけnotesストアと検索用indexを作ります。
 async function openDb(signal) {
+  await globalThis.MemoNexusSnapshotLock?.join(signal);
   const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
   let confirmedVersion = null;
   if (typeof indexedDB.databases === "function") {
@@ -3462,7 +3463,7 @@ async function performLocalWorkspaceSave(reason = "change", request = createLoca
       startupResilience.LIMITS.localConfig, "localWriteIntent"
     );
   } catch (error) {
-    if (localSaveRequestIsCurrent(request) && error?.code === "local-target-changed") {
+    if (localSaveRequestIsCurrent(request) && ["local-target-changed", "local-generation-retired"].includes(error?.code)) {
       localSaveConfigVerified = false;
       localSavePermissionApprovedGeneration = -1;
       setLocalSaveState("error", {
@@ -3694,6 +3695,59 @@ async function performLocalWorkspaceSave(reason = "change", request = createLoca
   } finally {
     if (!releaseAttempted && !filesMayBePartial && !localSaveOutcomeUnknown && !await releaseIntent()) {
       if (localSaveRequestIsCurrent(request)) markWriteOutcomeUnknown();
+    }
+  }
+}
+
+async function runLocalGeneration(save) {
+  const status = $("localGenerationStatus");
+  const messages = {
+    unwritten: "保存意図のみを記録し、外部書込みを開始していません。",
+    partial: "書込みが途中です。復元対象から除外しました。",
+    "partial-or-changed": "未確定ファイルのサイズまたは内容が一致しません。部分書込みと外部更新を区別できないため、復元対象から除外しました。",
+    "external-change": "目録と現在のファイルが一致しません。復元対象から除外しました。",
+    "legacy-unknown": "旧保存先を確認しました。保存意図と旧形式の外部ファイルだけでは完了を証明できません。元の書込みは再開せず、新規の空フォルダーに世代を保存してください。",
+    unconfirmed: "ファイルと完了マーカーが一致しましたが、確定受領票がありません。",
+    unknown: "この端末の保存意図・フォルダー参照と照合できません。"
+  };
+  try {
+    if (!db || dbConnectionClosedForUpgrade || startupRecoveryActive || !navigator.locks?.request ||
+        typeof window.showDirectoryPicker !== "function") throw new Error("この環境では世代保存の開始・照合ができません。");
+    if (save && !window.confirm("保存済みメモの移植用データを、新規の空フォルダーへ保存します。この操作は現在登録されている旧保存先への新版の新規書込みを停止します。旧保存先とその配下を避け、他の端末・同期アプリが書き込まない専用フォルダーを選んでください。未保存原稿や削除履歴は移植用データの対象外です。")) return;
+    const handle = await window.showDirectoryPicker({ id: "memo-portable-generation", mode:save ? "readwrite" : "read" });
+    await navigator.locks.request("memo-nexus-portable-generation", { ifAvailable:true }, async lock => {
+      if (!lock) throw new Error("別の画面が世代を処理しています。終了後に照合してください。");
+      if (save) {
+        if ([...noteLiveDrafts.keys()].some(id => noteSaveFoundation.isDirty(id))) throw new Error("未保存原稿があります。先に原稿を保全してください。");
+        status.textContent = "移植用データを読み、世代を保存しています。";
+        const files = await buildPortableBackupZipFiles();
+        const number = await window.MemoNexusLocalGeneration.save(db, LOCAL_CONFIG_STORE_NAME, handle, files, MAX_IMPORT_ZIP_BYTES);
+        status.textContent = "移植用の世代 " + number + " を保存しました。全ファイルと完了マーカーの読戻しが一致しました。";
+      } else {
+        status.textContent = "選択したフォルダーの保存意図と全ファイルを照合しています。";
+        const result = await window.MemoNexusLocalGeneration.verifySelected(db, LOCAL_CONFIG_STORE_NAME, handle);
+        if (result.status !== "completed") {
+          status.textContent = messages[result.status] || messages.unknown;
+          return;
+        }
+        status.textContent = "世代 " + result.sequence + " の全ファイルを照合しました。";
+        if (window.confirm("照合した内容を移植用ZIPとして書き出しますか。ZIP取込画面で復元プレビューを確認できます。")) {
+          downloadBlob(await makeZip(result.files), "memo-nexus-generation-" + result.sequence + ".zip");
+        }
+      }
+    });
+  } catch (error) {
+    status.textContent = error?.name === "AbortError" ? "選択を中止しました。" :
+      "世代の完了を確認できません。" + (error?.message || "") + " 元の保存先には再保存せず、世代の照合を行ってください。";
+  } finally {
+    const id = localSaveTargetBinding?.activeId;
+    if (save && id && db && !dbConnectionClosedForUpgrade && !startupRecoveryActive) {
+      const retired = await localFs.getConfig(db, LOCAL_CONFIG_STORE_NAME, "generationReadOnly:" + id).catch(() => null);
+      if (retired && id === localSaveTargetBinding?.activeId) {
+        localSaveSettings = { ...localSaveSettings, enabled:false };
+        localSavePermissionApprovedGeneration = -1;
+        renderLocalFolderSettings();
+      }
     }
   }
 }
@@ -19284,6 +19338,8 @@ localSavePopover?.addEventListener("click", (event) => {
   openSettingsDialog().catch((error) => console.error("Local save settings failed", error));
 });
 if (localSaveEnabled) localSaveEnabled.addEventListener("change", () => setLocalSaveEnabled(localSaveEnabled.checked).catch((error) => setLocalSaveState("error", { errorMessage: error.message || String(error) })));
+$("localGenerationSaveButton")?.addEventListener("click", () => runLocalGeneration(true));
+$("localGenerationVerifyButton")?.addEventListener("click", () => runLocalGeneration(false));
 if (selectLocalFolderBtn) selectLocalFolderBtn.addEventListener("click", () => selectLocalSaveFolder());
 if (reconnectLocalFolderBtn) reconnectLocalFolderBtn.addEventListener("click", () => reconnectLocalSaveFolder());
 function handleManualLocalSave() {

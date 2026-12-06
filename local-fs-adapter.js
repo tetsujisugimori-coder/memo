@@ -482,10 +482,13 @@
             if (block === "write-outcome-unknown") throw Object.assign(new Error(), { code: block });
             if (acquire) {
               if (intent !== undefined) { finish(false); return; }
-              read("settings", settings => {
-                if (settings?.enabled !== true) { finish(false); return; }
-                store.add({ key: "writeIntent", value: owner });
-                finish(true);
+              read("generationReadOnly:" + binding.activeId, retired => {
+                if (retired) throw Object.assign(new Error("旧保存先は読み取り専用です。新規の空フォルダーに世代を保存してください。"), {code:"local-generation-retired"});
+                read("settings", settings => {
+                  if (settings?.enabled !== true) { finish(false); return; }
+                  store.add({ key: "writeIntent", value: owner });
+                  finish(true);
+                });
               });
             } else {
               if (intent !== owner) { finish(false); return; }
