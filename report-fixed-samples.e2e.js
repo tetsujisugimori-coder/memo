@@ -57,9 +57,16 @@ async function ready(page){await page.evaluate(async()=>{await attachmentRenderP
           await page.goto(`http://127.0.0.1:${server.address().port}`);await page.locator('#appStartupGuard').waitFor({state:'hidden'});
           await page.locator('#importMarkdownZipInput').setInputFiles(path.join(out,sampleId+'.zip'));
           await page.locator('#backupPreviewDialog').waitFor({state:'visible'});await page.locator('#confirmBackupPreviewBtn').click();await page.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await page.locator('#cancelBackupPreviewBtn').click();await page.evaluate(id=>openNote(id),noteId);await idle(page);
-          const loaded=await snapshot(page);assert.equal(loaded.attachments.length,before.attachments.length);let expected=before.body;
-          for(const old of before.attachments){const fresh=loaded.attachments.find(a=>a.fileName.startsWith(old.id+'.'));assert.ok(fresh,'Archive asset filename identifies original attachment');assert.equal(fresh.sha256,old.sha256,'Attachment bytes survive import independent of IDs');assert.equal(fresh.width,old.width);assert.equal(fresh.height,old.height);expected=expected.replaceAll(old.id,fresh.id);ids[old.fileName.replace('.png','')]=fresh.id;}
-          assert.equal(loaded.body,expected,'Official portable backup import changes only attachment IDs');assert.equal(loaded.title,before.title);before=loaded;
+          const loaded = await snapshot(page);
+          assert.equal(loaded.attachments.length, before.attachments.length);
+          for (const original of before.attachments) {
+            const restored = loaded.attachments.find(attachment => attachment.id === original.id);
+            assert.ok(restored, 'Portable backup preserves the attachment ID');
+            assert.deepEqual(restored, original, 'Attachment name, MIME type, dimensions and bytes survive import');
+          }
+          assert.equal(loaded.body, before.body, 'Portable backup preserves the body and its attachment references');
+          assert.equal(loaded.title, before.title);
+          before = loaded;
           await page.reload();await page.locator('#appStartupGuard').waitFor({state:'hidden'});await idle(page);assert.deepEqual(await snapshot(page),before);result.import='PASS';
           fs.writeFileSync(path.join(out,sampleId+'-imported.md'),before.body);
         }else result.import='対象外：正式編集操作で直接検証';
