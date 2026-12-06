@@ -61,7 +61,15 @@
       && /^---\r?\n(?:[^\r\n]*\r?\n)*?memoNexusId\s*:/.test(new TextDecoder().decode(entry.data.subarray(0, 2048))));
   }
 
-  function buildPortableBackupFiles({ manifest, collections = [], tagDefinitions = [], notePlans = [], assetPlans = [], normalizeTagDefinitions } = {}) {
+  function readPortableSettings(settings) {
+    const allowed = settings && typeof settings === "object" && !Array.isArray(settings)
+      && Object.keys(settings).length === 2 && settings.version === 1
+      && ["light", "dark"].includes(settings.theme);
+    if (!allowed) throw new Error("未対応または不正な設定を含むZIPです");
+    return { version: 1, theme: settings.theme };
+  }
+
+  function buildPortableBackupFiles({ manifest, settings, collections = [], tagDefinitions = [], notePlans = [], assetPlans = [], normalizeTagDefinitions } = {}) {
     if (typeof normalizeTagDefinitions !== "function") {
       throw new Error("タグ定義の正規化処理が指定されていないため、安全なバックアップを生成できません");
     }
@@ -72,6 +80,9 @@
       { name: "collections.json", content: `${JSON.stringify(collections, null, 2)}\n`, updatedAt: manifest.exportedAt },
       { name: "tags.json", content: `${JSON.stringify(normalizedTags, null, 2)}\n`, updatedAt: manifest.exportedAt }
     ];
+    if (settings !== undefined) {
+      files.push({ name: "settings.json", content: JSON.stringify(readPortableSettings(settings)) + "\n", updatedAt: manifest.exportedAt });
+    }
     notePlans.forEach((plan) => files.push({ name: `notes/${plan.fileName}`, content: plan.markdown, updatedAt: plan.updatedAt || manifest.exportedAt }));
     assetPlans.forEach((asset) => files.push({ name: `assets/${asset.fileName}`, content: asset.blob || asset.data, updatedAt: asset.updatedAt || manifest.exportedAt }));
     return files;
@@ -157,10 +168,13 @@
       paths.add(String(entry.name));
     }
     const files = entryMap(entries);
-    if (files.has("deletions.json") || Object.hasOwn(manifest, "deletionsCount") || files.has("settings.json")) {
-      throw new Error("削除履歴または設定を含むZIPです。この版では復元できません");
+    if (files.has("deletions.json") || Object.hasOwn(manifest, "deletionsCount")) {
+      throw new Error("削除履歴を含むZIPです。この版では復元できません");
     }
     if (verifyInventory || manifest.attachmentIdentity === 1) validateInventory(manifest, files);
+    const settingsEntry = files.get("settings.json");
+    const settings = settingsEntry ? readPortableSettings(JSON.parse(asText(settingsEntry))) : null;
+    if (manifest.coverage?.settings === "theme" && !settings) throw new Error("ZIPに収録予定の設定がありません");
     const skipped = [];
     const collections = [];
     const collectionsEntry = files.get("collections.json");
@@ -282,7 +296,7 @@
     if (preservesAttachmentIds && (claimedAssets.size !== manifest.assetsCount || notes.some(plan => !plan.attachmentsComplete))) {
       throw new Error("添付管理情報とZIP収録物が一致しません");
     }
-    return { ...migrateBackup(manifest, { collections, tags, tagsFilePresent, notes, skipped }), sourceVersion: manifest.version };
+    return { ...migrateBackup(manifest, { collections, tags, tagsFilePresent, notes, skipped, settings }), sourceVersion: manifest.version };
   }
 
   function timestamp(value) { const time = Date.parse(value); return Number.isFinite(time) ? time : 0; }

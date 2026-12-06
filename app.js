@@ -4246,37 +4246,6 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
   return true;
 }
 
-async function restoreCollectionsFromLocal(request) {
-  const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false);
-  const text = await optionalLocalText(root, "collections.json");
-  if (!text) return 0;
-  const imported = parseCollections(text);
-  const existingIds = new Set(collections.map((item) => item.id));
-  const additions = imported.filter((item) => !existingIds.has(item.id));
-  if (!additions.length) return 0;
-  suppressLocalSaveQueue = true;
-  try {
-    const restored = await withLocalRestoreTransaction(request, [COLLECTION_STORE_NAME], (transaction, _excluded, read, finish) => {
-      const store = transaction.objectStore(COLLECTION_STORE_NAME);
-      let count = 0;
-      for (const collection of additions) {
-        read(store.get(collection.id), existing => {
-          if (!existing) {
-            store.add(collection);
-            count++;
-          }
-          finish(count);
-        });
-      }
-    });
-    collections = await getAllCollections();
-    if (restored) markLocalWorkspacePending();
-    return restored ?? 0;
-  } finally {
-    suppressLocalSaveQueue = false;
-  }
-}
-
 function tagDefinitionChanged(existing, incoming) {
   return !existing
     || existing.name !== incoming.name
@@ -4285,33 +4254,56 @@ function tagDefinitionChanged(existing, incoming) {
     || existing.updatedAt !== incoming.updatedAt;
 }
 
-async function restoreTagsFromLocal(request) {
+async function readLocalRestoreMetadata(request) {
   const root = await localFs.resolveWorkspaceRoot(request.directoryHandle, false);
-  const text = await optionalLocalText(root, "tags.json");
-  if (!text) return { restored: 0, total: 0, skipped: false };
-  let source;
-  try {
-    source = JSON.parse(text);
-    if (!Array.isArray(source)) throw new Error("配列ではありません");
-  } catch (error) {
-    console.warn("Local tags restore skipped", error);
-    return { restored: 0, total: 0, skipped: true };
+  const [collectionText, tagText] = await Promise.all([
+    optionalLocalText(root, "collections.json"), optionalLocalText(root, "tags.json")
+  ]);
+  const rows = (text, name) => {
+    if (text === null) return [];
+    const value = JSON.parse(text);
+    if (!Array.isArray(value)) throw new Error(name + "の形式が不正です");
+    return value;
+  };
+  const collectionRows = rows(collectionText, "collections.json");
+  const incomingCollections = parseCollections(JSON.stringify(collectionRows));
+  const tagRows = rows(tagText, "tags.json");
+  const incomingTags = normalizeTagDefinitions(tagRows);
+  if (incomingCollections.length !== collectionRows.length
+    || new Set(incomingCollections.map(item => item.id)).size !== incomingCollections.length
+    || incomingTags.length !== tagRows.length) {
+    throw new Error("コレクションまたはタグの管理データに不正な項目や重複があります");
   }
-  const imported = normalizeTagDefinitions(source);
-  const restored = await withLocalRestoreTransaction(request, [TAG_STORE_NAME], (transaction, _excluded, read, finish) => {
-    const store = transaction.objectStore(TAG_STORE_NAME);
-    read(store.getAll(), current => {
-      const existing = normalizeTagDefinitions(current);
-      const existingById = new Map(existing.map(definition => [definition.id, definition]));
-      const merged = mergeTagDefinitions(existing, imported);
-      const updates = merged.filter(definition => tagDefinitionChanged(existingById.get(definition.id), definition));
-      for (const definition of updates) store.put(definition);
-      finish(updates.length);
+  return { incomingCollections, incomingTags };
+}
+
+async function restoreLocalMetadata(request, metadata) {
+  const { incomingCollections, incomingTags } = metadata;
+  if (!incomingCollections.length && !incomingTags.length) return { collections: 0, tags: 0 };
+  const result = await withLocalRestoreTransaction(request, [COLLECTION_STORE_NAME, TAG_STORE_NAME], (transaction, _excluded, read, finish) => {
+    const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
+    const tagStore = transaction.objectStore(TAG_STORE_NAME);
+    read(collectionStore.getAll(), currentCollections => {
+      read(tagStore.getAll(), currentTags => {
+        if (!localSaveRequestIsCurrent(request)) return;
+        const currentIds = new Set(currentCollections.map(item => item.id));
+        const additions = incomingCollections.filter(item => !currentIds.has(item.id));
+        const existing = normalizeTagDefinitions(currentTags);
+        const existingById = new Map(existing.map(item => [item.id, item]));
+        const updates = mergeTagDefinitions(existing, incomingTags)
+          .filter(item => tagDefinitionChanged(existingById.get(item.id), item));
+        additions.forEach(item => collectionStore.add(item));
+        updates.forEach(item => tagStore.put(item));
+        finish({ collections: additions.length, tags: updates.length });
+      });
     });
   });
-  registeredTags = await getAllTagDefinitions();
-  if (restored) markLocalWorkspacePending();
-  return { restored: restored ?? 0, total: imported.length, skipped: false };
+  if (!result) throw new Error("フォルダーの管理データを確定できませんでした");
+  if (result.collections || result.tags) {
+    markLocalWorkspacePending();
+    [collections, registeredTags] = await Promise.all([getAllCollections(), getAllTagDefinitions()]);
+  }
+  return result;
 }
 
 async function restoreFromLocalFolder() {
@@ -4338,8 +4330,9 @@ async function restoreFromLocalFolder() {
   }
   const { candidates } = await scanExternalLocalMarkdown({ automatic: true, throwOnError: true, request });
   if (!localSaveRequestIsCurrent(request)) return;
-  const restoredTags = await restoreTagsFromLocal(request);
-  const restoredCollections = await restoreCollectionsFromLocal(request);
+  const metadata = await readLocalRestoreMetadata(request);
+  if (!localSaveRequestIsCurrent(request)) return;
+  const restoredMetadata = await restoreLocalMetadata(request, metadata);
   const report = { restored: [], held: [], failed: [], pending: [], refreshFailed: [] };
   for (const candidate of [...candidates]) {
     const identity = candidate.parsed.metadata.memoNexusId || candidate.path;
@@ -4362,10 +4355,8 @@ async function restoreFromLocalFolder() {
   notes = await getAllNotes();
   const supplementedTags = await synchronizeRegisteredTagsForNotes();
   renderAll();
-  const tagMessage = restoredTags.skipped
-    ? "タグ定義は読み込めませんでした。"
-    : `${restoredTags.restored + supplementedTags.length}/${restoredTags.total + supplementedTags.length}件のタグを追加・更新しました。`;
-  localFolderStatus.textContent = `復元結果: メモ ${report.restored.length}件、保留 ${report.held.length}件、失敗 ${report.failed.length}件、未処理 ${report.pending.length}件。コレクション ${restoredCollections}件。${tagMessage}`;
+  const tagMessage = `${restoredMetadata.tags + supplementedTags.length}/${metadata.incomingTags.length + supplementedTags.length}件のタグを追加・更新しました。`;
+  localFolderStatus.textContent = `復元結果: メモ ${report.restored.length}件、保留 ${report.held.length}件、失敗 ${report.failed.length}件、未処理 ${report.pending.length}件。コレクション ${restoredMetadata.collections}件。${tagMessage}`;
   if (report.refreshFailed.length) localFolderStatus.textContent += ` 保存後の画面更新に失敗したメモ ${report.refreshFailed.length}件。`;
   localFolderStatus.title = Object.entries(report).map(([status, ids]) => `${status}: ${ids.join(", ")}`).join("\n");
   return report;
@@ -5164,6 +5155,7 @@ async function createPortableBackupPlan(imported, fileName) {
   };
   return {
     source: { fileName, exportedAt: imported.manifest.exportedAt, version: imported.sourceVersion },
+    theme: imported.settings?.theme,
     baseline, attachmentComparison, existingNotes, existingCollections, existingTags, existingAttachmentsByMemo,
     noteDecisions, collectionUpdates, tagUpdates, supplementedTagIds,
     notePlans, oldAttachmentIds: attachmentIds, attachmentRecords, report,
@@ -5194,6 +5186,21 @@ function renderPortableBackupPreview(plan) {
   const overview = document.createElement("p");
   overview.textContent = `ファイル: ${source.fileName}／書き出し: ${source.exportedAt}／形式: version ${source.version}${source.version < 2 ? "（旧形式から読み込み時に移行）" : ""}。ZIPから読み取った項目: メモ ${parsedCounts.notes}、コレクション ${parsedCounts.collections}、タグ ${parsedCounts.tags}、添付 ${parsedCounts.attachments}。`;
   backupPreviewContent.append(overview);
+  if (plan.theme && plan.theme !== currentTheme()) {
+    const label = document.createElement("label");
+    const themeOption = document.createElement("input");
+    themeOption.type = "checkbox";
+    plan.themeAtPreview = currentTheme();
+    themeOption.addEventListener("change", () => {
+      plan.restoreTheme = themeOption.checked;
+      confirmBackupPreviewBtn.disabled = !plan.hasChanges && !plan.restoreTheme;
+    });
+    label.append(themeOption, plan.theme === "dark" ? " テーマをダークに復元する" : " テーマをライトに復元する");
+    backupPreviewContent.append(label);
+  }
+  const coverage = document.createElement("p");
+  coverage.textContent = "完全削除履歴、競合原稿、フォルダーのアクセス権、接続情報はZIPから復元できません。";
+  backupPreviewContent.append(coverage);
   const labels = { add: "追加するメモ", update: "更新するメモ", keep: "現在の内容を維持するメモ", skip: "保護によりスキップするメモ" };
   for (const [kind, label] of Object.entries(labels)) {
     appendBackupPreviewSection(label, noteDecisions.filter((item) => item.kind === kind).map((item) =>
@@ -5229,7 +5236,7 @@ function renderPortableBackupPreview(plan) {
   appendBackupPreviewSection("注意事項・読み込めずスキップした項目", plan.report.skipped, plan.report.skipped.length > 0);
   if (!plan.hasChanges) {
     const noChange = document.createElement("p");
-    noChange.textContent = "変更する項目はありません。保存処理は行いません。";
+    noChange.textContent = "メモ・コレクション・タグ・添付に変更はありません。";
     backupPreviewContent.append(noChange);
   }
   confirmBackupPreviewBtn.disabled = !plan.hasChanges;
@@ -16091,7 +16098,9 @@ async function buildPortableBackupZipFiles() {
   }
   const manifest = buildManifest({ appVersion: APP_VERSION, savedAt: exportedAt, exportedAt, notes: storedNotes, collections: storedCollections, tags: storedTags, assetsCount: assetPlans.size });
   manifest.attachmentIdentity = 1;
+  manifest.coverage = { settings: "theme", deletions: "omitted", conflictDrafts: "omitted", folderAccess: "omitted" };
   return buildPortableBackupFiles({
+    settings: { version: 1, theme: currentTheme() },
     manifest,
     collections: JSON.parse(serializeCollections(storedCollections)),
     tagDefinitions: storedTags,
@@ -18931,24 +18940,38 @@ cancelBackupPreviewBtn?.addEventListener("click", () => {
 });
 confirmBackupPreviewBtn?.addEventListener("click", async () => {
   const preview = activeBackupPreview;
-  if (!preview || preview.busy || preview.committed || !preview.plan?.hasChanges) return;
+  if (!preview || preview.busy || preview.committed || (!preview.plan?.hasChanges && !preview.plan?.restoreTheme)) return;
   preview.busy = true;
   confirmBackupPreviewBtn.disabled = true;
   cancelBackupPreviewBtn.disabled = true;
   backupPreviewStatus.textContent = "保存中です…";
   try {
-    const report = await applyPortableBackupImport(preview.plan);
+    const { plan } = preview;
+    const restoreTheme = plan.restoreTheme === true;
+    const report = await applyPortableBackupImport(plan);
+    let themeResult = "";
+    if (restoreTheme) {
+      try {
+        const stored = localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+        if (currentTheme() !== plan.themeAtPreview || stored !== plan.themeAtPreview) throw new Error("テーマ設定が確認後に変わりました");
+        localStorage.setItem(THEME_STORAGE_KEY, plan.theme);
+        applyTheme(plan.theme);
+        themeResult = " テーマを復元しました。";
+      } catch (_) {
+        themeResult = " テーマは復元できませんでした。設定画面から変更できます。";
+      }
+    }
     preview.committed = true;
     preview.imported = null;
     preview.plan = null;
     confirmBackupPreviewBtn.hidden = true;
     cancelBackupPreviewBtn.textContent = "閉じる";
-    const result = portableBackupResultText(report);
+    const result = (report.saved ? portableBackupResultText(report) : "メモなどの保存データに変更はありません。") + themeResult;
     backupPreviewStatus.textContent = report.refreshError
       ? `${result} 画面の更新に失敗しました。保存は完了しています。ページを再読み込みして確認してください。`
       : result;
     if (backupImportStatus) backupImportStatus.textContent = backupPreviewStatus.textContent;
-    setSaveStatusNotice(report.refreshError ? "バックアップは保存済みです。画面を再読み込みしてください" : "バックアップを取り込みました");
+    if (report.saved) setSaveStatusNotice(report.refreshError ? "バックアップは保存済みです。画面を再読み込みしてください" : "バックアップを取り込みました");
   } catch (error) {
     if (error.code === "BACKUP_PREVIEW_STALE" || error.code === "NOTE_PERMANENTLY_DELETED") {
       backupPreviewStatus.textContent = "確認後にデータが変更されたため、取り込み内容を再確認してください。";
@@ -18966,7 +18989,7 @@ confirmBackupPreviewBtn?.addEventListener("click", async () => {
   } finally {
     preview.busy = false;
     cancelBackupPreviewBtn.disabled = false;
-    if (!preview.committed && preview.plan) confirmBackupPreviewBtn.disabled = !preview.plan.hasChanges;
+    if (!preview.committed && preview.plan) confirmBackupPreviewBtn.disabled = !preview.plan.hasChanges && !preview.plan.restoreTheme;
   }
 });
 if (settingsPasteJsonBtn && jsonImportDialog) {

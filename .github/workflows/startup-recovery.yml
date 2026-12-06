@@ -45,6 +45,15 @@ jobs:
       - run: npx playwright install --with-deps chromium webkit
       - name: Synthetic stalled permission, baseline contrast, and readonly export
         run: npm run test:e2e:startup-recovery
+      - name: ZIP and legacy backup recovery (Chromium)
+        timeout-minutes: 4
+        run: node backup-followup.e2e.cjs "$RUNNER_TEMP"
+      - name: Read-only diagnostics (Chromium and WebKit)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          MEMO_NEXUS_E2E_BROWSER=chromium node storage-diagnostics.e2e.cjs
+          MEMO_NEXUS_E2E_BROWSER=webkit node storage-diagnostics.e2e.cjs
       - name: Synthetic unit failure controls
         if: ${{ !cancelled() }}
         run: node --test startup-resilience.test.cjs

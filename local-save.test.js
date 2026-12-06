@@ -644,7 +644,7 @@ test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", ()
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-12/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-13/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
     notes: {
@@ -1678,12 +1678,14 @@ test("ZIPバックアップとローカルフォルダ保存はタグ定義の�
 
 test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落を許容する", () => {
   const saveFlow = extractFunction(app, "performLocalWorkspaceSave");
-  const restoreTagsFlow = extractFunction(app, "restoreTagsFromLocal");
+  const metadataRead = extractFunction(app, "readLocalRestoreMetadata");
+  const metadataRestore = extractFunction(app, "restoreLocalMetadata");
   const restoreFlow = extractFunction(app, "restoreFromLocalFolder");
   assert.match(saveFlow, /buildPortableBackupFiles\([\s\S]*tagDefinitions: storedTags/);
-  assert.match(restoreTagsFlow, /optionalLocalText\(root, "tags\.json"\)/);
-  assert.match(restoreTagsFlow, /if \(!text\) return \{ restored: 0, total: 0, skipped: false \}/);
-  assert.match(restoreFlow, /await scanExternalLocalMarkdown[\s\S]*if \(!localSaveRequestIsCurrent\(request\)\) return;\s*const restoredTags = await restoreTagsFromLocal\(request\)/);
+  assert.match(metadataRead, /optionalLocalText\(root, "tags\.json"\)/);
+  assert.match(metadataRead, /if \(text === null\) return \[\]/);
+  assert.match(metadataRestore, /withLocalRestoreTransaction\(request, \[COLLECTION_STORE_NAME, TAG_STORE_NAME\]/);
+  assert.match(restoreFlow, /await readLocalRestoreMetadata\(request\);\s*if \(!localSaveRequestIsCurrent\(request\)\) return;\s*const restoredMetadata = await restoreLocalMetadata\(request, metadata\)/);
   assert.match(restoreFlow, /synchronizeRegisteredTagsForNotes\(\)/);
 });
 

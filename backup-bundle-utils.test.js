@@ -38,11 +38,24 @@ test("設定入りのZIPは診断で存在を示し、設定を黙って省い�
   assert.throws(() => parsePortableBackup(entries, { parseNote: parseLocalNote }), /設定を含むZIP/);
 });
 
+test("ZIPのテーマ設定は往復し、設定欠落・接続情報の混入は拒む", () => {
+  const versioned = manifest({ attachmentIdentity: 1, coverage: { settings: "theme" } });
+  const settings = { version: 1, theme: "dark" };
+  const files = buildPortableBackupFiles({ manifest: versioned, settings, normalizeTagDefinitions });
+  const entries = files.map(file => entry(file.name, file.content));
+  const options = { parseNote: parseLocalNote, normalizeTagDefinitions };
+  assert.deepEqual(parsePortableBackup(entries, options).settings, settings);
+  const withoutSettings = entries.filter(file => file.name !== "settings.json");
+  assert.throws(() => parsePortableBackup(withoutSettings, options), /収録予定の設定がありません/);
+  assert.throws(() => parsePortableBackup([...withoutSettings, entry("settings.json",
+    JSON.stringify({ ...settings, directoryHandle: "forbidden" }))], options), /不正な設定/);
+});
+
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-12/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-13/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 

@@ -38,7 +38,8 @@ test("B2 folder restore visits the same snapshot despite removing processed cand
       createLocalSaveRequest: () => ({ directoryHandle: {} }), localSaveRequestIsCurrent: () => true,
       localFs: { queryPermission: async () => "granted" },
       startupResilience: { withDeadline: fn => fn(), LIMITS: {} },
-      restoreTagsFromLocal: async () => ({ total: 0, restored: 0 }), restoreCollectionsFromLocal: async () => 0,
+      readLocalRestoreMetadata: async () => ({ incomingCollections: [], incomingTags: [] }),
+      restoreLocalMetadata: async () => ({ tags: 0, collections: 0 }),
       scanExternalLocalMarkdown: async () => ({ candidates: pending }),
       applyLocalCandidate: async index => { const [row] = pending.splice(index, 1); applied.push(row.parsed.metadata.memoNexusId); return true; },
       getAllNotes: async () => [], synchronizeRegisteredTagsForNotes: async () => [], renderAll() {}, localFolderStatus: {}
@@ -46,6 +47,27 @@ test("B2 folder restore visits the same snapshot despite removing processed cand
     await vm.runInNewContext(`${part("async function restoreFromLocalFolder()", "function renderLocalScanResults()")}; restoreFromLocalFolder()`, sandbox);
     assert.equal(applied.length, count, `input ${count}: processed ${applied.length}`);
     assert.equal(new Set(applied).size, count);
+  }
+});
+
+test("B2 rejects corrupt folder metadata before applying notes or management data", async () => {
+  const source = part("async function readLocalRestoreMetadata(", "function renderLocalScanResults()");
+  for (const [collections, tags] of [["{}", null], [null, "{"], [
+    '[{"id":"a","name":"A"},{"id":"a","name":"duplicate"}]', "[]"
+  ]]) {
+    const sandbox = {
+      localDirectoryHandle: {},
+      createLocalSaveRequest: () => ({ directoryHandle: {} }), localSaveRequestIsCurrent: () => true,
+      startupResilience: { withDeadline: fn => fn(), LIMITS: {} },
+      localFs: { queryPermission: async () => "granted", resolveWorkspaceRoot: async () => ({}) },
+      optionalLocalText: (_root, name) => name === "collections.json" ? collections : tags,
+      parseCollections: require("./local-sync-utils.js").parseCollections, normalizeTagDefinitions,
+      scanExternalLocalMarkdown: async () => ({ candidates: [{ classification: { type: "restore" } }] }),
+      withLocalRestoreTransaction: () => assert.fail("Unexpected metadata write"),
+      applyLocalCandidate: () => assert.fail("Unexpected note write")
+    };
+    await assert.rejects(vm.runInNewContext(source + "; restoreFromLocalFolder()", sandbox),
+      /不正|JSON|Unexpected (?:token|end)|Expected property name/);
   }
 });
 
@@ -118,11 +140,12 @@ test("B3 formal export keeps attachment MIME before restoring", async () => {
     ATTACHMENT_STORE_NAME: "attachments", readPortableBackupState: async () => ({ notes: [note], collections: [], tags: [], attachments: fixtures }),
     Blob, withNormalizedFlag: value => value, withNormalizedMemoTags: value => value, compareDateTimes: () => 0, attachmentExtension: () => "bin",
     safeStableNoteFileName: () => "n.md", sanitizeWindowsName: () => "n", serializeLocalNote, buildManifest, serializeCollections: () => "[]",
-    buildPortableBackupFiles, normalizeTagDefinitions,
+    buildPortableBackupFiles, normalizeTagDefinitions, currentTheme: () => "dark",
     extractAttachmentReferenceIds: require("./attachment-utils.js").extractAttachmentReferenceIds };
   const files = await vm.runInNewContext(`${part("async function buildPortableBackupZipFiles()", "async function makeZip(files)")}; buildPortableBackupZipFiles()`, sandbox);
   const entries = parseStoredZipEntries(await zipBytes(files));
   const imported = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
+  assert.deepEqual(imported.settings, { version: 1, theme: "dark" });
   assert.deepEqual(imported.notes[0].attachments.map(item => item.mimeType), contents);
   assert.deepEqual(imported.notes[0].attachments.map(item => item.fileName), fixtures.map(item => item.fileName));
   assert.deepEqual(imported.notes[0].attachments.map(item => item.id), fixtures.map(item => item.id));
