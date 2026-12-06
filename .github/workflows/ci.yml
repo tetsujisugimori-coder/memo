@@ -75,6 +75,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -123,6 +124,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -203,6 +205,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -251,6 +254,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -348,6 +352,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -393,6 +398,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -511,6 +517,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -554,6 +561,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Clear table E2E screenshots
         id: prepare-table-output
         run: rm -rf "e2e-artifacts/table-file-import/${{ matrix.browser }}"
@@ -622,6 +630,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/checkout-identity
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
@@ -645,6 +654,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -686,6 +696,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22

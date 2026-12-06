@@ -161,10 +161,15 @@ async function regressions(browser, name, origin) {
         request.onerror = () => reject(request.error);
       });
     });
+    first.once("dialog", async dialog => {
+      assert.equal(dialog.type(), "confirm");
+      assert.match(dialog.message(), /旧版の全タブ/);
+      await dialog.accept();
+    });
     await openApp(first, `${origin}/index.html`);
     assert.equal(await first.evaluate(() => currentId), "isolated-legacy-429");
     const legacyBefore = await snapshot(first);
-    assert.equal(await first.evaluate(() => db.version), 7);
+    assert.equal(await first.evaluate(() => db.version), 8);
     assert.ok(legacyBefore.stores["note-conflicts"]);
     await first.locator("#editor").fill("legacy new exact body\n  日本語\t");
     await saved(first, "isolated-legacy-429", "legacy new exact body\n  日本語\t");
@@ -220,7 +225,7 @@ async function regressions(browser, name, origin) {
     }));
     assert.equal(lowerVersion, "VersionError");
     await second.evaluate(() => new Promise((resolve, reject) => {
-      const request = indexedDB.open("memo-nexus", 8);
+      const request = indexedDB.open("memo-nexus", 9);
       request.onsuccess = () => { request.result.close(); resolve(); };
       request.onerror = () => reject(request.error);
     }));

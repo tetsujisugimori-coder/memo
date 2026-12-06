@@ -1,0 +1,16 @@
+name: Record checkout identity
+description: Print the checked-out Git objects and the workflow revision selected by Actions.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -eu -o pipefail
+        workflow="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
+        workflow="${workflow%@*}"
+        echo "checkout_head=$(git rev-parse HEAD)"
+        echo "checkout_tree=$(git rev-parse 'HEAD^{tree}')"
+        git cat-file -p HEAD | sed -n '/^$/q; /^parent /p'
+        echo "workflow_path=$workflow"
+        echo "workflow_revision=$GITHUB_WORKFLOW_SHA"
+        echo "checkout_workflow_blob=$(git rev-parse "HEAD:$workflow")"
