@@ -181,6 +181,14 @@
   function validateInventory(manifest, files) {
     if (manifest.attachmentIdentity != null && manifest.attachmentIdentity !== 1) throw new Error("未対応の添付管理形式です");
     const names = [...files.keys()];
+    if (manifest.attachmentIdentity === 1 || manifest.coverage?.inventory === "sha256") {
+      const metadata = new Set(["manifest.json", "collections.json", "tags.json", "settings.json", "deletions.json"]);
+      for (const name of names) {
+        if (!metadata.has(name) && !/^notes\/[^/\\]+\.md$/.test(name) && !/^assets\/(?!\.{1,2}$)[^/\\]+$/.test(name)) {
+          throw new Error("ZIP内に未対応のパスがあります");
+        }
+      }
+    }
     const notesCount = names.filter(name => /^notes\/.+\.md$/i.test(name)).length;
     const assetsCount = names.filter(name => /^assets\/[^/]+$/.test(name)).length;
     const countMetadata = name => {
@@ -365,6 +373,7 @@
         skipped.push(path);
       }
     }
+    if (preservesAttachmentIds && notes.length !== manifest.notesCount) throw new Error("復元したメモ件数が目録と一致しません");
     if (preservesAttachmentIds && (claimedAssets.size !== manifest.assetsCount || notes.some(plan => !plan.attachmentsComplete))) {
       throw new Error("添付管理情報とZIP収録物が一致しません");
     }

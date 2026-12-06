@@ -1499,7 +1499,7 @@ async function init() {
   captureStartupRecoverySnapshot();
   await startupStage("ensureInitialCollections", ensureInitialCollections, startupResilience.LIMITS.write);
   notes.forEach((note) => registerNoteSaveState(note));
-  await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);
+  await startupStage("migrateLegacyNotes", migrateLegacyNotesToUnclassified, startupResilience.LIMITS.write);
   notes = await startupStage("getAllNotesAfterMigration", () => getAllNotes());
   captureStartupRecoverySnapshot();
   console.log("IndexedDB notes count:", notes.length);
@@ -4198,7 +4198,7 @@ function withLocalRestoreTransaction(request, stores, work) {
 }
 
 function writeLocalRestoreCandidate(request, candidate, note, attachments) {
-  return withLocalRestoreTransaction(request, [STORE_NAME, TOMBSTONE_STORE_NAME, ATTACHMENT_STORE_NAME],
+  return withLocalRestoreTransaction(request, [STORE_NAME, TOMBSTONE_STORE_NAME, ATTACHMENT_STORE_NAME, COLLECTION_STORE_NAME],
     (transaction, exclusions, read, finish) => {
       if (exclusions.pending.includes(candidate.path) || exclusions.committed.includes(candidate.path)) return;
       const notesStore = transaction.objectStore(STORE_NAME);
@@ -4208,10 +4208,13 @@ function writeLocalRestoreCandidate(request, candidate, note, attachments) {
         if (tombstone) return;
         read(notesStore.get(note.id), stored => {
           if (stored || !localSaveRequestIsCurrent(request)) return;
-          const saved = withNormalizedMemoTags({ ...note, revision: 1 });
-          notesStore.add(saved);
-          for (const attachment of attachments) files.add(attachment);
-          finish(saved);
+          read(transaction.objectStore(COLLECTION_STORE_NAME).get(note.collectionId), collection => {
+            if (!collection) throw new Error("復元先のコレクションが変更されました。再スキャンしてください。");
+            const saved = withNormalizedMemoTags({ ...note, revision: 1 });
+            notesStore.add(saved);
+            for (const attachment of attachments) files.add(attachment);
+            finish(saved);
+          });
         });
       });
     });
@@ -4263,6 +4266,12 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
   const overwrite = action === "local" && candidate.classification.existing
     ? cloneNoteSnapshot(candidate.classification.existing) : null;
   const preserveId = action === "restore" || Boolean(overwrite);
+  if (candidate.parsed.metadata.collectionId && !collectionExists(candidate.parsed.metadata.collectionId)) {
+    candidate.restoreHold = "指定された所属コレクションを確認できません";
+    localFolderStatus.textContent = candidate.restoreHold;
+    renderLocalScanResults();
+    return false;
+  }
   const draft = noteFromLocalCandidate(candidate, { preserveId, overwrite });
   const attachmentResult = await candidateAttachments(candidate, draft.id, request.directoryHandle);
   if (attachmentResult.held?.length) {
@@ -4608,7 +4617,7 @@ async function ensureInitialCollections(signal) {
   collections = storedCollections;
 }
 
-async function migrateLegacyNotesToUnclassified() {
+async function migrateLegacyNotesToUnclassified(signal) {
   const legacy = notes.filter((note) => !collectionExists(note.collectionId) || !Object.prototype.hasOwnProperty.call(note, "deletedAt"));
   if (!legacy.length) return;
 
@@ -4616,13 +4625,23 @@ async function migrateLegacyNotesToUnclassified() {
     ...note,
     collectionId: collectionExists(note.collectionId) ? note.collectionId : UNCLASSIFIED_COLLECTION_ID,
     deletedAt: note.deletedAt || null
-  })));
+  })), { signal, bulkMigration: legacy.length >= 32 });
   console.log("Collection migration", { assignedToUnclassified: legacy.length });
 }
 
-function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexThread = false, prepareStoredNote = null } = {}, onReady, onError = null) {
+function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexThread = false, prepareStoredNote = null, bulkMigration = false } = {}, onReady, onError = null) {
   if ((!preserveStoredCodexThread && !prepareStoredNote) || !items.length) {
     onReady(items);
+    return;
+  }
+  if (bulkMigration) {
+    const request = store.getAll();
+    request.onsuccess = () => {
+      try {
+        const byId = new Map(request.result.map(note => [note.id, note]));
+        onReady(items.map(note => prepareStoredNote(note, byId.get(note.id))));
+      } catch (error) { onError(error); }
+    };
     return;
   }
   const savedItems = new Array(items.length);
@@ -4649,7 +4668,7 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
 
 function updateNotesTransaction(items, {
   markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
-  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null
+  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null, signal = null, bulkMigration = false
 } = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
@@ -4659,8 +4678,10 @@ function updateNotesTransaction(items, {
     let firstConflict = null;
     const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE, ...additionalStores];
     if (localRequest) stores.push(LOCAL_CONFIG_STORE_NAME);
+    if (localCandidate) stores.push(COLLECTION_STORE_NAME);
     const attachments = localCandidate?.attachments ?? [];
     if (attachments.length) stores.push(ATTACHMENT_STORE_NAME);
+    signal?.throwIfAborted();
     const transaction = db.transaction(stores, "readwrite");
     const store = transaction.objectStore(STORE_NAME);
     const abortWithValidationError = (error) => {
@@ -4684,7 +4705,7 @@ function updateNotesTransaction(items, {
         } else { conflictDetected = true; firstConflict ||= note; }
         return prepared;
       };
-      prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexThread, prepareStoredNote: prepareChecked }, (preparedItems) => {
+      prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexThread, prepareStoredNote: prepareChecked, bulkMigration }, (preparedItems) => {
         try {
           if (conflictDetected) {
             for (const note of items) {
@@ -4715,7 +4736,9 @@ function updateNotesTransaction(items, {
           abortWithValidationError(error);
         }
       }, abortWithValidationError);
-    }, TOMBSTONE_STORE_NAME);
+    }, TOMBSTONE_STORE_NAME, { bulkMigration });
+    const stop = () => abortWithValidationError(signal.reason);
+    signal?.addEventListener("abort", stop, { once: true });
     if (localRequest) {
       localFs.readTargetExclusions(transaction, LOCAL_CONFIG_STORE_NAME, localRequest.targetBinding, exclusions => {
         if (!localSaveRequestIsCurrent(localRequest)) throw localSaveMetadataStaleError();
@@ -4723,10 +4746,20 @@ function updateNotesTransaction(items, {
         if (candidatePath && (exclusions.pending.includes(candidatePath) || exclusions.committed.includes(candidatePath))) {
           throw new Error("別のタブでこのMarkdownが除外されました。再スキャンしてください。");
         }
-        write();
+        if (localCandidate) {
+          if (items.length !== 1) throw new Error("復元するメモを確認できません");
+          const check = transaction.objectStore(COLLECTION_STORE_NAME).get(items[0].collectionId);
+          check.onsuccess = () => {
+            try {
+              if (!check.result) throw new Error("復元先のコレクションが変更されました。再スキャンしてください。");
+              write();
+            } catch (error) { abortWithValidationError(error); }
+          };
+        } else write();
       }, abortWithValidationError);
     } else write();
     transaction.oncomplete = () => {
+      signal?.removeEventListener("abort", stop);
       if (conflictDetected) {
         const error = noteConflictStore.conflictError(firstConflict, recoveries.get(firstConflict.id), true);
         error.recoveries = recoveries;
@@ -4740,6 +4773,7 @@ function updateNotesTransaction(items, {
     };
     transaction.onerror = () => { validationError ||= noteTransactionError(transaction); };
     transaction.onabort = () => {
+      signal?.removeEventListener("abort", stop);
       const cause = validationError || noteTransactionError(transaction);
       if (!conflictDetected) { reject(cause); return; }
       const error = noteConflictStore.conflictError(firstConflict, recoveries.get(firstConflict.id), false, cause);

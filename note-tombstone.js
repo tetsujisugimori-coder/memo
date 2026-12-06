@@ -29,23 +29,30 @@
   }
 
   // Tombstone の確認と notes への書き込みを同一トランザクション内で直列化します。
-  function guardWrites(transaction, noteIds, onAllowed, storeName = DEFAULT_STORE_NAME) {
+  function guardWrites(transaction, noteIds, onAllowed, storeName = DEFAULT_STORE_NAME, { bulkMigration = false } = {}) {
     if (!transaction || typeof transaction.objectStore !== "function") throw new Error("transaction is required");
     if (typeof onAllowed !== "function") throw new Error("onAllowed is required");
     const ids = uniqueNoteIds(noteIds);
     const tombstoneStore = transaction.objectStore(storeName);
-    let index = 0;
-
-    const checkNext = () => {
-      if (index >= ids.length) {
-        onAllowed();
-        return;
-      }
-      const noteId = ids[index++];
+    if (!ids.length) { onAllowed(); return; }
+    if (bulkMigration) {
+      const keys = tombstoneStore.getAllKeys();
+      keys.onsuccess = () => {
+        const deleted = new Set(keys.result);
+        const blocked = ids.find(id => deleted.has(id));
+        if (blocked) guardWrites(transaction, [blocked], onAllowed, storeName);
+        else onAllowed();
+      };
+      return;
+    }
+    let remaining = ids.length;
+    // Queue all lookups before yielding. IndexedDB dispatches them in request order.
+    for (const noteId of ids) {
       const request = tombstoneStore.get(noteId);
       request.onsuccess = () => {
+        if (transactionErrors.has(transaction)) return;
         if (!request.result) {
-          checkNext();
+          if (--remaining === 0) onAllowed();
           return;
         }
         transactionErrors.set(transaction, createError(noteId, request.result));
@@ -56,11 +63,9 @@
         }
       };
       request.onerror = () => {
-        transactionErrors.set(transaction, request.error || new Error("完全削除情報を確認できませんでした"));
+        if (!transactionErrors.has(transaction)) transactionErrors.set(transaction, request.error || new Error("完全削除情報を確認できませんでした"));
       };
-    };
-
-    checkNext();
+    }
   }
 
   function normalizeTombstone(value) {

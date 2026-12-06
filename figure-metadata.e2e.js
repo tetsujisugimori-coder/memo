@@ -136,6 +136,10 @@ async function openFigureEditor(page) {
       const parsed = JSON.parse(manifest.content);
       parsed.version = 1;
       parsed.formatVersion = 1;
+      // This fixture models a v1 archive, which predates the per-file digest inventory.
+      delete parsed.inventory;
+      delete parsed.coverage;
+      delete parsed.attachmentIdentity;
       manifest.content = JSON.stringify(parsed);
       return Array.from(new Uint8Array(await (await makeZip(files)).arrayBuffer()));
     }, noteId));

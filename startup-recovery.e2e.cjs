@@ -114,8 +114,10 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
       const context = await browser.newContext({ acceptDownloads: true });
       try {
         const seedPage = await context.newPage();
+        await configure(seedPage, "granted", { legacy: true });
         await seedPage.goto(url, { waitUntil: "domcontentloaded" });
         await seedPage.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+        assert.equal(await seedPage.evaluate(() => db.version), 7);
         const count = await seed(seedPage);
         assert.equal(count, 673);
         await seedPage.close();
@@ -128,10 +130,22 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         await legacy.close();
         for (const mode of ["never", "denied", "prompt", "exception", "late-granted", "late-rejected"]) {
           const page = await context.newPage();
+          page.on("console", msg => {
+            if (msg.type() === "error" && msg.text().startsWith("Memo Nexus startup failed")) console.error(engineName, mode, msg.text());
+          });
+          if (mode === "never") page.once("dialog", async dialog => {
+            assert.equal(dialog.type(), "confirm");
+            assert.match(dialog.message(), /旧版の全タブ/);
+            await dialog.accept();
+          });
           await configure(page, mode);
           await page.goto(url, { waitUntil: "domcontentloaded" });
-          await page.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+          await page.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 }).catch(async error => {
+            console.error(engineName, mode, await page.locator("#appStartupMessage").innerText());
+            throw error;
+          });
           const observed = await page.evaluate(() => ({ count: notes.length, guard: document.querySelector("#appStartupGuard").hidden }));
+          assert.equal(await page.evaluate(() => db.version), 8);
           assert.equal(observed.count, 673, engineName + "/" + mode + ": preserved note count");
           assert.equal(observed.guard, true);
           await page.waitForFunction(() => ["permission-timeout", "permission-required", "error"].includes(localSaveState.status), null, { timeout: 5000 });

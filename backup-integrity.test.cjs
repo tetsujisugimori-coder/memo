@@ -25,3 +25,15 @@ test("restore validates complete parent chains and note references", () => {
     assert.throws(() => validateCollectionTree(bad), /不正/);
   }
 });
+
+test("strict inventory rejects an unrecognized note path even when counts are adjusted", () => {
+  const { inspectPortableBackup } = require("./backup-bundle-utils.js");
+  for (const notesCount of [0, 1]) {
+    const manifest = { format: "memo-nexus-backup", version: 6, exportedAt: "2026-12-06",
+      attachmentIdentity: 1, notesCount, assetsCount: 0, tagsCount: 0, collectionsCount: 0 };
+    assert.throws(() => inspectPortableBackup([
+      { name:"manifest.json", data:new TextEncoder().encode(JSON.stringify(manifest)) },
+      { name:"Notes/one.md", data:new Uint8Array() }
+    ]), /パス/);
+  }
+});

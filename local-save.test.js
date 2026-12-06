@@ -644,7 +644,7 @@ test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", ()
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-14/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-15/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   const syncState = {
     notes: {

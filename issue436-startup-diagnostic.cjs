@@ -41,7 +41,7 @@ function instrument(file, source) {
       'notes = await startupStage("getAllNotes", () => getAllNotes());',
       'collections = await startupStage("getAllCollections", () => getAllCollections());',
       `await startupStage("ensureInitialCollections", ${withSignal ? "ensureInitialCollections" : "() => ensureInitialCollections()"}, startupResilience.LIMITS.write);`,
-      'await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);',
+      'await startupStage("migrateLegacyNotes", migrateLegacyNotesToUnclassified, startupResilience.LIMITS.write);',
       `const restoredDraftId = await startupStage("restoreCurrentDraftMirror", ${withSignal ? "restoreCurrentDraftMirror" : "() => restoreCurrentDraftMirror()"}, startupResilience.LIMITS.write);`,
       `await startupStage("ensureStartupNotes", ${withSignal ? "ensureStartupNotes" : "() => ensureStartupNotes()"}, startupResilience.LIMITS.write);`,
       `await startupStage("synchronizeRegisteredTags", ${withSignal ? "(signal) => synchronizeRegisteredTagsForNotes({ signal })" : "() => synchronizeRegisteredTagsForNotes()"}, startupResilience.LIMITS.tags);`,
