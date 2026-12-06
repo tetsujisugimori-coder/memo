@@ -55,7 +55,7 @@ test("タグバックアップ関連スクリプトのキャッシュ番号を�
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-15/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-16/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 
@@ -444,6 +444,12 @@ test("ID衝突ではimport側のupdatedAtが厳密に新しい場合だけ採用
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "不正な日時" }), false);
   assert.equal(importedWins({ updatedAt: null }, { updatedAt: null }), false);
+  const epoch = Date.parse("2026-08-03T00:00:00.000Z");
+  assert.equal(importedWins({ updatedAt: "2026-08-02T00:00:00.000Z" }, { updatedAt: epoch }), true);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: "2026-08-02T00:00:00.000Z" }), false);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: epoch + 1 }), true);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
+  assert.equal(importedWins({ updatedAt: "unknown" }, { updatedAt: epoch }), false);
 });
 
 test("重複するZIPパス・メモID・コレクションIDは計画前に中止する", () => {

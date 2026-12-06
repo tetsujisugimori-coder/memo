@@ -384,10 +384,15 @@
     return { ...migrateBackup(manifest, { collections, tags, tagsFilePresent, notes, skipped, settings }), sourceVersion: manifest.version };
   }
 
-  function timestamp(value) { const time = Date.parse(value); return Number.isFinite(time) ? time : 0; }
-  function importedWins(existing, incoming) { return !existing || timestamp(incoming?.updatedAt) > timestamp(existing?.updatedAt); }
+  function backupTimestamp(value) {
+    if (typeof value === "number") return new Date(value).getTime();
+    return typeof value === "string" ? Date.parse(value) : NaN;
+  }
+  function importedWins(existing, incoming) {
+    return !existing || backupTimestamp(incoming?.updatedAt) > backupTimestamp(existing.updatedAt);
+  }
 
-  const api = { BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, inspectPortableBackup, isPortableBackup, migrateBackup, parseManifest, parsePortableBackup };
+  const api = { BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, backupTimestamp, buildPortableBackupFiles, importedWins, inspectPortableBackup, isPortableBackup, migrateBackup, parseManifest, parsePortableBackup };
   Object.assign(api, { validateCollectionTree, validateMemberships, sealPortableFiles, verifyPortableFiles });
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (globalScope) globalScope.MemoNexusBackupBundleUtils = api;

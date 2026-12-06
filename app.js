@@ -5192,8 +5192,8 @@ async function createPortableBackupPlan(imported, fileName) {
       continue;
     }
     if (!importedWins(existing, plan.note)) {
-      const existingTime = Date.parse(existing?.updatedAt);
-      const incomingTime = Date.parse(plan.note.updatedAt);
+      const existingTime = window.MemoNexusBackupBundleUtils.backupTimestamp(existing?.updatedAt);
+      const incomingTime = window.MemoNexusBackupBundleUtils.backupTimestamp(plan.note.updatedAt);
       const reason = !Number.isFinite(existingTime) || !Number.isFinite(incomingTime)
         ? "更新日時を比較できないため現在の内容を維持"
         : existingTime === incomingTime ? "更新日時が同じため現在の内容を維持" : "現在の更新日時が新しいため維持";
