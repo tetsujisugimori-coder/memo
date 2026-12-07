@@ -169,12 +169,17 @@ async function main() {
   assert.deepEqual(await read(b), before);
   observed("actual v7 exported payloads rejected without rollback", { attempts: deniedLegacy.length });
 
-  assert.equal((await mutate(a, "new")).status, "committed");
+  const secondReceipt = await mutate(a, "new");
+  assert.equal(secondReceipt.status, "committed");
   const second = await exportHead(a);
   assert.equal((await mutate(a, "east")).status, "committed");
   const third = await exportHead(a);
   assert.equal((await receive(b, third)).status, "generation-gap");
   assert.deepEqual(await read(b), before);
+  await a.locator("#history-id").fill(secondReceipt.id);
+  const pastDownload = a.waitForEvent("download");
+  await value(a, "#export-history", "^世代 2 の原物");
+  assert.deepEqual(await fs.readFile(await (await pastDownload).path()), Buffer.from(second, "base64"));
   assert.equal((await receive(b, second)).status, "committed");
   assert.equal((await receive(b, third)).status, "committed");
   assert.equal((await receive(b, third)).status, "duplicate");
@@ -300,6 +305,34 @@ async function main() {
   });
   assert.equal((await receive(b, collision)).status, "device-sequence-collision");
   observed("different signed packet reusing the same device sequence is isolated");
+
+  const bHead = await read(b);
+  const changeIndex = (packet, index) => evaluate(b, async ({ store, protocol, db, blob, packet, index }) => {
+    const { meta } = await store.currentSync(db).catch(async () => {
+      const tx = db.transaction("control");
+      const get = tx.objectStore("control").get("state");
+      return { meta: await new Promise((resolve, reject) => {
+        get.onsuccess = () => resolve(get.result);
+        get.onerror = () => reject(get.error);
+      }) };
+    });
+    const policy = await protocol.readPolicy(meta.policy);
+    const { event, id } = await protocol.inspectPacket(policy, blob(packet));
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("sequences", "readwrite");
+      tx.objectStore("sequences").put(index ?? id, [event.device, event.sequence]);
+      tx.oncomplete = () => resolve(true);
+      tx.onabort = () => reject(tx.error);
+    });
+  }, { packet, index });
+  assert.equal(await changeIndex(bFork, secondReceipt.id), true);
+  assert.equal((await read(b)).error, "ledger-mismatch");
+  assert.equal(await changeIndex(bFork, null), true);
+  assert.equal(await changeIndex(second, bHead.head), true);
+  assert.equal((await receive(b, second)).error, "ledger-mismatch");
+  assert.equal(await changeIndex(second, null), true);
+  assert.equal((await receive(b, second)).status, "duplicate");
+  observed("active and historical index corruption rejected even with counts unchanged", { attempts: 2 });
 
   const missing = await evaluate(b, async ({ store, db }) => {
     await new Promise((resolve, reject) => {

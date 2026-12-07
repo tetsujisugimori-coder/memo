@@ -1,7 +1,7 @@
 import { readPolicy } from "./protocol.js";
 import {
   configureSync, currentSync, localIdentity, openSync, previewPacket, publishChange,
-  readHeldPacket, receivePacket, repairActive, startSync,
+  readCommittedPacket, readHeldPacket, receivePacket, repairActive, startSync,
 } from "./storage.js";
 
 const $ = (id) => document.getElementById(id);
@@ -19,7 +19,8 @@ function bind(id, run) {
       db ??= await openSync();
       await run();
     } catch (error) {
-      status(`停止：${error.code ?? error.name}。元ファイルを保持してください。`);
+      const reason = typeof error.code === "string" ? error.code : error.name;
+      status(`停止：${reason}。元ファイルを保持してください。`);
     } finally {
       busy = false;
       $(id).disabled = false;
@@ -136,6 +137,12 @@ bind("export", async () => {
   const now = await currentSync(db);
   if (!now.file || now.meta.head !== active.meta.head) throw new Error("世代が変更されました");
   download(now.file, `${now.meta.head}.mnsync`);
+});
+bind("export-history", async () => {
+  const id = value("history-id");
+  const historical = await readCommittedPacket(db, id);
+  download(historical.file, `${id}.mnsync`);
+  status(`世代 ${historical.generation} の原物。親世代 ${historical.parent ?? "なし"}。`);
 });
 bind("export-held", async () => {
   const id = value("held-id");

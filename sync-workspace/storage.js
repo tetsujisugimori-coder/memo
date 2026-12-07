@@ -76,11 +76,13 @@ async function readControls(db, incoming = null) {
     const events = tx.objectStore("events");
     const sequences = tx.objectStore("sequences");
     const active = meta.head && await load(events.get(meta.head));
+    const activeIndex = meta.head && meta.headDevice && await load(sequences.get([meta.headDevice, meta.headSequence]));
     const parent = incoming?.event.parent && await load(events.get(incoming.event.parent));
     const seen = incoming && await load(sequences.get([incoming.event.device, incoming.event.sequence]));
+    const seenPacket = seen && await load(events.get(seen));
     const eventCount = await load(events.count());
     const sequenceCount = await load(sequences.count());
-    return { meta, active, parent, seen, eventCount, sequenceCount };
+    return { meta, active, activeIndex, parent, seen, seenPacket, eventCount, sequenceCount };
   });
 }
 
@@ -91,7 +93,7 @@ function verifyLedger({ meta, eventCount, sequenceCount, active }, repairing = f
   }
 }
 
-async function verifiedActive(meta, active, policy) {
+async function verifiedActive({ meta, active, activeIndex }, policy) {
   if (meta.digest !== policy.digest) throw new PacketError("policy-changed");
   if (!meta.head) {
     if (meta.generation !== 0 || Object.keys(meta.positions).length) throw new PacketError("ledger-missing");
@@ -101,6 +103,7 @@ async function verifiedActive(meta, active, policy) {
   const packet = await inspectPacket(policy, active.file).catch(() => { throw new PacketError("committed-external-change"); });
   const { event } = packet;
   if (packet.id !== meta.head || event.generation !== meta.generation ||
+      activeIndex !== meta.head || event.device !== meta.headDevice || event.sequence !== meta.headSequence ||
       !meta.positions || !meta.receipts?.[event.device] || !same(event.positions, meta.positions) ||
       !same(event.positions, meta.receipts[event.device]) || !meta.genesis ||
       (event.generation === 1 && packet.id !== meta.genesis)) throw new PacketError("ledger-mismatch");
@@ -112,11 +115,18 @@ export async function currentSync(db) {
   verifyLedger(controls);
   const { meta, active } = controls;
   const policy = await readPolicy(meta.policy);
-  const packet = await verifiedActive(meta, active, policy);
+  const packet = await verifiedActive(controls, policy);
   return { meta, packet, file: active?.file ?? null };
 }
 
-function delivery(policy, incoming, { meta, parent, seen }, allowGenesis) {
+function follows(event, generation, positions) {
+  if (event.generation !== generation + 1) return "generation-gap";
+  if (event.sequence !== (positions[event.device] ?? 0) + 1) return "sequence-gap";
+  if (!same(event.positions, { ...positions, [event.device]: event.sequence })) return "receipt-mismatch";
+  return "ready";
+}
+
+function delivery(policy, incoming, { meta, seen }, otherParent, allowGenesis) {
   const { event, id } = incoming;
   if (seen === id) return "duplicate";
   if (seen) return "device-sequence-collision";
@@ -128,13 +138,25 @@ function delivery(policy, incoming, { meta, parent, seen }, allowGenesis) {
     return "ready";
   }
   if (event.parent !== meta.head) {
-    if (parent || event.parent === null) return "fork";
+    if (otherParent) {
+      const status = follows(event, otherParent.generation, otherParent.positions);
+      return status === "ready" ? "fork" : status;
+    }
+    if (event.parent === null) {
+      if (event.device !== policy.value.writer) return "genesis-mismatch";
+      const status = follows(event, 0, {});
+      return status === "ready" ? "fork" : status;
+    }
     return event.generation > meta.generation ? "generation-gap" : "unknown-parent";
   }
-  if (event.generation !== meta.generation + 1) return "generation-gap";
-  if (event.sequence !== (meta.positions[event.device] ?? 0) + 1) return "sequence-gap";
-  if (!same(event.positions, { ...meta.positions, [event.device]: event.sequence })) return "receipt-mismatch";
-  return "ready";
+  return follows(event, meta.generation, meta.positions);
+}
+
+async function verifyIndexed(policy, record, id) {
+  if (!record?.file) throw new PacketError("ledger-mismatch");
+  const packet = await inspectPacket(policy, record.file).catch(() => { throw new PacketError("ledger-mismatch"); });
+  if (packet.id !== id) throw new PacketError("ledger-mismatch");
+  return packet.event;
 }
 
 async function evaluate(db, file, allowGenesis) {
@@ -145,16 +167,25 @@ async function evaluate(db, file, allowGenesis) {
   try {
     incoming = await inspectPacket(policy, file);
   } catch (error) {
-    await verifiedActive(start.meta, start.active, policy);
+    await verifiedActive(start, policy);
     return { meta: start.meta, status: error.code ?? "invalid-packet" };
   }
   const controls = await readControls(db, incoming);
   verifyLedger(controls);
-  const parent = await verifiedActive(controls.meta, controls.active, policy);
-  let status = delivery(policy, incoming, controls, allowGenesis);
+  const active = await verifiedActive(controls, policy);
+  const { event } = incoming;
+  const previouslyReceived = (controls.meta.positions[event.device] ?? 0) >= event.sequence;
+  if (previouslyReceived !== Boolean(controls.seen)) throw new PacketError("ledger-mismatch");
+  if (controls.seen) {
+    const indexed = await verifyIndexed(policy, controls.seenPacket, controls.seen);
+    if (indexed.device !== event.device || indexed.sequence !== event.sequence) throw new PacketError("ledger-mismatch");
+  }
+  const otherParent = controls.parent && event.parent !== controls.meta.head
+    ? await verifyIndexed(policy, controls.parent, event.parent) : null;
+  let status = delivery(policy, incoming, controls, otherParent, allowGenesis);
   if (status === "ready") {
     try {
-      checkTransition(parent?.snapshot.state, incoming.snapshot.state);
+      checkTransition(active?.snapshot.state, incoming.snapshot.state);
     } catch (error) {
       status = error.code ?? "invalid-transition";
     }
@@ -164,7 +195,11 @@ async function evaluate(db, file, allowGenesis) {
 
 export async function previewPacket(db, file) {
   const result = await evaluate(db, file, false);
-  return { head: result.meta.head, status: result.status, id: result.incoming?.id, counts: result.incoming?.snapshot.manifest.counts };
+  return {
+    head: result.meta.head, status: result.status, id: result.incoming?.id,
+    parent: result.incoming?.event.parent, generation: result.incoming?.event.generation,
+    counts: result.incoming?.snapshot.manifest.counts,
+  };
 }
 
 async function applyPacket(db, file, { allowGenesis = false, expectedHead } = {}) {
@@ -190,7 +225,8 @@ async function applyPacket(db, file, { allowGenesis = false, expectedHead } = {}
     tx.objectStore("events").add({ file }, id);
     tx.objectStore("sequences").add(id, [event.device, event.sequence]);
     control.put({ ...meta, version: meta.version + 1, genesis: meta.genesis ?? id,
-      head: id, generation: event.generation, positions, receipts }, "state");
+      head: id, headDevice: event.device, headSequence: event.sequence,
+      generation: event.generation, positions, receipts }, "state");
     return { status: "committed", id };
   });
 }
@@ -232,8 +268,17 @@ export function readHeldPacket(db, id) {
   return transaction(db, ["quarantine"], "readonly", (tx) => load(tx.objectStore("quarantine").get(id)));
 }
 
-export function readCommittedPacket(db, id) {
-  return transaction(db, ["events"], "readonly", (tx) => load(tx.objectStore("events").get(id)));
+export async function readCommittedPacket(db, id) {
+  const { meta } = await readControls(db);
+  const policy = await readPolicy(meta.policy);
+  if (policy.digest !== meta.digest) throw new PacketError("policy-changed");
+  const record = await transaction(db, ["events"], "readonly", (tx) => load(tx.objectStore("events").get(id)));
+  if (!record) throw new PacketError("committed-packet-missing");
+  const event = await verifyIndexed(policy, record, id);
+  const indexed = await transaction(db, ["sequences"], "readonly", (tx) =>
+    load(tx.objectStore("sequences").get([event.device, event.sequence])));
+  if (indexed !== id || (meta.positions[event.device] ?? 0) < event.sequence) throw new PacketError("ledger-mismatch");
+  return { file: record.file, parent: event.parent, generation: event.generation };
 }
 
 export async function repairActive(db, file, expectedHead) {
@@ -242,7 +287,7 @@ export async function repairActive(db, file, expectedHead) {
   const { meta } = controls;
   if (!meta.head || meta.head !== expectedHead) throw new PacketError("read-head-changed");
   const policy = await readPolicy(meta.policy);
-  await verifiedActive(meta, { file }, policy);
+  await verifiedActive({ ...controls, active: { file } }, policy);
   return transaction(db, ["control", "events"], "readwrite", async (tx) => {
     const control = tx.objectStore("control");
     const live = await load(control.get("state"));
