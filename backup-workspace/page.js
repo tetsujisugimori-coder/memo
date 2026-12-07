@@ -16,6 +16,7 @@ let db,
   view,
   rows = [],
   busy = false;
+let rescueSource = null;
 async function workspace() {
   return db || (db = await openWorkspace());
 }
@@ -75,7 +76,9 @@ function buttons() {
   $("rescue").disabled = !row?.draft || busy;
   $("asset").disabled = !view?.state.attachments.length || busy;
   $("download-checkpoint").disabled = !$("history").options.length || busy;
-  for (const id of ["file", "capture", "inspect", "quiet"])
+  $("rescue-source").disabled = !rescueSource || busy;
+  $("prepare-rescue").disabled = !$("rescue-source").value || busy;
+  for (const id of ["file", "rescue-file", "capture", "inspect", "quiet"])
     $(id).disabled = busy;
 }
 function action(id, event, fn) {
@@ -155,6 +158,9 @@ action("capture", "click", async () => {
     JSON.stringify(p.manifest.coverage);
 });
 action("file", "change", async () => {
+  clearRescueSource();
+  $("rescue-file").value = "";
+  plan = null;
   const file = $("file").files[0];
   if (file) await showPlan(file);
 });
@@ -192,34 +198,116 @@ action("download-checkpoint", "click", async () =>
   ),
 );
 action("rescue", "click", async () => {
+  plan = null;
   const row = rows[Number($("notes").value)];
   if (!row?.draft) return;
+  await planRescue(row, view.state, view.coverage);
+});
+
+function clearRescueSource() {
+  rescueSource = null;
+  $("rescue-source").replaceChildren();
+  $("rescue-text").textContent = "";
+}
+
+action("rescue-file", "change", async () => {
+  clearRescueSource();
+  $("file").value = "";
+  plan = null;
+  $("preview").textContent = "原稿を選んでください。";
+  const file = $("rescue-file").files[0];
+  if (!file) return;
+  let state, choices;
+  if (/\.zip$/i.test(file.name)) {
+    const zip = globalThis.MemoNexusMarkdownBundleUtils;
+    const api = globalThis.MemoNexusBackupBundleUtils;
+    if (file.size > zip.MAX_IMPORT_ZIP_BYTES) throw new Error("ZIPが上限を超えています");
+    const entries = zip.parseStoredZipEntries(new Uint8Array(await file.arrayBuffer()));
+    await api.verifyPortableFiles(entries);
+    const parsed = api.parsePortableBackup(entries, {
+      parseNote:globalThis.MemoNexusLocalMarkdown.parseLocalNote,
+      normalizeTagDefinitions:globalThis.MemoNexusTags.normalizeTagDefinitions,
+      verifyInventory:true, idFactory:() => crypto.randomUUID()
+    });
+    if (!parsed) throw new Error("移植ZIPの目録がありません");
+    state = emptyState();
+    state.tags = parsed.tags;
+    state.collections = parsed.collections;
+    choices = parsed.notes.map(({note, attachments, missingAttachmentPaths}) => {
+      for (const {data, ...asset} of attachments) {
+        const blob = new Blob([data], {type:asset.mimeType});
+        state.attachments.push({...asset, memoId:note.id, blob, size:blob.size});
+      }
+      return {note, missing:missingAttachmentPaths?.length > 0};
+    });
+  } else {
+    ({state} = await decode(file));
+    choices = [
+      ...state.notes.map(note => ({note})),
+      ...state.drafts.map(note => ({note, draft:true})),
+      ...state["note-conflicts"].filter(row => row.kind === "memo-conflict-draft").map(row => ({note:row.snapshot, draft:true}))
+    ];
+  }
+  rescueSource = {state, choices};
+  $("rescue-source").replaceChildren(new Option("原稿を選択", ""), ...choices.map((row, i) =>
+    new Option((row.draft ? "原稿　" : "") + row.note.title, String(i))));
+  $("status").textContent = "救済候補 " + choices.length + " 件。選択して本文を確認してください。";
+});
+
+$("rescue-source").addEventListener("change", () => {
+  plan = null;
+  const value = $("rescue-source").value;
+  $("rescue-text").textContent = value ? rescueSource.choices[Number(value)].note.body : "";
+  $("preview").textContent = "選んだ原稿の救済内容を確認してください。";
+  buttons();
+});
+
+action("prepare-rescue", "click", async () => {
+  plan = null;
+  const value = $("rescue-source").value;
+  if (!value || !rescueSource) return;
+  const row = rescueSource.choices[Number(value)];
+  if (row.missing) throw new Error("選んだ原稿の添付を確認できません。元のファイルを保持してください。");
+  await planRescue(row, rescueSource.state, {
+    stores:false, soleClient:false, draftsStable:false, settingsStable:false, externalSettled:false, ownerQuiescent:false
+  });
+});
+
+async function planRescue(row, sourceState, coverage) {
   const now = Date.now(),
     state = emptyState(),
     id = crypto.randomUUID(),
     note = row.note;
-  const collection = view.state.collections.find(
-    (r) => r.id === note.collectionId,
-  ) || { id: "system-unclassified", name: "未分類", parentId: null };
-  state.collections = [...view.state.collections];
-  if (!state.collections.some((r) => r.id === collection.id))
-    state.collections.push(collection);
-  state.tags = view.state.tags;
+  const groups = new Map(sourceState.collections.map(group => [group.id, group]));
+  let collection = groups.get(note.collectionId);
+  if (!collection && note.collectionId && note.collectionId !== "system-unclassified")
+    throw new Error("原稿の所属先を確認できません");
+  // Older ZIPs can omit the system collection. Give that selection its own
+  // group rather than inventing metadata for the reserved system ID.
+  collection ??= groups.get("system-unclassified") || {
+    id: crypto.randomUUID(), name: "救済（所属なし）", parentId: null,
+  };
+  const seen = new Set();
+  for (let group = collection; group; group = groups.get(group.parentId)) {
+    if (seen.has(group.id) || (group.parentId && !groups.has(group.parentId))) throw new Error("所属先の階層を確認できません");
+    seen.add(group.id);
+    state.collections.push(group);
+  }
+  const tags = note.tags || [];
+  state.tags = sourceState.tags.filter(tag => tags.includes(tag.id));
   const attachmentUtils = globalThis.MemoNexusAttachmentUtils,
     replacements = [];
-  for (const priorId of attachmentUtils.extractAttachmentReferenceIds(
-    note.body,
-  )) {
-    const source = view.state.attachments.find(
-      (a) => a.id === priorId && a.memoId === note.id,
-    );
+  const owned = new Map(sourceState.attachments.filter(a => a.memoId === note.id).map(a => [a.id, a]));
+  const wanted = new Set(attachmentUtils.extractAttachmentReferenceIds(note.body));
+  if (!row.draft) for (const assetId of owned.keys()) wanted.add(assetId);
+  for (const priorId of wanted) {
+    const source = owned.get(priorId);
     if (!source)
       throw new Error("原稿の添付本体を確認できません。原稿を保持しました");
     const newId = crypto.randomUUID();
     replacements.push({ sourceId: priorId, id: newId });
     state.attachments.push({ ...source, id: newId, memoId: id });
   }
-  const tags = note.tags || [];
   if (tags.some((tag) => !state.tags.some((row) => row.id === tag)))
     throw new Error("原稿のタグ定義が不足しています");
   state.notes = [
@@ -238,5 +326,5 @@ action("rescue", "click", async () => {
       tags,
     },
   ];
-  await showPlan(await encode(state, view.coverage, id));
-});
+  await showPlan(await encode(state, coverage, id));
+}

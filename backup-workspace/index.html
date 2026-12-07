@@ -14,9 +14,14 @@
     <script defer src="../figure-metadata-utils.js"></script>
     <script defer src="../attachment-utils.js"></script>
     <script defer src="../backup-bundle-utils.js"></script>
+    <script defer src="../status-time-utils.js"></script>
+    <script defer src="../local-save-state.js"></script>
+    <script defer src="../local-markdown.js"></script>
+    <script defer src="../markdown-bundle-utils.js"></script>
+    <script defer src="../tags.js"></script>
     <script defer src="../note-conflict-store.js"></script>
     <script defer src="snapshot-lock.js?v=0.5.0-1"></script>
-    <script type="module" src="page.js"></script>
+    <script type="module" src="page.js?v=2"></script>
   </head>
   <body>
     <main>
@@ -34,6 +39,14 @@
           />未保存原稿を確認し、同じデータを扱う旧版・他のタブ・PWAを終了しました。取得が終わるまで開きません。</label
         >
         <p><button id="capture">状態を取得してファイルに保存</button></p>
+      </section>
+      <section>
+        <h2>原稿を選んで隔離救済</h2>
+        <p>元のファイルを選び、必要な原稿を1件ずつ新しいIDで隔離領域へ保存します。</p>
+        <label>移植ZIP・完全または部分バックアップ <input id="rescue-file" type="file" accept=".zip,.mnbackup" /></label>
+        <label>救済する原稿 <select id="rescue-source" disabled></select></label>
+        <pre id="rescue-text"></pre>
+        <button id="prepare-rescue" disabled>選んだ原稿の救済内容を確認</button>
       </section>
       <section>
         <h2>ファイルから隔離復元</h2>

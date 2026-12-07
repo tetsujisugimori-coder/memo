@@ -144,7 +144,7 @@ test("B3 formal export keeps attachment MIME before restoring", async () => {
     window: { MemoNexusBackupBundleUtils: require("./backup-bundle-utils.js") },
     buildPortableBackupFiles, normalizeTagDefinitions, currentTheme: () => "dark",
     extractAttachmentReferenceIds: require("./attachment-utils.js").extractAttachmentReferenceIds };
-  const files = await vm.runInNewContext(`${part("async function buildPortableBackupZipFiles()", "async function makeZip(files)")}; buildPortableBackupZipFiles()`, sandbox);
+  const files = await vm.runInNewContext(`${part("async function buildPortableBackupZipFiles(state)", "async function makeZip(files)")}; buildPortableBackupZipFiles()`, sandbox);
   const entries = parseStoredZipEntries(await zipBytes(files));
   const imported = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
   assert.deepEqual(imported.settings, { version: 1, theme: "dark" });

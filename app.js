@@ -5063,11 +5063,11 @@ async function importMarkdownZip(file) {
       idFactory: () => crypto.randomUUID()
     });
     if (!imported) throw new Error("バックアップのmanifest.jsonが見つかりません");
-    const plan = await createPortableBackupPlan(imported, file.name);
+    const plan = await createPortableBackupPlan(imported, file.name, await sha256FileBytes(file));
     if (session !== backupImportSession) return false;
     activeBackupPreview = { session, imported, plan, busy: false, committed: false };
     renderPortableBackupPreview(plan);
-    backupPreviewStatus.textContent = "内容を確認してから取り込んでください。";
+    backupPreviewStatus.textContent = plan.historyStatus === "verified" ? "内容を確認してから取り込んでください。" : "通常の保存先への取り込みを停止しました。";
     backupPreviewDialog.showModal();
     cancelBackupPreviewBtn.focus();
     cancelBackupReadBtn.hidden = true;
@@ -5163,15 +5163,20 @@ function normalizedBackupNote(note, collectionIds) {
 // signature also includes attachment bytes, so a same-size replacement counts.
 const BACKUP_STATE_STORES = [STORE_NAME, COLLECTION_STORE_NAME, TAG_STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME];
 
-function readPortableBackupState() {
+function readPortableBackupState(digest) {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(BACKUP_STATE_STORES, "readonly");
+    const stores = digest ? [...BACKUP_STATE_STORES, LOCAL_CONFIG_STORE_NAME] : BACKUP_STATE_STORES;
+    const transaction = db.transaction(stores, "readonly");
     const state = {};
+    const witness = digest && window.MemoNexusNoteTombstone.readRestoreWitness(transaction.objectStore(LOCAL_CONFIG_STORE_NAME), digest);
     BACKUP_STATE_STORES.forEach((name) => {
       const request = transaction.objectStore(name).getAll();
       request.onsuccess = () => { state[name] = request.result; };
     });
-    transaction.oncomplete = () => resolve(state);
+    transaction.oncomplete = () => {
+      if (witness) state.restoreReceipt = witness();
+      resolve(state);
+    };
     transaction.onerror = () => reject(noteTransactionError(transaction, "復元前の保存データを読めませんでした"));
     transaction.onabort = () => reject(noteTransactionError(transaction, "復元前の保存データを読めませんでした"));
   });
@@ -5215,8 +5220,17 @@ function restoreMissingBackupAttachmentReferences(note, existingAttachments, mis
   return body === note.body ? note : { ...note, body };
 }
 
-async function createPortableBackupPlan(imported, fileName) {
-  const state = await readPortableBackupState();
+async function createPortableBackupPlan(imported, fileName, digest) {
+  const state = await readPortableBackupState(digest);
+  const incomingIds = imported.notes.map(item => item.note.id);
+  const historyStatus = window.MemoNexusNoteTombstone.restoreHistoryStatus(digest, state.restoreReceipt,
+    state[TOMBSTONE_STORE_NAME], state[STORE_NAME].map(note => note.id), incomingIds);
+  const source = {fileName, exportedAt:imported.manifest.exportedAt, version:imported.sourceVersion};
+  if (historyStatus !== "verified") {
+    const deleted = new Set(state[TOMBSTONE_STORE_NAME].map(row => row.noteId));
+    return {source, digest, historyStatus, hasChanges:false, noteDecisions:imported.notes
+      .filter(item => deleted.has(item.note.id)).map(item => ({kind:"skip", title:item.note.title}))};
+  }
   const attachmentComparison = {
     memoIds: imported.notes.map((item) => item.note.id),
     assetIds: imported.notes.flatMap((item) => item.attachments.map((asset) => asset.id))
@@ -5333,8 +5347,8 @@ async function createPortableBackupPlan(imported, fileName) {
     skipped
   };
   return {
-    source: { fileName, exportedAt: imported.manifest.exportedAt, version: imported.sourceVersion },
-    theme: imported.settings?.theme,
+    source,
+    theme: imported.settings?.theme, digest, incomingIds, historyStatus,
     baseline, attachmentComparison, existingNotes, existingCollections, existingTags, existingAttachmentsByMemo,
     noteDecisions, collectionUpdates, tagUpdates, supplementedTagIds,
     notePlans, oldAttachmentIds: attachmentIds, attachmentRecords, report,
@@ -5362,6 +5376,19 @@ function appendBackupPreviewSection(title, lines, open = false) {
 function renderPortableBackupPreview(plan) {
   backupPreviewContent.replaceChildren();
   const { source, parsedCounts, noteDecisions } = plan;
+  document.getElementById("backupRescueLink").hidden = plan.historyStatus === "verified";
+  if (plan.historyStatus !== "verified") {
+    const reason = document.createElement("p");
+    reason.textContent = plan.historyStatus === "inconsistent"
+      ? "削除履歴と端末内の照合記録が一致しないため、通常復元を停止しました。"
+      : "このZIPの取得後の削除履歴を確認できないため、通常復元を停止しました。";
+    backupPreviewContent.append(reason);
+    appendBackupPreviewSection("完全削除済みのメモ", noteDecisions.map(item => item.title));
+    confirmBackupPreviewBtn.disabled = true;
+    confirmBackupPreviewBtn.hidden = false;
+    cancelBackupPreviewBtn.textContent = "閉じる";
+    return;
+  }
   const overview = document.createElement("p");
   overview.textContent = `ファイル: ${source.fileName}／書き出し: ${source.exportedAt}／形式: version ${source.version}${source.version < 2 ? "（旧形式から読み込み時に移行）" : ""}。ZIPから読み取った項目: メモ ${parsedCounts.notes}、コレクション ${parsedCounts.collections}、タグ ${parsedCounts.tags}、添付 ${parsedCounts.attachments}。`;
   backupPreviewContent.append(overview);
@@ -5428,7 +5455,11 @@ function portableBackupResultText(report) {
 }
 
 async function applyPortableBackupImport(plan) {
-  if (!plan.hasChanges) return { ...plan.report, saved: false };
+  if (plan.historyStatus !== "verified") throw portableBackupConflictError();
+  if (!plan.hasChanges) {
+    await applyPortableBackupTransaction(plan, []);
+    return { ...plan.report, saved: false };
+  }
   const targetIds = plan.notePlans.map((item) => item.note.id);
   for (const noteId of targetIds) {
     if (!noteForSave(noteId)) continue;
@@ -5478,7 +5509,8 @@ async function applyPortableBackupImport(plan) {
 function applyPortableBackupTransaction(plan, notePlans) {
   const { collectionUpdates, oldAttachmentIds, attachmentRecords, tagUpdates } = plan;
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction([STORE_NAME, COLLECTION_STORE_NAME, ATTACHMENT_STORE_NAME, TAG_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+    const transaction = db.transaction([...BACKUP_STATE_STORES, LOCAL_CONFIG_STORE_NAME], "readwrite");
+    const witness = window.MemoNexusNoteTombstone.readRestoreWitness(transaction.objectStore(LOCAL_CONFIG_STORE_NAME), plan.digest);
     const noteStore = transaction.objectStore(STORE_NAME);
     const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
     const attachmentStore = transaction.objectStore(ATTACHMENT_STORE_NAME);
@@ -5517,13 +5549,16 @@ function applyPortableBackupTransaction(plan, notePlans) {
     keepAlive();
     Promise.all(reads).then(async (pairs) => {
       currentState = Object.fromEntries(pairs);
+      const status = window.MemoNexusNoteTombstone.restoreHistoryStatus(plan.digest, witness(),
+        currentState[TOMBSTONE_STORE_NAME], currentState[STORE_NAME].map(note => note.id), plan.incomingIds);
+      if (status !== "verified") throw portableBackupConflictError();
       if (await portableBackupStateSignature(currentState, plan.attachmentComparison) !== plan.baseline) validationError = portableBackupConflictError();
     }).catch((error) => { validationError = error; }).finally(() => { verified = true; });
     transaction.oncomplete = () => {
       plan.committed = true;
       try {
         notePlans.forEach((item) => notifyMemoChanged(item.note));
-        markLocalWorkspacePending();
+        if (plan.hasChanges) markLocalWorkspacePending();
       } catch (error) { console.error("Backup import committed, but notification failed", error); }
       resolve();
     };
@@ -16274,22 +16309,56 @@ async function downloadMarkdownZip() {
     if ([...noteLiveDrafts.keys()].some(id => noteSaveFoundation.isDirty(id))) {
       throw new Error("未保存の原稿があります。保存状態を確認してからZIPを書き出してください");
     }
-    const files = await buildPortableBackupZipFiles();
+    const state = await readPortableBackupState();
+    const files = await buildPortableBackupZipFiles(state);
     console.log("ZIP backup", {
       fileCount: files.length,
       fileNames: files.map((file) => file.name)
     });
     const blob = await makeZip(files);
+    let registered = false;
+    try {
+      registered = await registerPortableRestoreReceipt(await sha256FileBytes(blob), state);
+    } catch (error) { console.warn("ZIPの復元用照合記録を保存できませんでした", error.name); }
     downloadBlob(blob, `memo-nexus-backup-${todayStamp()}.zip`);
+    if (!registered) setSaveStatusNotice("ZIPを書き出しました。取得後の削除履歴を確認できないため、復元には隔離救済を使用してください。");
   } catch (error) {
     console.error("ZIP backup failed", error);
     alert(`ZIPバックアップに失敗しました: ${error.message || error}`);
   }
 }
 
-async function buildPortableBackupZipFiles() {
+function registerPortableRestoreReceipt(digest, snapshot) {
+  const history = window.MemoNexusNoteTombstone;
+  const expected = history.deletionEvidence(snapshot[TOMBSTONE_STORE_NAME]);
+  if (expected === null) return Promise.resolve(false);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_NAME, TOMBSTONE_STORE_NAME, LOCAL_CONFIG_STORE_NAME], "readwrite");
+    const config = tx.objectStore(LOCAL_CONFIG_STORE_NAME);
+    const previous = config.get(history.RESTORE_HISTORY_KEY);
+    const keys = tx.objectStore(STORE_NAME).getAllKeys();
+    const actual = tx.objectStore(TOMBSTONE_STORE_NAME).getAll();
+    let recorded = false;
+    actual.onsuccess = () => {
+      const live = new Set(keys.result);
+      if (history.deletionEvidence(actual.result) !== expected || actual.result.some(row => live.has(row.noteId)) ||
+          snapshot[STORE_NAME].some(note => !live.has(note.id))) return;
+      let epoch = previous.result?.value?.epoch;
+      if (!epoch || history.deletionEvidence(previous.result.value.tombstones) !== expected) {
+        epoch = crypto.randomUUID();
+        config.put({key:history.RESTORE_HISTORY_KEY, value:{epoch, tombstones:actual.result}});
+      }
+      config.put({key:history.restoreReceiptKey(digest), value:{digest, epoch}});
+      recorded = true;
+    };
+    tx.oncomplete = () => resolve(recorded);
+    tx.onabort = () => reject(tx.error || new Error("復元用照合記録を保存できませんでした"));
+  });
+}
+
+async function buildPortableBackupZipFiles(state) {
   const exportedAt = new Date().toISOString();
-  const state = await readPortableBackupState();
+  state ??= await readPortableBackupState();
   const storedNotes = state[STORE_NAME].map(withNormalizedFlag).map(withNormalizedMemoTags)
     .sort((a, b) => compareDateTimes(a.updatedAt, b.updatedAt, "desc") || String(a.id).localeCompare(String(b.id)));
   const storedCollections = state[COLLECTION_STORE_NAME];
@@ -17703,10 +17772,11 @@ async function permanentlyDeleteMemos(memoIds) {
   if (targetIds.includes(currentId)) applyCurrentEditorDraft(currentNote());
   targetIds.forEach(clearScheduledNoteSave);
   const deletion = noteSaveFoundation.runTerminalDelete(targetIds, () => new Promise((resolve, reject) => {
-      const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+      const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME, LOCAL_CONFIG_STORE_NAME], "readwrite");
       const noteStore = transaction.objectStore(STORE_NAME);
       const attachmentIndex = transaction.objectStore(ATTACHMENT_STORE_NAME).index("memoId");
-      putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
+      const records = putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
+      window.MemoNexusNoteTombstone.recordDeletionsForRestore(transaction.objectStore(LOCAL_CONFIG_STORE_NAME), records);
       targets.forEach((note) => {
         noteStore.delete(note.id);
         const request = attachmentIndex.openKeyCursor(IDBKeyRange.only(note.id));
@@ -19172,7 +19242,7 @@ cancelBackupPreviewBtn?.addEventListener("click", () => {
 });
 confirmBackupPreviewBtn?.addEventListener("click", async () => {
   const preview = activeBackupPreview;
-  if (!preview || preview.busy || preview.committed || (!preview.plan?.hasChanges && !preview.plan?.restoreTheme)) return;
+  if (!preview || preview.busy || preview.committed || preview.plan?.historyStatus !== "verified" || (!preview.plan.hasChanges && !preview.plan.restoreTheme)) return;
   preview.busy = true;
   confirmBackupPreviewBtn.disabled = true;
   cancelBackupPreviewBtn.disabled = true;
@@ -19208,7 +19278,7 @@ confirmBackupPreviewBtn?.addEventListener("click", async () => {
     if (error.code === "BACKUP_PREVIEW_STALE" || error.code === "NOTE_PERMANENTLY_DELETED") {
       backupPreviewStatus.textContent = "確認後にデータが変更されたため、取り込み内容を再確認してください。";
       try {
-        preview.plan = await createPortableBackupPlan(preview.imported, preview.plan.source.fileName);
+        preview.plan = await createPortableBackupPlan(preview.imported, preview.plan.source.fileName, preview.plan.digest);
         renderPortableBackupPreview(preview.plan);
       } catch (refreshError) {
         backupPreviewStatus.textContent = `再確認できませんでした: ${refreshError.message || refreshError}`;
@@ -19221,7 +19291,7 @@ confirmBackupPreviewBtn?.addEventListener("click", async () => {
   } finally {
     preview.busy = false;
     cancelBackupPreviewBtn.disabled = false;
-    if (!preview.committed && preview.plan) confirmBackupPreviewBtn.disabled = !preview.plan.hasChanges && !preview.plan.restoreTheme;
+    if (!preview.committed && preview.plan) confirmBackupPreviewBtn.disabled = preview.plan.historyStatus !== "verified" || (!preview.plan.hasChanges && !preview.plan.restoreTheme);
   }
 });
 if (settingsPasteJsonBtn && jsonImportDialog) {

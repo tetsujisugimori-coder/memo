@@ -3,6 +3,8 @@
 
   const DEFAULT_STORE_NAME = "note-tombstones";
   const ERROR_CODE = "NOTE_PERMANENTLY_DELETED";
+  const RESTORE_HISTORY_KEY = "portableRestoreHistoryV1";
+  const restoreReceiptKey = digest => "portableRestoreZipV1:" + digest;
   const transactionErrors = new WeakMap();
 
   function uniqueNoteIds(noteIds) {
@@ -118,7 +120,56 @@
     });
   }
 
+  // This local witness starts at export. It is never imported from a backup.
+  function deletionEvidence(rows) {
+    if (!Array.isArray(rows)) return null;
+    const ids = new Set();
+    const entries = [];
+    for (const row of rows) {
+      if (row?.schemaVersion !== 1 || typeof row.noteId !== "string" || !row.noteId.trim() ||
+          typeof row.deletionId !== "string" || !row.deletionId.trim() || ids.has(row.noteId) ||
+          typeof row.deletedAt !== "string") return null;
+      const timestamp = Date.parse(row.deletedAt);
+      if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== row.deletedAt) return null;
+      ids.add(row.noteId);
+      entries.push([row.noteId, row.deletionId, row.deletedAt]);
+    }
+    return JSON.stringify(entries.sort((a, b) => a[0] < b[0] ? -1 : 1));
+  }
+
+  function readRestoreWitness(configStore, digest) {
+    const ledger = configStore.get(RESTORE_HISTORY_KEY);
+    const archive = configStore.get(restoreReceiptKey(digest));
+    return () => ({ledger:ledger.result?.value, archive:archive.result?.value});
+  }
+
+  function restoreHistoryStatus(digest, witness, tombstones, liveIds, incomingIds) {
+    const ledger = witness?.ledger, archive = witness?.archive;
+    if (!digest || archive?.digest !== digest || !ledger?.epoch || archive.epoch !== ledger.epoch) return "unknown";
+    const expected = deletionEvidence(ledger.tombstones);
+    const actual = deletionEvidence(tombstones);
+    if (expected === null || actual === null || actual !== expected) return "inconsistent";
+    const live = new Set(liveIds);
+    const deleted = new Set(tombstones.map(row => row.noteId));
+    if (tombstones.some(row => live.has(row.noteId))) return "inconsistent";
+    return incomingIds.every(id => live.has(id) || deleted.has(id)) ? "verified" : "unknown";
+  }
+
+  function recordDeletionsForRestore(configStore, tombstones) {
+    const request = configStore.get(RESTORE_HISTORY_KEY);
+    request.onsuccess = () => {
+      if (!request.result) return;
+      const receipt = request.result.value;
+      if (!Array.isArray(receipt?.tombstones)) {
+        configStore.delete(RESTORE_HISTORY_KEY);
+        return;
+      }
+      configStore.put({key:RESTORE_HISTORY_KEY, value:{...receipt, tombstones:receipt.tombstones.concat(tombstones)}});
+    };
+  }
+
   const api = {
+    RESTORE_HISTORY_KEY, restoreReceiptKey, deletionEvidence, readRestoreWitness, restoreHistoryStatus, recordDeletionsForRestore,
     DEFAULT_STORE_NAME,
     ERROR_CODE,
     createError,
