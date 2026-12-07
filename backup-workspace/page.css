@@ -38,3 +38,6 @@ pre {
 #status {
   font-weight: 600;
 }
+output {
+  overflow-wrap: anywhere;
+}

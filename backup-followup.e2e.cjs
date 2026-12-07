@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const http = require("node:http");
 const path = require("node:path");
+const {createHash} = require("node:crypto");
 const playwright = require("playwright");
 
 const stamp = "2026-01-01T00:00:00.000Z";
@@ -12,6 +13,7 @@ const engine = process.env.MEMO_NEXUS_E2E_BROWSER || "chromium";
 
 async function run() {
   const area = await fs.mkdtemp(path.join(path.resolve(process.argv[2]), `roundtrip-${engine}-`));
+  const profiles = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "mn-transfer-"));
   const server = http.createServer(async (req, res) => {
     try {
       const file = path.resolve(__dirname, "." + new URL(req.url, "http://127.0.0.1").pathname.replace(/\/$/, "/index.html"));
@@ -19,15 +21,16 @@ async function run() {
       const content = await fs.readFile(file);
       const type = { ".js": "text/javascript", ".css": "text/css", ".html": "text/html", ".svg": "image/svg+xml" }[path.extname(file)];
       res.writeHead(200, { "Content-Type": (type || "application/octet-stream") + "; charset=utf-8", "Cache-Control": "no-store",
-        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; frame-src 'none'; worker-src 'none'" });
+        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; frame-src 'none'; worker-src 'self'" });
       res.end(content);
     } catch { res.writeHead(404).end(); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const contexts = [];
-  async function open(profile) {
-    const options = { headless: true, acceptDownloads: true, serviceWorkers: "block" };
+  const workspace = origin + "/backup-workspace/index.html";
+  async function open(profile, url = origin) {
+    const options = { headless: true, acceptDownloads: true };
     if (engine === "edge") {
       options.channel = "msedge";
       options.chromiumSandbox = true;
@@ -35,11 +38,12 @@ async function run() {
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"];
     }
     const browser = engine === "edge" ? playwright.chromium : playwright[engine];
-    const context = await browser.launchPersistentContext(path.join(area, profile), options);
+    const context = await browser.launchPersistentContext(path.join(profiles, profile), options);
     contexts.push(context);
     await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     const page = context.pages()[0] ?? await context.newPage();
-    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.goto(url, { waitUntil: "domcontentloaded" });
+    if (url === workspace) return { context, page };
     try { await page.locator("#appStartupGuard").waitFor({ state: "hidden" }); }
     catch (error) {
       console.error("Startup:", await page.locator("#appStartupGuard").innerText());
@@ -48,15 +52,25 @@ async function run() {
     return { context, page };
   }
 
-  async function snapshot(page) {
-    return page.evaluate(async () => {
-      const transaction = db.transaction(["notes", "attachments", "collections", "tags"], "readonly");
+  async function snapshot(page, isolated = false) {
+    return page.evaluate(async isolated => {
       const names = ["notes", "attachments", "collections", "tags"];
-      const read = names.map(name => new Promise((resolve, reject) => {
-        const request = transaction.objectStore(name).getAll();
-        request.onsuccess = () => resolve(request.result); request.onerror = reject;
-      }));
-      const [notes, attachments, collections, tags] = await Promise.all(read);
+      let records;
+      if (isolated) {
+        const api = await import("./storage.js");
+        const handle = await api.openWorkspace();
+        try {
+          const {state} = await api.inspectAndConfirm(handle);
+          records = names.map(name => state[name]);
+        } finally { handle.close(); }
+      } else {
+        const transaction = db.transaction(names, "readonly");
+        records = await Promise.all(names.map(name => new Promise((resolve, reject) => {
+          const request = transaction.objectStore(name).getAll();
+          request.onsuccess = () => resolve(request.result); request.onerror = reject;
+        })));
+      }
+      const [notes, attachments, collections, tags] = records;
       const assets = await Promise.all(attachments.map(async item => {
         const hash = await crypto.subtle.digest("SHA-256", await item.blob.arrayBuffer());
         return [item.id, item.memoId, item.fileName, item.mimeType, item.blob.type, item.kind,
@@ -66,7 +80,7 @@ async function run() {
         otherNotes: notes.filter(note => !note.id.startsWith("synthetic-note-")).map(note => note.id),
         attachments: assets, collections: collections.filter(col => col.id.startsWith("fixture-col-")).map(col => [col.id, col.parentId]),
         tags: tags.map(tag => tag.id) };
-    });
+    }, isolated);
   }
 
   async function legacyRestore() {
@@ -165,39 +179,134 @@ async function run() {
       }
       await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = reject; });
     }, { stamp, png });
-    const expected = await snapshot(producer);
-    assert.equal(expected.notes.length, 659);
+    await producer.evaluate(() => createNote("Deleted fixture", "obsolete", {id:"bv3-deleted"}));
     const exported = producer.waitForEvent("download");
     await producer.locator("#settingsBackupBtn").evaluate(button => button.click());
     const archivePath = path.join(area, "synthetic-export.zip");
     await (await exported).saveAs(archivePath);
-    await contexts[0].close();
-
-    const first = await open("receiver");
+    producer.on("dialog", dialog => dialog.accept());
+    await producer.evaluate(async () => {
+      await moveMemosToTrash(["bv3-deleted"]);
+      await permanentlyDeleteMemos(["bv3-deleted"]);
+    });
+    const expected = await snapshot(producer);
+    assert.equal(expected.notes.length, 659);
+    assert.equal(expected.attachments.length, 77);
+    assert.equal(expected.collections.length, 26);
+    assert.equal(expected.tags.length, 11);
+    assert.equal(expected.notes.filter(row => row[4]).length, 67);
+    const first = await open("portable-control");
     const before = await snapshot(first.page);
     await first.page.locator("#importMarkdownZipInput").setInputFiles(archivePath);
     await first.page.locator("#backupPreviewDialog").waitFor({ state: "visible" });
     assert.deepEqual(await snapshot(first.page), before);
-    await first.page.locator("#confirmBackupPreviewBtn").click();
-    await first.page.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor({ timeout: 60000 });
-    const compare = async page => {
-      const restored = await snapshot(page);
-      assert.deepEqual(restored.notes, expected.notes);
-      assert.deepEqual(restored.attachments, expected.attachments);
-      assert.deepEqual(restored.collections, expected.collections);
-      assert.deepEqual(restored.tags, expected.tags);
-      assert.deepEqual(restored.otherNotes, before.otherNotes);
-    };
-    await compare(first.page);
+    assert.equal(await first.page.locator("#confirmBackupPreviewBtn").isDisabled(), true);
+    assert.equal(await first.page.evaluate(() => activeBackupPreview.plan.historyStatus), "unknown");
     await first.context.close();
-    const restarted = await open("receiver");
-    await compare(restarted.page);
-    const resaved = restarted.page.waitForEvent("download");
-    await restarted.page.locator("#settingsBackupBtn").evaluate(button => button.click());
-    await (await resaved).saveAs(path.join(area, "synthetic-reexport.zip"));
-    await compare(restarted.page);
-    console.log(JSON.stringify({ engine, notes: 659, mimeAndBytes: 77, collections: 26, tags: 11,
-      trash: 67, previewReadOnly: true, sameIds: true, profiles: 2, restart: true, reexport: true }));
+    const {page: target, context: receiver} = await open("receiver", workspace);
+    await target.locator("#start-transfer").click();
+    await target.locator("#status").getByText(/この番号を/).waitFor();
+    const request = await target.locator("#target-request").textContent();
+    assert.match(request, /^[0-9a-f-]{36}$/);
+    await producer.goto(workspace);
+    await producer.locator("#source-request").fill(request);
+    await producer.locator("#transfer-freeze").check();
+    await producer.locator("#issue-transfer").click();
+    await producer.locator("#status").getByText(/完全バックアップが必要/).waitFor();
+    await producer.locator("#quiet").check();
+    const incoming = path.join(area, "transfer.mnbackup");
+    const download = producer.waitForEvent("download");
+    await producer.locator("#issue-transfer").click();
+    await (await download).saveAs(incoming);
+    const digest = await producer.locator("#source-digest").textContent();
+    const original = await fs.readFile(incoming);
+    assert.equal(createHash("sha256").update(original).digest("hex"), digest);
+    await target.locator("#transfer-file").setInputFiles(incoming);
+    await target.locator("#transfer-digest").fill("0".repeat(64));
+    await target.locator("#preview-transfer").click();
+    await target.locator("#status").getByText(/照合できません/).waitFor();
+    assert.equal(await target.locator("#checkpoint").isDisabled(), true);
+    await target.locator("#transfer-digest").fill(digest);
+    await target.locator("#preview-transfer").click();
+    await target.waitForFunction(() => !document.querySelector("#checkpoint").disabled);
+    assert.equal(await target.locator("#confirm").isDisabled(), true);
+    const checkpoint = target.waitForEvent("download");
+    await target.locator("#checkpoint").click();
+    await (await checkpoint).saveAs(path.join(area, "before.mnbackup"));
+    await target.locator("#confirm").click();
+    await target.locator("#status").getByText(/復元完了・読戻し一致/).waitFor();
+    await receiver.close();
+    const {page: reopened} = await open("receiver", workspace);
+    await reopened.locator("#inspect").click();
+    await reopened.waitForFunction(() => !document.querySelector("#export").disabled);
+    assert.deepEqual(await snapshot(reopened, true), expected);
+    const resaved = reopened.waitForEvent("download");
+    await reopened.locator("#export").click();
+    const restoredPath = path.join(area, "reopened.mnbackup");
+    await (await resaved).saveAs(restoredPath);
+    async function readSnapshot(file) {
+      return reopened.evaluate(async data => {
+        const {decode} = await import("./archive.js");
+        const {manifest, state} = await decode(new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))]));
+        return {inventory:manifest.inventory, counts:manifest.counts, kind:manifest.coverage,
+          deleted:state["note-tombstones"], revived:state.notes.some(row => row.id === "bv3-deleted"),
+          normalDb:(await indexedDB.databases()).some(row => row.name === "memo-nexus")};
+      }, (await fs.readFile(file)).toString("base64"));
+    }
+    const src = await readSnapshot(incoming);
+    assert.deepEqual(src.deleted.map(row => row.noteId), ["bv3-deleted"]);
+    assert.equal(src.revived, false);
+    assert.equal(src.normalDb, false);
+    assert.equal(src.counts.attachments, expected.attachments.length);
+    assert.equal(src.counts.notes, expected.notes.length + expected.otherNotes.length);
+    assert.deepEqual(await readSnapshot(restoredPath), src);
+    const refused = await reopened.evaluate(async bytes => {
+      const {previewTransfer, openWorkspace} = await import("./storage.js");
+      const {decode, sha} = await import("./archive.js");
+      const file = new Blob([Uint8Array.from(atob(bytes), c => c.charCodeAt(0))]);
+      const db = await openWorkspace();
+      try {
+        const generation = (await decode(file)).manifest.generation;
+        const failures = [];
+        for (const req of [crypto.randomUUID(), generation.split("/")[1]]) {
+          try { await previewTransfer(db, file, req, await sha(file)); }
+          catch (e) { failures.push(e.message); }
+        }
+        return failures;
+      } finally { db.close(); }
+    }, original.toString("base64"));
+    assert.match(refused[0], /受付番号/);
+    assert.match(refused[1], /既に使用/);
+    const controls = await producer.evaluate(async reqId => {
+      const {readSource} = await import("./storage.js");
+      const req = indexedDB.open("memo-nexus", 8);
+      const db = await new Promise((ok, no) => { req.onsuccess = () => ok(req.result); req.onerror = () => no(req.error); });
+      async function change(store, key, replacement) {
+        const tx = db.transaction(store, "readwrite"), rows = tx.objectStore(store), read = rows.get(key);
+        read.onsuccess = () => replacement ? rows.put(replacement) : rows.delete(key);
+        await new Promise((ok,no) => { tx.oncomplete = ok; tx.onabort = () => no(tx.error); });
+        return read.result;
+      }
+      const errors = [];
+      try {
+        for (const [store, key, replacement] of [
+          ["note-tombstones", "bv3-deleted"], ["local-config", MemoNexusNoteTombstone.RESTORE_HISTORY_KEY],
+          ["attachments", "fixture-asset-0"], ["collections", "fixture-col-0", {id:"fixture-col-0", parentId:"fixture-col-1"}],
+        ]) {
+          const old = await change(store, key, replacement);
+          try { await readSource(true, async () => true, reqId); }
+          catch (e) { errors.push(e.message); }
+          finally { await change(store, key, old); }
+        }
+      } finally { db.close(); }
+      return errors;
+    }, request);
+    assert.equal(controls.length, 4);
+    for (const [i,pattern] of [/削除履歴/, /削除履歴/, /添付/, /親子/].entries()) assert.match(controls[i], pattern);
+    console.log(JSON.stringify({ engine, notes:659, mimeAndBytes:77, collections:26, tags:11,
+      trash:67, deletionHistory:src.deleted.length, revived:src.revived, normalDb:src.normalDb,
+      inventoryMatches:src.inventory.length, incompleteRejected:true, mismatchRejected:true,
+      sourceRejections:controls, replayRejected:true, occupiedRejected:true, oldZipBlocked:true, restart:true, sourceSha256:digest }));
   } finally {
     await Promise.allSettled(contexts.map(context => context.close()));
     server.closeAllConnections();

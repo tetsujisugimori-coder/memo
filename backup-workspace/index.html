@@ -20,8 +20,9 @@
     <script defer src="../markdown-bundle-utils.js"></script>
     <script defer src="../tags.js"></script>
     <script defer src="../note-conflict-store.js"></script>
+    <script defer src="../note-tombstone.js"></script>
     <script defer src="snapshot-lock.js?v=0.5.0-1"></script>
-    <script type="module" src="page.js?v=2"></script>
+    <script type="module" src="page.js?v=3"></script>
   </head>
   <body>
     <main>
@@ -39,6 +40,20 @@
           />未保存原稿を確認し、同じデータを扱う旧版・他のタブ・PWAを終了しました。取得が終わるまで開きません。</label
         >
         <p><button id="capture">状態を取得してファイルに保存</button></p>
+      </section>
+      <section>
+        <h2>別プロファイルへ移行（隔離領域で検証）</h2>
+        <p>移行先の新規プロファイルでこのページを直接開き、受付番号を発行してください。このページを再読込すると番号は失効します。</p>
+        <button id="start-transfer">移行先の受付番号を発行</button>
+        <output id="target-request"></output>
+        <p>移行元では、削除履歴の照合記録があることが必要です。全端末の編集・保存を止め、上の静止確認を選び、移行先の読戻しが終わるまでその状態を保ってください。</p>
+        <label><input id="transfer-freeze" type="checkbox" />移行に参加する全端末を確認し、読戻し完了まで編集・保存を停止します。</label>
+        <label>移行先の受付番号 <input id="source-request" autocomplete="off" /></label>
+        <button id="issue-transfer">移行元の状態を取得</button>
+        <p>移行元のSHA-256 <output id="source-digest"></output></p>
+        <label>移行ファイル <input id="transfer-file" type="file" accept=".mnbackup" /></label>
+        <label>移行元の画面で確認したSHA-256 <input id="transfer-digest" autocomplete="off" /></label>
+        <button id="preview-transfer">移行先で照合して内容を確認</button>
       </section>
       <section>
         <h2>原稿を選んで隔離救済</h2>

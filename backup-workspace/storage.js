@@ -81,12 +81,16 @@ function readSide(key) {
     return { ok: false, value: null };
   }
 }
-export async function readSource(ownerQuiescent, soleClient) {
+const transferPrefix = "profile-transfer-v1/";
+const requestId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export async function readSource(ownerQuiescent, soleClient, transferRequest = null) {
+  if (transferRequest !== null && !requestId.test(transferRequest))
+    throw new Error("移行先が発行した今回の受付番号を入力してください");
   return globalThis.MemoNexusSnapshotLock.capture((lock) =>
-    captureSource(ownerQuiescent, soleClient, lock),
+    captureSource(ownerQuiescent, soleClient, lock, transferRequest),
   );
 }
-async function captureSource(ownerQuiescent, soleClient, lock) {
+async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
   const first = await soleClient(),
     draft = readSide("memo-nexus-current-draft"),
     theme = readSide("memo-nexus-theme");
@@ -99,6 +103,8 @@ async function captureSource(ownerQuiescent, soleClient, lock) {
     const config = tx.objectStore("local-config"),
       intent = config.count("writeIntent"),
       status = config.get("state");
+    const history = globalThis.MemoNexusNoteTombstone;
+    const ledger = transferRequest && config.get(history.RESTORE_HISTORY_KEY);
     let generationsSettled = true;
     const tracker = config.openCursor(
       IDBKeyRange.bound("portableGeneration:", "portableGeneration:\uffff"),
@@ -142,6 +148,13 @@ async function captureSource(ownerQuiescent, soleClient, lock) {
       throw error || err;
     }
     const current = status.result?.value;
+    if (ledger) {
+      const witness = ledger.result?.value;
+      const actual = history.deletionEvidence(state["note-tombstones"]);
+      if (!requestId.test(witness?.epoch) || actual === null ||
+          actual !== history.deletionEvidence(witness.tombstones))
+        throw new Error("移行元の削除履歴と照合記録が一致することを確認できません");
+    }
     externalSettled =
       !intent.result &&
       generationsSettled &&
@@ -182,10 +195,35 @@ async function captureSource(ownerQuiescent, soleClient, lock) {
     externalSettled,
     ownerQuiescent,
   };
-  const generation = crypto.randomUUID(),
+  const generation = (transferRequest ? transferPrefix + transferRequest + "/" : "") + crypto.randomUUID(),
     file = await encode(state, coverage, generation);
   const check = await decode(file);
+  if (transferRequest && check.kind !== "complete")
+    throw new Error("移行には静止を確認した完全バックアップが必要です");
   return { file, kind: check.kind, manifest: check.manifest };
+}
+
+export function isTransfer(manifest) {
+  return manifest.generation.startsWith(transferPrefix);
+}
+
+export async function requireFreshProfile() {
+  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === "memo-nexus"))
+    throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
+}
+
+export async function previewTransfer(db, file, request, digest) {
+  await requireFreshProfile();
+  if (!requestId.test(request) || !/^[0-9a-f]{64}$/.test(digest))
+    throw new Error("今回の受付番号と移行元に表示されたSHA-256が必要です");
+  const incoming = await decode(file);
+  const [prefix, intended, capture, ...extra] = incoming.manifest.generation.split("/");
+  if (incoming.kind !== "complete" || prefix + "/" !== transferPrefix ||
+      intended !== request || !requestId.test(capture) || extra.length || await sha(file) !== digest)
+    throw new Error("今回の受付番号・完全取得・移行元のSHA-256を照合できません");
+  const plan = await preview(db, file, incoming);
+  if (plan.base.id !== null) throw new Error("移行先の隔離領域は既に使用されています");
+  return plan;
 }
 async function materialize(state) {
   const attachments = [];

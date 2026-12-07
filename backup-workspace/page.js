@@ -1,7 +1,11 @@
-import { emptyState, encode, decode, coverageOf } from "./archive.js";
+import { emptyState, encode, decode, coverageOf, sha } from "./archive.js";
 import {
   readSource,
+  isTransfer,
+  requireFreshProfile,
+  previewTransfer,
   openWorkspace,
+  currentWorkspace,
   inspectAndConfirm,
   preview,
   checkpoint,
@@ -17,6 +21,7 @@ let db,
   rows = [],
   busy = false;
 let rescueSource = null;
+let targetRequest = null;
 async function workspace() {
   return db || (db = await openWorkspace());
 }
@@ -78,7 +83,9 @@ function buttons() {
   $("download-checkpoint").disabled = !$("history").options.length || busy;
   $("rescue-source").disabled = !rescueSource || busy;
   $("prepare-rescue").disabled = !$("rescue-source").value || busy;
-  for (const id of ["file", "rescue-file", "capture", "inspect", "quiet"])
+  for (const id of ["file", "rescue-file", "capture", "inspect", "quiet",
+    "start-transfer", "source-request", "transfer-freeze", "issue-transfer", "transfer-file",
+    "transfer-digest", "preview-transfer"])
     $(id).disabled = busy;
 }
 function action(id, event, fn) {
@@ -101,7 +108,11 @@ async function showPlan(file) {
   plan = null;
   $("preview").textContent = "検証中";
   const checked = await decode(file);
-  const p = await preview(await workspace(), file, checked);
+  if (isTransfer(checked.manifest))
+    throw new Error("移行ファイルは「移行先で照合して内容を確認」から開いてください");
+  displayPlan(await preview(await workspace(), file, checked));
+}
+function displayPlan(p) {
   plan = p;
   const s = p.state,
     old = p.base.state;
@@ -157,6 +168,43 @@ action("capture", "click", async () => {
     "バックアップを検証しました。取得状態 " +
     JSON.stringify(p.manifest.coverage);
 });
+function invalidatePlan() {
+  plan = null;
+  $("preview").textContent = "ファイルと移行元のSHA-256を照合してください。";
+  buttons();
+}
+$("transfer-file").addEventListener("change", invalidatePlan);
+$("transfer-digest").addEventListener("input", invalidatePlan);
+$("source-request").addEventListener("input", () => { $("source-digest").textContent = ""; });
+action("start-transfer", "click", async () => {
+  invalidatePlan();
+  targetRequest = null;
+  $("target-request").textContent = "";
+  await requireFreshProfile();
+  if ((await currentWorkspace(await workspace())).id !== null)
+    throw new Error("移行先の隔離領域は既に使用されています");
+  targetRequest = crypto.randomUUID();
+  $("target-request").textContent = targetRequest;
+  $("status").textContent = "この番号を移行元の画面に入力してください。";
+});
+action("issue-transfer", "click", async () => {
+  $("source-digest").textContent = "";
+  if (!$("transfer-freeze").checked)
+    throw new Error("全端末の停止と読戻しまでの静止を確認してください");
+  const p = await readSource($("quiet").checked, census, $("source-request").value.trim());
+  const digest = await sha(p.file);
+  save(p.file, "memo-transfer-" + crypto.randomUUID() + ".mnbackup");
+  $("source-digest").textContent = digest;
+  $("status").textContent = "移行ファイルを取得しました。移行先でこのSHA-256を入力してください。";
+});
+action("preview-transfer", "click", async () => {
+  invalidatePlan();
+  clearRescueSource();
+  $("file").value = $("rescue-file").value = "";
+  const p = await previewTransfer(await workspace(), $("transfer-file").files[0],
+    targetRequest, $("transfer-digest").value.trim());
+  displayPlan(p);
+});
 action("file", "change", async () => {
   clearRescueSource();
   $("rescue-file").value = "";
@@ -172,6 +220,11 @@ action("checkpoint", "click", async () => {
 action("confirm", "click", async () => {
   const p = plan;
   plan = null;
+  if (isTransfer(p.incoming.manifest)) {
+    await requireFreshProfile();
+    targetRequest = null;
+    $("target-request").textContent = "";
+  }
   const receipt = await commit(db, p, true);
   await inspect();
   $("status").textContent = "復元完了・読戻し一致　" + receipt.id;
