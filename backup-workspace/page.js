@@ -254,7 +254,10 @@ action("rescue", "click", async () => {
   plan = null;
   const row = rows[Number($("notes").value)];
   if (!row?.draft) return;
-  await planRescue(row, view.state, view.coverage);
+  await planRescue(row, view.state, view.coverage, {
+    format: "isolated-draft",
+    generation: view.id,
+  });
 });
 
 function clearRescueSource() {
@@ -301,7 +304,11 @@ action("rescue-file", "change", async () => {
       ...state["note-conflicts"].filter(row => row.kind === "memo-conflict-draft").map(row => ({note:row.snapshot, draft:true}))
     ];
   }
-  rescueSource = {state, choices};
+  const origin = {
+    format: /\.zip$/i.test(file.name) ? "portable-zip" : "mnbackup-v1",
+    sha256: await sha(file),
+  };
+  rescueSource = {state, choices, origin};
   $("rescue-source").replaceChildren(new Option("原稿を選択", ""), ...choices.map((row, i) =>
     new Option((row.draft ? "原稿　" : "") + row.note.title, String(i))));
   $("status").textContent = "救済候補 " + choices.length + " 件。選択して本文を確認してください。";
@@ -323,10 +330,10 @@ action("prepare-rescue", "click", async () => {
   if (row.missing) throw new Error("選んだ原稿の添付を確認できません。元のファイルを保持してください。");
   await planRescue(row, rescueSource.state, {
     stores:false, soleClient:false, draftsStable:false, settingsStable:false, externalSettled:false, ownerQuiescent:false
-  });
+  }, rescueSource.origin);
 });
 
-async function planRescue(row, sourceState, coverage) {
+async function planRescue(row, sourceState, coverage, origin) {
   const now = Date.now(),
     state = emptyState(),
     id = crypto.randomUUID(),
@@ -377,6 +384,7 @@ async function planRescue(row, sourceState, coverage) {
       deletedAt: null,
       collectionId: collection.id,
       tags,
+      rescueOrigin: { ...origin, noteId: note.id },
     },
   ];
   await showPlan(await encode(state, coverage, id));
