@@ -293,10 +293,18 @@ async function run() {
           ["note-tombstones", "bv3-deleted"], ["local-config", MemoNexusNoteTombstone.RESTORE_HISTORY_KEY],
           ["attachments", "fixture-asset-0"], ["collections", "fixture-col-0", {id:"fixture-col-0", parentId:"fixture-col-1"}],
         ]) {
+          // Keep a detached copy before removing an IDB-backed file. WebKit can
+          // release the Blob's backing file as soon as deletion commits.
+          let detached;
+          if (store === "attachments") {
+            const get = db.transaction(store).objectStore(store).get(key);
+            const row = await new Promise((ok,no) => { get.onsuccess = () => ok(get.result); get.onerror = () => no(get.error); });
+            detached = {...row, blob:new Blob([await row.blob.arrayBuffer()], {type:row.blob.type})};
+          }
           const old = await change(store, key, replacement);
           try { await readSource(true, async () => true, reqId); }
           catch (e) { errors.push(e.message); }
-          finally { await change(store, key, old); }
+          finally { await change(store, key, detached || old); }
         }
       } finally { db.close(); }
       return errors;
