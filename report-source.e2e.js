@@ -97,9 +97,16 @@ async function verifyFenceSources(page,open) {
     const restored=await open();await restored.locator('#importMarkdownZipInput').setInputFiles({name:'fence-'+name+'.zip',mimeType:'application/zip',buffer});
     if(name==='backup'){await restored.locator('#backupPreviewDialog').waitFor({state:'visible'});await restored.locator('#confirmBackupPreviewBtn').click();await restored.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await restored.locator('#cancelBackupPreviewBtn').click();await restored.evaluate(id=>openNote(id),noteId);}
     await restored.locator('#preview .table-block').waitFor().catch(async error=>{console.error('Fence ZIP diagnostic',name,await restored.evaluate(async()=>({id:currentId,body:editor.value,notes:(await getStoredNotes()).map(n=>({id:n.id,title:n.title,body:n.body})),status:document.querySelector('#importStatus')?.textContent})));throw error;});const imported=await saved(restored);
-    const expectedBody=originalZip.body.replaceAll(originalZip.images[0].images[0].id,imported.images[0].images[0].id);
-    assert.notEqual(imported.images[0].images[0].id,originalZip.images[0].images[0].id,name+' uses the existing attachment ID reassignment');
-    assert.equal(imported.body,expectedBody,name+' changes only attachment IDs');assert.deepEqual(imported.sources,originalZip.sources);assert.deepEqual(imported.tables,originalZip.tables);
+    const originalAttachmentId = originalZip.images[0].images[0].id;
+    const importedAttachmentId = imported.images[0].images[0].id;
+    let expectedBody = originalZip.body;
+    if (name === 'backup') {
+      assert.equal(importedAttachmentId, originalAttachmentId, 'portable backup preserves the attachment ID');
+    } else {
+      assert.notEqual(importedAttachmentId, originalAttachmentId, 'Markdown ZIP assigns a new attachment ID');
+      expectedBody = expectedBody.replaceAll(originalAttachmentId, importedAttachmentId);
+    }
+    assert.equal(imported.body,expectedBody,name+' preserves the body after resolving attachment references');assert.deepEqual(imported.sources,originalZip.sources);assert.deepEqual(imported.tables,originalZip.tables);
     assert.deepEqual(imported.images[0].images[0].figureMetadata,originalZip.images[0].images[0].figureMetadata);
     await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,expectedBody);await restored.context().close();
   }

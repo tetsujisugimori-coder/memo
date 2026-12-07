@@ -37,11 +37,11 @@ function instrument(file, source) {
       "await ensureStartupNotes();", "await initializeLocalFolderSaving();", "await synchronizeRegisteredTagsForNotes();"];
     const withSignal = part.includes('await startupStage("ensureInitialCollections", ensureInitialCollections,');
     const newLines = [
-      'db = await startupStage("openDb", () => openDb(), startupResilience.LIMITS.openDb);',
+      'db = await startupStage("openDb", openDb, startupResilience.LIMITS.openDb);',
       'notes = await startupStage("getAllNotes", () => getAllNotes());',
       'collections = await startupStage("getAllCollections", () => getAllCollections());',
       `await startupStage("ensureInitialCollections", ${withSignal ? "ensureInitialCollections" : "() => ensureInitialCollections()"}, startupResilience.LIMITS.write);`,
-      'await startupStage("migrateLegacyNotes", () => migrateLegacyNotesToUnclassified(), startupResilience.LIMITS.write);',
+      'await startupStage("migrateLegacyNotes", migrateLegacyNotesToUnclassified, startupResilience.LIMITS.write);',
       `const restoredDraftId = await startupStage("restoreCurrentDraftMirror", ${withSignal ? "restoreCurrentDraftMirror" : "() => restoreCurrentDraftMirror()"}, startupResilience.LIMITS.write);`,
       `await startupStage("ensureStartupNotes", ${withSignal ? "ensureStartupNotes" : "() => ensureStartupNotes()"}, startupResilience.LIMITS.write);`,
       `await startupStage("synchronizeRegisteredTags", ${withSignal ? "(signal) => synchronizeRegisteredTagsForNotes({ signal })" : "() => synchronizeRegisteredTagsForNotes()"}, startupResilience.LIMITS.tags);`,
@@ -69,7 +69,7 @@ function instrument(file, source) {
           request.transaction.addEventListener(state, () => globalThis.__i436Mark("upgrade-transaction:" + state));
       });`);
     source = source.replace("database.onversionchange = (event) => {", "database.onversionchange = (event) => {" + stamp("idb:versionchange"));
-    source = source.replace("database.close();", stamp("idb:close:call") + "database.close();" + stamp("idb:close:return"));
+    source = source.replaceAll("database.close();", stamp("idb:close:call") + "database.close();" + stamp("idb:close:return"));
   }
   return source;
 }

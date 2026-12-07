@@ -5,7 +5,7 @@ const { buildManifest } = require("./local-sync-utils.js");
 const { parseLocalNote, serializeLocalNote } = require("./local-markdown.js");
 const { mergeTagDefinitionsFromNotes, normalizeTagDefinitions, tagColorFromId } = require("./tags.js");
 const {
-  BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, parsePortableBackup
+  BACKUP_FORMAT, BACKUP_VERSION, attachmentIdsToReplace, buildPortableBackupFiles, importedWins, inspectPortableBackup, isPortableBackup, parsePortableBackup
 } = require("./backup-bundle-utils.js");
 const { createGeometryBlock, serializeGeometryBlock } = require("./geometry-block-utils.js");
 const { normalizeChartBlock, parseChartBlockLine, serializeChartBlock } = require("./chart-block-utils.js");
@@ -22,11 +22,40 @@ function manifest(overrides = {}) {
   }), ...overrides };
 }
 
+test("添付目録を省略した旧ZIPのメモは既存添付を置換しない", () => {
+  const markdown = serializeLocalNote({ id: "legacy", title: "旧形式" }, "本文")
+    .replace(/^attachments:.*\n/m, "");
+  const entries = [entry("manifest.json", JSON.stringify(manifest({ version: 2 }))),
+    entry("collections.json", "[]"), entry("notes/legacy.md", markdown)];
+  const { notes } = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
+  assert.equal(notes[0].attachmentsComplete, false);
+  assert.deepEqual(attachmentIdsToReplace(notes, new Map([["legacy", [{ id: "keep" }]]])), []);
+});
+
+test("設定入りのZIPは診断で存在を示し、設定を黙って省いた復元を拒む", () => {
+  const entries = [entry("manifest.json", JSON.stringify(manifest())), entry("settings.json", "{}")];
+  assert.equal(inspectPortableBackup(entries).settings, "present_unverified");
+  assert.throws(() => parsePortableBackup(entries, { parseNote: parseLocalNote }), /設定を含むZIP/);
+});
+
+test("ZIPのテーマ設定は往復し、設定欠落・接続情報の混入は拒む", () => {
+  const versioned = manifest({ attachmentIdentity: 1, coverage: { settings: "theme" } });
+  const settings = { version: 1, theme: "dark" };
+  const files = buildPortableBackupFiles({ manifest: versioned, settings, normalizeTagDefinitions });
+  const entries = files.map(file => entry(file.name, file.content));
+  const options = { parseNote: parseLocalNote, normalizeTagDefinitions };
+  assert.deepEqual(parsePortableBackup(entries, options).settings, settings);
+  const withoutSettings = entries.filter(file => file.name !== "settings.json");
+  assert.throws(() => parsePortableBackup(withoutSettings, options), /収録予定の設定がありません/);
+  assert.throws(() => parsePortableBackup([...withoutSettings, entry("settings.json",
+    JSON.stringify({ ...settings, directoryHandle: "forbidden" }))], options), /不正な設定/);
+});
+
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
-  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-16/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 
@@ -415,6 +444,12 @@ test("ID衝突ではimport側のupdatedAtが厳密に新しい場合だけ採用
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
   assert.equal(importedWins({ updatedAt: "2026-08-03T00:00:00.000Z" }, { updatedAt: "不正な日時" }), false);
   assert.equal(importedWins({ updatedAt: null }, { updatedAt: null }), false);
+  const epoch = Date.parse("2026-08-03T00:00:00.000Z");
+  assert.equal(importedWins({ updatedAt: "2026-08-02T00:00:00.000Z" }, { updatedAt: epoch }), true);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: "2026-08-02T00:00:00.000Z" }), false);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: epoch + 1 }), true);
+  assert.equal(importedWins({ updatedAt: epoch }, { updatedAt: "2026-08-03T00:00:00.000Z" }), false);
+  assert.equal(importedWins({ updatedAt: "unknown" }, { updatedAt: epoch }), false);
 });
 
 test("重複するZIPパス・メモID・コレクションIDは計画前に中止する", () => {

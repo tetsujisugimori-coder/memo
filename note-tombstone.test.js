@@ -122,6 +122,10 @@ class DeferredObjectStore {
     });
   }
 
+  getAllKeys() {
+    return this.transaction.enqueue(working => [...this.map(working).keys()]);
+  }
+
   put(value) {
     return this.transaction.enqueue((working) => {
       const key = this.name === "note-tombstones" ? value.noteId : value.id;
@@ -179,18 +183,28 @@ function saveRequest(noteId, revision, body) {
   return createSaveRequest({ noteId, revision, snapshot: { id: noteId, revision, body } });
 }
 
-function writeNotes(database, notes) {
+function writeNotes(database, notes, options) {
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(["notes", "note-tombstones"], "readwrite");
     const store = transaction.objectStore("notes");
     guardWrites(transaction, notes.map((note) => note.id), () => {
       notes.forEach((note) => store.put(note));
-    });
+    }, "note-tombstones", options);
     transaction.oncomplete = () => resolve(notes);
     transaction.onerror = () => reject(transactionError(transaction, "note save failed"));
     transaction.onabort = () => reject(transactionError(transaction, "note save aborted"));
   });
 }
+
+test("bulk migration checks deleted IDs in the write transaction and keeps the whole batch unchanged", async () => {
+  const database = new DeferredIndexedDb();
+  database.tombstones.set("B", { noteId: "B", deletionId: "preserved" });
+  await assert.rejects(writeNotes(database, [{ id: "A" }, { id: "B" }], { bulkMigration: true }),
+    error => error.code === ERROR_CODE && error.tombstone.deletionId === "preserved");
+  assert.equal(database.notes.size, 0);
+  await writeNotes(database, [{ id: "A" }], { bulkMigration: true });
+  assert.equal(database.notes.size, 1);
+});
 
 function deletePermanently(database, noteIds, metadata, { fail = false } = {}) {
   return new Promise((resolve, reject) => {
@@ -436,16 +450,42 @@ test("DB migrationは新規・旧DBへstoreを作成し、作成失敗を握り�
     objectStoreNames: { contains: () => false },
     createObjectStore() { throw new Error("upgrade aborted"); }
   }), /upgrade aborted/);
-  assert.match(app, /const DB_VERSION = 7;/);
+  assert.match(app, /const DB_VERSION = 8;/);
   assert.match(app, /installTombstoneStore\(database, TOMBSTONE_STORE_NAME\)/);
   assert.match(app, /noteConflictStore\.installStore\(database\)/);
 });
 
 test("変更したブラウザ配信JavaScriptのcache識別子を更新している", () => {
   assert.match(indexHtml, /attachment-utils\.js\?v=0\.5\.0-18/);
-  assert.match(indexHtml, /note-tombstone\.js\?v=0\.5\.0-2/);
+  assert.match(indexHtml, /note-tombstone\.js\?v=0\.5\.0-4/);
   assert.match(indexHtml, /note-save-foundation\.js\?v=0\.5\.0-8/);
   assert.match(indexHtml, /app\.js\?v=0\.5\.0-\d+/);
+});
+
+test("ZIPのローカル取得記録と完全削除履歴を全件比較する", () => {
+  const {restoreHistoryStatus} = require("./note-tombstone.js");
+  const tomb = id => ({noteId:id, deletionId:"event-" + id, deletedAt:"2026-12-07T12:00:00.000Z", schemaVersion:1});
+  const [a,b,c] = ["a","b","c"].map(tomb);
+  const bind = (rows, digest = "archive-A", epoch = "epoch-1") =>
+    ({archive:{digest, epoch}, ledger:{epoch:"epoch-1", tombstones:rows}});
+  const receipt = bind([a,b,c]);
+  const status = (actual, bound = receipt, live = ["active"]) =>
+    restoreHistoryStatus("archive-A", bound, actual, live, ["a","active"]);
+  assert.equal(status([b,a,c]), "verified");
+  assert.equal(status([a,c]), "inconsistent");
+    assert.equal(status([a,b,c,tomb("unexpected")]), "inconsistent");
+  assert.equal(status([a,b,{...c, deletionId:"other"}]), "inconsistent");
+  assert.equal(status([a,b,c,c]), "inconsistent");
+    for (const corrupt of [{...c,deletedAt:"invalid"}, {...c,deletedAt:"2026-02-31T00:00:00.000Z"},
+        {...c,deletionId:" "}, {...c,schemaVersion:0}]) {
+    assert.equal(status([a,b,corrupt], bind([a,b,corrupt])), "inconsistent");
+  }
+  assert.equal(status([a,b,c], receipt, ["a","active"]), "inconsistent");
+  assert.equal(status([a,b,c], receipt, []), "unknown");
+  assert.equal(status([a,b,c], bind([a,b,c],"another")), "unknown");
+  assert.equal(status([a,b,c], bind([a,b,c],"archive-A","stale-epoch")), "unknown");
+  assert.equal(status([], null), "unknown");
+  assert.equal(restoreHistoryStatus("archive-A",bind([]),[],["live"],["live"]), "verified");
 });
 
 async function runRepeatedRace(pattern, iteration) {

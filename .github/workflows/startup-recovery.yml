@@ -12,12 +12,17 @@ on:
       - emergency-json-restore.test.cjs
       - emergency-restore.html
       - emergency-restore-ui.js
+      - backup-workspace/**
+      - backup-workspace.e2e.cjs
+      - local-generation.js
+      - local-generation.e2e.cjs
       - startup-recovery.e2e.cjs
       - startup-safety-regressions.e2e.cjs
       - scripts/stage-ci-evidence.cjs
       - scripts/ci-evidence-expected.json
       - .github/actions/memo-ci-evidence/**
       - startup-edge-native.e2e.cjs
+      - startup-folder-reconnect.e2e.cjs
       - local-save-state.js
       - local-fs-adapter.js
       - manual-local-save.js
@@ -36,6 +41,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -44,6 +50,20 @@ jobs:
       - run: npx playwright install --with-deps chromium webkit
       - name: Synthetic stalled permission, baseline contrast, and readonly export
         run: npm run test:e2e:startup-recovery
+      - name: ZIP and legacy backup recovery (Chromium)
+        timeout-minutes: 4
+        run: node backup-followup.e2e.cjs "$RUNNER_TEMP"
+      - name: Read-only diagnostics (Chromium and WebKit)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          MEMO_NEXUS_E2E_BROWSER=chromium node storage-diagnostics.e2e.cjs
+          MEMO_NEXUS_E2E_BROWSER=webkit node storage-diagnostics.e2e.cjs
+      - name: Complete backup and verified isolated restore
+        timeout-minutes: 4
+        run: |
+          node backup-workspace.e2e.cjs chromium
+          node backup-workspace.e2e.cjs webkit
       - name: Synthetic unit failure controls
         if: ${{ !cancelled() }}
         run: node --test startup-resilience.test.cjs
@@ -58,6 +78,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -65,8 +86,17 @@ jobs:
       - run: npm ci
       - name: Windows Microsoft Edge (native browser, synthetic permission faults)
         run: npm run test:e2e:startup-recovery
+      - name: Folder reconnection through the product UI (Edge OPFS)
+        run: node --test startup-folder-reconnect.e2e.cjs
       - name: Native OPFS and IndexedDB handle roundtrip (not a directory picker test)
         run: node startup-edge-native.e2e.cjs
+      - name: Isolated restore and generation receipt on Microsoft Edge
+        run: |
+          node backup-workspace.e2e.cjs edge
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node local-generation.e2e.cjs
+      - name: Old database clients and interrupted migration
+        run: node storage-migration.e2e.cjs
 
   restore-and-exclusions:
     name: Restore and exclusions (${{ matrix.browser }})
@@ -90,6 +120,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22

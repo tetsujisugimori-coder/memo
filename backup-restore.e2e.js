@@ -32,6 +32,17 @@ async function storedNote(page, id) {
   return page.evaluate(async (noteId) => (await getStoredNotes()).find((note) => note.id === noteId) || null, id);
 }
 
+async function commitCompetingFixture(page, note) {
+  // Set a committed competing version without depending on the product editor's
+  // per-tab save base. The app under test still validates its saved preview.
+  await page.evaluate(record => new Promise((resolve, reject) => {
+    const transaction = db.transaction("notes", "readwrite");
+    transaction.objectStore("notes").put(record);
+    transaction.oncomplete = resolve;
+    transaction.onabort = () => reject(transaction.error);
+  }), note);
+}
+
 (async () => {
   const root = __dirname;
   const server = http.createServer((req, res) => {
@@ -81,9 +92,7 @@ async function storedNote(page, id) {
     const otherPage = await context.newPage();
     await otherPage.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: "domcontentloaded" });
     await otherPage.locator("#appStartupGuard").waitFor({ state: "hidden" });
-    await otherPage.evaluate(async () => {
-      await putNote({ id: "restore-b", title: "別タブ", body: "別タブの本文", createdAt: "2031-01-01T00:00:00.000Z", updatedAt: "2031-01-01T00:00:00.000Z", bodyUpdatedAt: "2031-01-01T00:00:00.000Z", collectionId: "unclassified", tags: [], deletedAt: null });
-    });
+    await commitCompetingFixture(otherPage, { id: "restore-b", title: "別タブ", body: "別タブの本文", createdAt: "2031-01-01T00:00:00.000Z", updatedAt: "2031-01-01T00:00:00.000Z", bodyUpdatedAt: "2031-01-01T00:00:00.000Z", collectionId: "unclassified", tags: [], deletedAt: null, revision: 1 });
     await page.locator("#confirmBackupPreviewBtn").click();
     await page.locator("#backupPreviewStatus").getByText(/再確認してください/).waitFor();
     assert.equal((await storedNote(page, "restore-b")).body, "別タブの本文", "stale plan must not overwrite");
@@ -93,10 +102,7 @@ async function storedNote(page, id) {
     const updateBuffer = await zipBytes(page, { id: "restore-a", title: "更新", body: "新しい本文", updatedAt: "2040-01-01T00:00:00.000Z" });
     await selectZip(page, updateBuffer);
     assert.match(await page.locator("#backupPreviewContent").innerText(), /更新するメモ（1件）/);
-    await otherPage.evaluate(async () => {
-      const note = (await getStoredNotes()).find((item) => item.id === "restore-a");
-      await putNote({ ...note, body: "日時を変えない別タブ編集" });
-    });
+    await commitCompetingFixture(otherPage, { ...await storedNote(otherPage, "restore-a"), body: "日時を変えない別タブ編集" });
     await page.locator("#confirmBackupPreviewBtn").click();
     await page.locator("#backupPreviewStatus").getByText(/再確認してください/).waitFor();
     assert.equal((await storedNote(page, "restore-a")).body, "日時を変えない別タブ編集");
@@ -158,7 +164,8 @@ async function storedNote(page, id) {
     })), { collection: null, tag: null, liveNote: null }, "abort rolls back every target store and memory");
     await page.evaluate(() => { IDBObjectStore.prototype.put = window.originalBackupTestPut; });
     await page.locator("#confirmBackupPreviewBtn").click();
-    await page.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
+    await page.waitForFunction(() => /取り込みが完了しました|保存に失敗したため|再確認してください/.test(backupPreviewStatus.textContent));
+    assert.match(await page.locator("#backupPreviewStatus").innerText(), /取り込みが完了しました/);
     assert.equal((await storedNote(page, "restore-fail")).body, "失敗時に残さない", "retry after abort succeeds");
     assert.ok((await page.evaluate(async () => getAllCollections())).some((item) => item.id === "failed-collection"));
     assert.ok((await page.evaluate(async () => getAllTagDefinitions())).some((item) => item.id === "failed-tag"));

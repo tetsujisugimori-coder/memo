@@ -11,12 +11,18 @@ const baselineHead = "08572bb0f888c5e8b6f57f3c1aefe98fbf5d2e4d";
 const fixture = [
   "const fsAdapter = window.MemoNexusLocalFsAdapter;",
   "const originalGetConfig = fsAdapter.getConfig;",
+  "const originalInitializeLocalTarget = fsAdapter.initializeLocalTarget;",
   "const syntheticHandle = { name: 'fixture-only', kind: 'directory', isSameEntry: async (other) => other === syntheticHandle };",
   "fsAdapter.getConfig = (db, store, key) => window.__permissionFixture === 'config-stall' && key === 'state' ? new Promise(() => {}) : key === 'directoryHandle' ? Promise.resolve(syntheticHandle) : originalGetConfig(db, store, key);",
   "fsAdapter.initializeLocalTarget = async (db, store) => {",
-  "  const bound = await originalGetConfig(db, store, 'directoryTargets');",
-  "  const binding = bound || await fsAdapter.selectLocalTarget(db, store, {name: 'fixture-only', kind: 'directory'}, async () => true, () => true);",
-  "  return {handle: syntheticHandle, binding};",
+  "  if (window.__permissionFixture === 'config-stall') return new Promise(() => {});",
+  "  let result = await originalInitializeLocalTarget(db, store);",
+  "  if (result.writeBlock || result.migrationError) return result;",
+  "  if (!result.binding) {",
+  "    await fsAdapter.selectLocalTarget(db, store, {name: 'fixture-only', kind: 'directory'}, async () => true, () => true);",
+  "    result = await originalInitializeLocalTarget(db, store);",
+  "  }",
+  "  return {...result, handle: syntheticHandle};",
   "};",
   "fsAdapter.supportStatus = () => ({ supported: true, reason: '' });",
   "fsAdapter.queryPermission = () => new Promise((resolve, reject) => {",
@@ -108,8 +114,10 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
       const context = await browser.newContext({ acceptDownloads: true });
       try {
         const seedPage = await context.newPage();
+        await configure(seedPage, "granted", { legacy: true });
         await seedPage.goto(url, { waitUntil: "domcontentloaded" });
         await seedPage.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+        assert.equal(await seedPage.evaluate(() => db.version), 7);
         const count = await seed(seedPage);
         assert.equal(count, 673);
         await seedPage.close();
@@ -122,10 +130,22 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
         await legacy.close();
         for (const mode of ["never", "denied", "prompt", "exception", "late-granted", "late-rejected"]) {
           const page = await context.newPage();
+          page.on("console", msg => {
+            if (msg.type() === "error" && msg.text().startsWith("Memo Nexus startup failed")) console.error(engineName, mode, msg.text());
+          });
+          if (mode === "never") page.once("dialog", async dialog => {
+            assert.equal(dialog.type(), "confirm");
+            assert.match(dialog.message(), /旧版の全タブ/);
+            await dialog.accept();
+          });
           await configure(page, mode);
           await page.goto(url, { waitUntil: "domcontentloaded" });
-          await page.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 });
+          await page.locator("#appStartupGuard").waitFor({ state: "hidden", timeout: 25000 }).catch(async error => {
+            console.error(engineName, mode, await page.locator("#appStartupMessage").innerText());
+            throw error;
+          });
           const observed = await page.evaluate(() => ({ count: notes.length, guard: document.querySelector("#appStartupGuard").hidden }));
+          assert.equal(await page.evaluate(() => db.version), 8);
           assert.equal(observed.count, 673, engineName + "/" + mode + ": preserved note count");
           assert.equal(observed.guard, true);
           await page.waitForFunction(() => ["permission-timeout", "permission-required", "error"].includes(localSaveState.status), null, { timeout: 5000 });

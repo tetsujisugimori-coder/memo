@@ -135,7 +135,32 @@
     });
   }
 
-  function putConfig(db, storeName, key, value) {
+  function putConfig(db, storeName, key, value, target) {
+    if (target) {
+      return runConfigTransaction(db, storeName, "readwrite", (_store, read, finish, put) => {
+        read(TARGET_KEY, current => {
+          checkTargetBinding(current, target.binding);
+          read("state", state => read("writeIntent", intent => {
+            const block = targetWriteBlock(state, intent);
+            // Keep the existing durable failure. A current request may record
+            // a newly uncertain outcome while its intent still exists.
+            const recordsUnknown = key === "state" && value?.status === "save-unknown";
+            if (block && !(block === "write-intent-pending" && recordsUnknown)) {
+              throw Object.assign(new Error(), { code: block });
+            }
+            const commit = next => {
+              put(key, next, "localTargetConfig");
+              finish(next);
+            };
+            if (key === "state" && value?.status === "saved" && current?.activeId) {
+              read(targetKey(current.activeId), exclusions => commit(withPendingExclusions(value, targetExclusions(exclusions).pending)));
+            } else {
+              commit(value);
+            }
+          }));
+        });
+      });
+    }
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, "readwrite");
       transaction.objectStore(storeName).put({ key, value });
@@ -158,6 +183,7 @@
 
   const TARGET_KEY = "directoryTargets";
   const LEGACY_EXCLUSIONS_KEY = "pendingExclusions";
+  const LEGACY_HANDLE_KEY = "directoryHandle";
 
   function targetKey(id) {
     return LEGACY_EXCLUSIONS_KEY + ":" + id;
@@ -167,6 +193,24 @@
     return Object.assign(new Error("別のタブで保存先が変更されました。ページを再読み込みしてください。"), { code: "local-target-changed" });
   }
 
+  function checkTargetBinding(current, expected) {
+    if (current?.activeId !== expected?.activeId || current?.epoch !== expected?.epoch) throw targetError();
+  }
+
+  function configStage(error, stage) {
+    return Object.assign(new Error(), { name: error?.name || "Error", code: error?.code, localConfigStage: stage });
+  }
+
+  function targetWriteBlock(state, intent) {
+    if (["save-unknown", "saving"].includes(state?.status)) return "write-outcome-unknown";
+    return intent !== undefined ? "write-intent-pending" : "";
+  }
+
+  function checkTargetWriteState(state, intent) {
+    const code = targetWriteBlock(state, intent);
+    if (code) throw Object.assign(new Error(), { code });
+  }
+
   function runConfigTransaction(db, storeName, mode, work) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, mode);
@@ -174,14 +218,24 @@
       let failure;
       const abort = error => { failure = error; tx.abort(); };
       const read = (key, callback) => {
-        const request = tx.objectStore(storeName).get(key);
+        let request;
+        try { request = tx.objectStore(storeName).get(key); }
+        catch (error) { throw configStage(error, "localConfigRead:" + key); }
+        request.onerror = () => { failure ??= configStage(request.error, "localConfigRead:" + key); };
         request.onsuccess = () => {
           try { callback(request.result?.value); } catch (error) { abort(error); }
         };
       };
       tx.oncomplete = () => resolve(result);
       tx.onabort = () => reject(failure || tx.error || new Error("保存設定の処理を中止しました"));
-      try { work(tx.objectStore(storeName), read, value => { result = value; }); } catch (error) { abort(error); }
+      const put = (key, value, stage) => {
+        let request;
+        try { request = tx.objectStore(storeName).put({ key, value }); }
+        catch (error) { throw configStage(error, stage); }
+        request.onerror = () => { failure ??= configStage(request.error, stage); };
+      };
+      try { work(tx.objectStore(storeName), read, value => { result = value; }, put); }
+      catch (error) { abort(error); }
     });
   }
 
@@ -199,53 +253,145 @@
     };
   }
 
-  function initializeLocalTarget(db, storeName) {
-    return runConfigTransaction(db, storeName, "readwrite", (store, read, finish) => {
-      read(TARGET_KEY, registry => {
-        if (registry) {
-          finish({ handle: registry.folders.find(folder => folder.id === registry.activeId)?.handle ?? null, binding: registry });
-          return;
-        }
-        read("directoryHandle", handle => {
-          if (!handle) { finish({ handle: null, binding: null }); return; }
-          read(LEGACY_EXCLUSIONS_KEY, value => {
-            const activeId = crypto.randomUUID();
-            const binding = { activeId, epoch: crypto.randomUUID(), folders: [{ id: activeId, handle }] };
-            const pending = validateExclusionPaths(value ?? []);
-            store.put({ key: TARGET_KEY, value: binding });
-            if (pending.length) store.put({ key: targetKey(activeId), value: { pending, committed: [] } });
-            finish({ handle, binding });
+  function withPendingExclusions(state, pending) {
+    return state.status === "saved" && pending.length
+      ? { ...state, status: "pending", pendingChanges: true }
+      : state;
+  }
+
+  async function initializeLocalTarget(db, storeName) {
+    let legacyHandle;
+    const config = {};
+    try {
+      return await runConfigTransaction(db, storeName, "readwrite", (_store, read, finish, put) => {
+        // A folder switch writes these records together. Read them alongside
+        // the target and exclusions so startup cannot mix two generations.
+        read("settings", settings => { config.settings = settings; });
+        read("state", storedState => { config.storedState = storedState; });
+        read("writeIntent", intent => {
+          const writeBlock = targetWriteBlock(config.storedState, intent);
+          if (writeBlock) { finish({ ...config, writeBlock }); return; }
+          read(TARGET_KEY, registry => {
+            if (registry !== undefined) {
+              if (!registry || !Array.isArray(registry.folders) || !registry.epoch) throw configStage(null, "localConfigRead:directoryTargets");
+              const handle = registry.folders.find(folder => folder.id === registry.activeId)?.handle ?? null;
+              const target = { ...config, handle, binding: registry };
+              if (registry.activeId) read(targetKey(registry.activeId), value => finish({ ...target, exclusions: targetExclusions(value) }));
+              else finish(target);
+              return;
+            }
+            read(LEGACY_HANDLE_KEY, handle => {
+              if (handle === undefined) { finish({ ...config, handle: null, binding: null }); return; }
+              if (handle?.kind !== "directory") throw configStage(null, "localConfigRead:directoryHandle");
+              read(LEGACY_EXCLUSIONS_KEY, value => {
+                const pending = validateExclusionPaths(value ?? []);
+                const activeId = crypto.randomUUID();
+                const binding = { activeId, epoch: crypto.randomUUID(), folders: [{ id: activeId, handle }] };
+                const exclusions = { pending, committed: [] };
+                legacyHandle = handle;
+                put(TARGET_KEY, binding, "legacyTargetRegistration");
+                if (pending.length) put(targetKey(activeId), exclusions, "legacyExclusionsRegistration");
+                finish({ ...config, handle, binding, exclusions });
+              });
+            });
           });
         });
       });
-    });
+    } catch (error) {
+      // The transaction has aborted and the old reference/exclusions were readable.
+      if (legacyHandle && error.localConfigStage === "legacyTargetRegistration"
+          && ["DataError", "DataCloneError"].includes(error.name)) {
+        return { ...config, handle: null, binding: null, legacyHandle, migrationError: error };
+      }
+      throw error;
+    }
   }
 
-  async function selectLocalTarget(db, storeName, handle, sameEntry, isCurrent, expected) {
-    const { binding: previous } = await initializeLocalTarget(db, storeName);
-    if (expected && expected.epoch !== previous?.epoch) throw targetError();
+  async function selectLocalTarget(db, storeName, handle, sameEntry, isCurrent, expected, { legacyHandle, updateSettings = false } = {}) {
+    const previous = expected === undefined ? await getConfig(db, storeName, TARGET_KEY) : expected;
     const folders = [...(previous?.folders ?? [])];
+    // Keep a legacy reference outside the registry until a new grant for that
+    // entry is available. A different folder must not inherit its exclusions.
+    let legacyId = previous?.legacyId ?? (legacyHandle ? crypto.randomUUID() : null);
+    const legacy = legacyHandle ?? (legacyId ? await getConfig(db, storeName, LEGACY_HANDLE_KEY) : null);
+    if (legacyId && legacy?.kind !== "directory") throw configStage(null, "localConfigRead:directoryHandle");
     let activeId = null;
     if (handle) {
       for (const folder of folders) {
         if (await sameEntry(folder.handle, handle)) { activeId = folder.id; break; }
         if (!isCurrent()) throw targetError();
       }
-      if (!activeId) {
-        activeId = crypto.randomUUID();
-        folders.push({ id: activeId, handle });
-      } else {
+      if (activeId) {
         folders[folders.findIndex(folder => folder.id === activeId)] = { id: activeId, handle };
+      } else {
+        const matchesLegacy = legacyId && await sameEntry(legacy, handle);
+        activeId = matchesLegacy ? legacyId : crypto.randomUUID();
+        if (matchesLegacy) legacyId = null;
+        folders.push({ id: activeId, handle });
       }
     }
-    return runConfigTransaction(db, storeName, "readwrite", (store, read, finish) => {
+    return runConfigTransaction(db, storeName, "readwrite", (store, read, finish, put) => {
       read(TARGET_KEY, current => {
-        if (!isCurrent() || current?.epoch !== previous?.epoch) throw targetError();
-        const binding = { activeId, folders, epoch: activeId === previous?.activeId ? previous.epoch : crypto.randomUUID() };
-        store.put({ key: TARGET_KEY, value: binding });
-        if (handle) store.put({ key: "directoryHandle", value: handle });
-        else store.delete("directoryHandle");
-        finish(binding);
+        if (!isCurrent()) throw targetError();
+        checkTargetBinding(current, previous);
+        read("state", state => read("writeIntent", intent => {
+          checkTargetWriteState(state, intent);
+          const commit = exclusions => {
+            if (!isCurrent()) throw targetError();
+            const binding = { activeId, folders, epoch: crypto.randomUUID(), ...(legacyId ? { legacyId } : {}) };
+            const sameTarget = activeId === previous?.activeId || (legacyHandle && !legacyId);
+            const nextState = {
+              ...state, status: handle ? "pending" : "unconfigured", pendingChanges: Boolean(handle),
+              directoryName: handle?.name || "", lastSuccessAt: sameTarget ? state?.lastSuccessAt ?? null : null,
+              errorCode: "", errorMessage: "", requiresUserAction: false
+            };
+            const stage = "localTargetRegistration";
+            put(TARGET_KEY, binding, stage);
+            if (!legacyId && !legacyHandle) {
+              if (handle) put(LEGACY_HANDLE_KEY, handle, stage);
+              else store.delete(LEGACY_HANDLE_KEY);
+            }
+            if (legacyHandle && exclusions.legacyPending.length) {
+              put(targetKey(legacyId ?? activeId), { pending: exclusions.legacyPending, committed: [] }, "localTargetExclusions");
+            }
+            if (updateSettings) {
+              put("settings", { enabled: Boolean(handle) }, "localTargetSettings");
+              put("state", nextState, "localTargetState");
+            }
+            finish({ binding, pending: exclusions.pending, state: nextState });
+          };
+          if (legacyHandle) {
+            read(LEGACY_HANDLE_KEY, stored => {
+              if (stored?.kind !== "directory") throw configStage(null, "localConfigRead:directoryHandle");
+              read(LEGACY_EXCLUSIONS_KEY, value => {
+                const legacyPending = validateExclusionPaths(value ?? []);
+                commit({ legacyPending, pending: legacyId ? [] : legacyPending });
+              });
+            });
+          } else if (!previous) {
+            read(LEGACY_HANDLE_KEY, stored => {
+              if (stored !== undefined) throw targetError();
+              commit({ pending: [] });
+            });
+          } else if (activeId) {
+            read(targetKey(activeId), value => commit(targetExclusions(value)));
+          } else {
+            commit({ pending: [] });
+          }
+        }));
+      });
+    });
+  }
+
+  function verifyLocalTarget(db, storeName, binding) {
+    return runConfigTransaction(db, storeName, "readonly", (_store, read, finish) => {
+      read(TARGET_KEY, current => {
+        if (!binding?.activeId) throw targetError();
+        checkTargetBinding(current, binding);
+        read("state", state => read("writeIntent", intent => {
+          checkTargetWriteState(state, intent);
+          finish(state);
+        }));
       });
     });
   }
@@ -309,11 +455,60 @@
         }
         next = [...pending];
         tx.objectStore(storeName).put({ key: targetKey(binding.activeId), value: { pending: next, committed: [...committed] } });
+        if (next.some(path => !previous.pending.includes(path))) {
+          const store = tx.objectStore(storeName);
+          const request = store.get("state");
+          request.onsuccess = () => {
+            const state = request.result?.value;
+            if (state && !state.pendingChanges && state.status !== "save-unknown") {
+              store.put({ key: "state", value: {
+                ...state, status: state.status === "saved" ? "pending" : state.status, pendingChanges: true
+              } });
+            }
+          };
+        }
       }, error => { failure = error; tx.abort(); });
     });
   }
 
-  function updateWriteIntent(db, storeName, owner, acquire) {
+  function updateWriteIntent(db, storeName, owner, acquire, binding, completion) {
+    if (binding !== undefined) {
+      return runConfigTransaction(db, storeName, "readwrite", (store, read, finish, put) => {
+        read(TARGET_KEY, current => {
+          if (!binding?.activeId) throw targetError();
+          checkTargetBinding(current, binding);
+          read("state", state => read("writeIntent", intent => {
+            const block = targetWriteBlock(state, intent);
+            if (block === "write-outcome-unknown") throw Object.assign(new Error(), { code: block });
+            if (acquire) {
+              if (intent !== undefined) { finish(false); return; }
+              read("generationReadOnly:" + binding.activeId, retired => {
+                if (retired) throw Object.assign(new Error("旧保存先は読み取り専用です。新規の空フォルダーに世代を保存してください。"), {code:"local-generation-retired"});
+                read("settings", settings => {
+                  if (settings?.enabled !== true) { finish(false); return; }
+                  store.add({ key: "writeIntent", value: owner });
+                  finish(true);
+                });
+              });
+            } else {
+              if (intent !== owner) { finish(false); return; }
+              if (!completion) {
+                store.delete("writeIntent");
+                finish(true);
+                return;
+              }
+              read(targetKey(binding.activeId), value => {
+                const { pending } = targetExclusions(value);
+                const completedState = withPendingExclusions(completion, pending);
+                put("state", completedState, "localWriteCompletion");
+                store.delete("writeIntent");
+                finish({ state: completedState, pending });
+              });
+            }
+          }));
+        });
+      });
+    }
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, "readwrite");
       const store = transaction.objectStore(storeName);
@@ -336,11 +531,12 @@
   }
 
   const api = {
-    claimWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, true),
-    completeWriteIntent: (db, storeName, owner) => updateWriteIntent(db, storeName, owner, false),
+    targetTransactionsVersion: 1,
+    claimWriteIntent: (db, storeName, owner, binding) => updateWriteIntent(db, storeName, owner, true, binding),
+    completeWriteIntent: (db, storeName, owner, binding, completion) => updateWriteIntent(db, storeName, owner, false, binding, completion),
     appendPendingExclusion: (db, storeName, path, binding) => updatePendingExclusions(db, storeName, { append: [path], binding }),
     removePendingExclusions: (db, storeName, paths, binding) => updatePendingExclusions(db, storeName, { remove: paths, binding }),
-    initializeLocalTarget, selectLocalTarget, getTargetExclusions, readTargetExclusions,
+    initializeLocalTarget, selectLocalTarget, verifyLocalTarget, targetWriteBlock, getTargetExclusions, readTargetExclusions,
     deleteConfig, ensureWorkspaceLayout, getConfig, putConfig, queryPermission, readFile, readJson,
     readText, requestPermission, resolveWorkspaceRoot, scanMarkdownFiles, selectDirectory,
     supportStatus, writeFile, writeJson

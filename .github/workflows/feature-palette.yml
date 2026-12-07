@@ -31,6 +31,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
       - uses: actions/setup-node@v7
         with:
           node-version: 22

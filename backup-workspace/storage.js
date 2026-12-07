@@ -1,0 +1,502 @@
+import {
+  stores,
+  emptyState,
+  limit,
+  safeData,
+  same,
+  validate,
+  coverageOf,
+  encode,
+  decode,
+  sha,
+} from "./archive.js";
+
+const archiveDB = "memo-nexus-isolated-restore-v1";
+const captured = {
+  stores: true,
+  soleClient: true,
+  draftsStable: true,
+  settingsStable: true,
+  externalSettled: true,
+  ownerQuiescent: true,
+  draftAssetsComplete: true,
+};
+function finished(tx) {
+  return new Promise((ok, no) => {
+    tx.oncomplete = ok;
+    tx.onabort = () =>
+      no(tx.error || new Error("トランザクションを中止しました"));
+  });
+}
+function result(request) {
+  return new Promise((ok, no) => {
+    request.onsuccess = () => ok(request.result);
+    request.onerror = () => no(request.error);
+  });
+}
+async function openExisting() {
+  const request = indexedDB.open("memo-nexus");
+  request.onupgradeneeded = () => request.transaction.abort(); // Never create or migrate the normal DB.
+  const db = await result(request);
+  if (
+    db.version !== 8 ||
+    ![...stores, "local-config"].every((n) =>
+      db.objectStoreNames.contains(n),
+    ) ||
+    db.objectStoreNames.length !== stores.length + 1
+  ) {
+    db.close();
+    throw new Error("このDBの保存範囲・形式を確認できません");
+  }
+  db.onversionchange = () => db.close();
+  return db;
+}
+export async function openWorkspace() {
+  const request = indexedDB.open(archiveDB, 1);
+  request.onupgradeneeded = () => {
+    for (const name of ["generations", "checkpoints", "control"])
+      request.result.createObjectStore(name);
+  };
+  const db = await result(request);
+  db.onversionchange = () => db.close();
+  return db;
+}
+async function get(db, name, key) {
+  const tx = db.transaction(name, "readonly"),
+    done = finished(tx);
+  const req = tx.objectStore(name).get(key);
+  await done;
+  return req.result;
+}
+async function add(db, name, key, value) {
+  const tx = db.transaction(name, "readwrite"),
+    done = finished(tx);
+  tx.objectStore(name).add(value, key);
+  await done;
+}
+function readSide(key) {
+  try {
+    return { ok: true, value: localStorage.getItem(key) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+const transferPrefix = "profile-transfer-v1/";
+const requestId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export async function readSource(ownerQuiescent, soleClient, transferRequest = null) {
+  if (transferRequest !== null && !requestId.test(transferRequest))
+    throw new Error("移行先が発行した今回の受付番号を入力してください");
+  return globalThis.MemoNexusSnapshotLock.capture((lock) =>
+    captureSource(ownerQuiescent, soleClient, lock, transferRequest),
+  );
+}
+async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
+  const first = await soleClient(),
+    draft = readSide("memo-nexus-current-draft"),
+    theme = readSide("memo-nexus-theme");
+  const db = await openExisting(),
+    state = emptyState();
+  let externalSettled = false;
+  try {
+    const tx = db.transaction([...stores, "local-config"], "readonly"),
+      done = finished(tx);
+    const config = tx.objectStore("local-config"),
+      intent = config.count("writeIntent"),
+      status = config.get("state");
+    const history = globalThis.MemoNexusNoteTombstone;
+    const ledger = transferRequest && config.get(history.RESTORE_HISTORY_KEY);
+    let generationsSettled = true;
+    const tracker = config.openCursor(
+      IDBKeyRange.bound("portableGeneration:", "portableGeneration:\uffff"),
+    );
+    tracker.onsuccess = () => {
+      const cursor = tracker.result;
+      if (!cursor) return;
+      if (cursor.value?.value?.phase !== "committed")
+        generationsSettled = false;
+      cursor.continue();
+    };
+    let count = 0,
+      size = 0,
+      error;
+    for (const name of stores) {
+      const scan = tx.objectStore(name).openCursor();
+      scan.onsuccess = () => {
+        try {
+          const cursor = scan.result;
+          if (!cursor) return;
+          const row = cursor.value;
+          if (name === "attachments") {
+            if (!(row.blob instanceof Blob))
+              throw new Error("未対応の添付本体です");
+            const { blob, ...meta } = row;
+            size += blob.size + JSON.stringify(meta).length * 2;
+          } else size += JSON.stringify(row).length * 2;
+          if (++count > 20000 || size > limit)
+            throw new Error("件数または64 MiBの取得上限に達しました");
+          state[name].push(row);
+          cursor.continue();
+        } catch (err) {
+          error = err;
+          tx.abort();
+        }
+      };
+    }
+    try {
+      await done;
+    } catch (err) {
+      throw error || err;
+    }
+    const current = status.result?.value;
+    if (ledger) {
+      const witness = ledger.result?.value;
+      const actual = history.deletionEvidence(state["note-tombstones"]);
+      if (!requestId.test(witness?.epoch) || actual === null ||
+          actual !== history.deletionEvidence(witness.tombstones))
+        throw new Error("移行元の削除履歴と照合記録が一致することを確認できません");
+    }
+    externalSettled =
+      !intent.result &&
+      generationsSettled &&
+      (!status.result ||
+        (["unconfigured", "saved", "unsupported"].includes(current?.status) &&
+          !current.pendingChanges));
+  } finally {
+    db.close();
+  }
+  const endDraft = readSide("memo-nexus-current-draft"),
+    endTheme = readSide("memo-nexus-theme");
+  let draftOK = draft.ok && endDraft.ok && draft.value === endDraft.value;
+  if (draft.value !== null) {
+    try {
+      const row = safeData(JSON.parse(draft.value));
+      if (
+        !row?.id ||
+        typeof row.body !== "string" ||
+        typeof row.title !== "string"
+      )
+        throw Error();
+      state.drafts = [row];
+    } catch {
+      draftOK = false;
+    }
+  }
+  const themeOK =
+    theme.ok &&
+    endTheme.ok &&
+    theme.value === endTheme.value &&
+    [null, "light", "dark"].includes(theme.value);
+  state.theme = themeOK ? theme.value : null;
+  const coverage = {
+    stores: true,
+    soleClient: (await soleClient()) && first && lock,
+    draftsStable: draftOK,
+    settingsStable: themeOK,
+    externalSettled,
+    ownerQuiescent,
+  };
+  const generation = (transferRequest ? transferPrefix + transferRequest + "/" : "") + crypto.randomUUID(),
+    file = await encode(state, coverage, generation);
+  const check = await decode(file);
+  if (transferRequest && check.kind !== "complete")
+    throw new Error("移行には静止を確認した完全バックアップが必要です");
+  return { file, kind: check.kind, manifest: check.manifest };
+}
+
+export function isTransfer(manifest) {
+  return manifest.generation.startsWith(transferPrefix);
+}
+
+export async function requireFreshProfile() {
+  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === "memo-nexus"))
+    throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
+}
+
+export async function previewTransfer(db, file, request, digest) {
+  await requireFreshProfile();
+  if (!requestId.test(request) || !/^[0-9a-f]{64}$/.test(digest))
+    throw new Error("今回の受付番号と移行元に表示されたSHA-256が必要です");
+  const incoming = await decode(file);
+  const [prefix, intended, capture, ...extra] = incoming.manifest.generation.split("/");
+  if (incoming.kind !== "complete" || prefix + "/" !== transferPrefix ||
+      intended !== request || !requestId.test(capture) || extra.length || await sha(file) !== digest)
+    throw new Error("今回の受付番号・完全取得・移行元のSHA-256を照合できません");
+  const plan = await preview(db, file, incoming);
+  if (plan.base.id !== null) throw new Error("移行先の隔離領域は既に使用されています");
+  return plan;
+}
+async function materialize(state) {
+  const attachments = [];
+  for (const { blob, ...meta } of state.attachments)
+    attachments.push({
+      ...meta,
+      bytes: await blob.arrayBuffer(),
+      contentType: blob.type,
+    });
+  return { ...state, attachments };
+}
+function hydrate(row) {
+  return {
+    ...row,
+    attachments: row.attachments.map(({ bytes, contentType, ...meta }) => ({
+      ...meta,
+      blob: new Blob([bytes], { type: contentType }),
+    })),
+  };
+}
+export async function currentWorkspace(db) {
+  const tx = db.transaction(["control", "generations"], "readonly"),
+    done = finished(tx);
+  const cursor = tx.objectStore("control").get("active");
+  let record;
+  cursor.onsuccess = () => {
+    if (cursor.result)
+      record = tx.objectStore("generations").get(cursor.result);
+  };
+  await done;
+  if (!cursor.result)
+    return { id: null, state: emptyState(), coverage: { ...captured } };
+  if (!record?.result) throw new Error("隔離世代の実体がありません");
+  const stored = record.result,
+    state = hydrate(stored.data);
+  await verifyGeneration(cursor.result, stored, state);
+  return { id: cursor.result, state, coverage: stored.coverage };
+}
+async function verifyGeneration(id, record, state) {
+  const bytes = await encode(state, record.coverage, id);
+  if ((await sha(bytes)) !== record.digest)
+    throw new Error("復元世代の読戻しが一致しません");
+}
+function unionRows(a, b, key, label) {
+  const out = new Map(a.map((row) => [row[key], row]));
+  for (const row of b) {
+    const current = out.get(row[key]);
+    if (current && !same(row, current))
+      throw new Error(
+        label + "の同一IDに異なる履歴があります。両方の原物を保持してください",
+      );
+    out.set(row[key], row);
+  }
+  return [...out.values()];
+}
+export async function mergeProtected(base, incoming) {
+  const next = emptyState(),
+    held = [];
+  next["note-tombstones"] = unionRows(
+    base["note-tombstones"],
+    incoming["note-tombstones"],
+    "noteId",
+    "完全削除",
+  );
+  const tombstones = new Set(next["note-tombstones"].map((r) => r.noteId));
+  next["note-conflicts"] = unionRows(
+    base["note-conflicts"],
+    incoming["note-conflicts"],
+    "id",
+    "競合原稿",
+  );
+  for (const field of ["collections", "tags"])
+    next[field] = unionRows(base[field], incoming[field], "id", field);
+  // Timestamps from unrelated devices are not proof of ancestry.
+  next.notes = unionRows(
+    base.notes.filter((n) => !tombstones.has(n.id)),
+    incoming.notes.filter((n) => !tombstones.has(n.id)),
+    "id",
+    "メモ本文・revision",
+  );
+  for (const note of [...base.notes, ...incoming.notes].filter((n) =>
+    tombstones.has(n.id),
+  )) {
+    if (
+      !next.drafts.some((d) => same(d, note)) &&
+      !held.some((d) => same(d, note))
+    )
+      held.push(note);
+  }
+  const assets = new Map();
+  for (const row of [...base.attachments, ...incoming.attachments]) {
+    const { blob, ...meta } = row;
+    if (tombstones.has(row.memoId))
+      throw new Error(
+        "削除履歴と添付付き原稿が競合しています。元の添付を保持して停止しました",
+      );
+    if (assets.has(row.id)) {
+      const { blob: existing, ...oldMeta } = assets.get(row.id);
+      if (
+        !same(oldMeta, meta) ||
+        existing.type !== blob.type ||
+        (await sha(existing)) !== (await sha(blob))
+      )
+        throw new Error("添付IDの内容が衝突しています");
+    } else assets.set(row.id, row);
+  }
+  next.attachments = [...assets.values()];
+  const seen = new Set();
+  for (const draft of [...base.drafts, ...incoming.drafts, ...held]) {
+    const key = JSON.stringify(safeData(draft));
+    if (!seen.has(key)) {
+      next.drafts.push(draft);
+      seen.add(key);
+    }
+  }
+  next.theme = incoming.theme ?? base.theme;
+  validate(next);
+  return next;
+}
+function combineCoverage(a, b) {
+  return Object.fromEntries(
+    Object.keys(captured).map((key) => [key, a[key] && b[key]]),
+  );
+}
+export async function preview(db, file, checked) {
+  if (await get(db, "control", "pendingReadback"))
+    throw new Error("SAVE_UNKNOWN: 先の世代を開いて読戻しを完了してください");
+  const incoming = checked ?? (await decode(file)),
+    base = await currentWorkspace(db);
+  const state = await mergeProtected(base.state, incoming.state);
+  const coverage = combineCoverage(base.coverage, incoming.manifest.coverage);
+  return {
+    base,
+    incoming,
+    state,
+    coverage,
+    kind: coverageOf(coverage),
+    checkpoint: null,
+    checkpointDigest: null,
+  };
+}
+export async function checkpoint(db, plan) {
+  const id = crypto.randomUUID(),
+    file = await encode(
+      plan.base.state,
+      plan.base.coverage,
+      plan.base.id || "empty",
+    );
+  const digest = await sha(file);
+  await add(db, "checkpoints", id, await file.arrayBuffer());
+  const readback = new Blob([await get(db, "checkpoints", id)]);
+  if ((await sha(readback)) !== digest)
+    throw new Error("退避物を確認できません");
+  await decode(readback);
+  plan.checkpoint = id;
+  plan.checkpointDigest = digest;
+  return readback;
+}
+export async function commit(db, plan, approved) {
+  if (approved !== true || !plan.checkpoint)
+    throw new Error("退避と承認が必要です");
+  const base = await currentWorkspace(db);
+  if (base.id !== plan.base.id)
+    throw new Error("プレビュー後に復元先が変更されました");
+  const check = await get(db, "checkpoints", plan.checkpoint);
+  if (!check || (await sha(check)) !== plan.checkpointDigest)
+    throw new Error("退避物の照合に失敗しました");
+  const id = crypto.randomUUID();
+  const record = {
+    data: await materialize(plan.state),
+    coverage: plan.coverage,
+    digest: await sha(await encode(plan.state, plan.coverage, id)),
+  };
+  await add(db, "generations", id, record);
+  const staged = await get(db, "generations", id);
+  if (staged?.digest !== record.digest)
+    throw new Error("ステージング結果が一致しません");
+  await verifyGeneration(id, staged, hydrate(staged.data));
+  const tx = db.transaction(["control", "checkpoints"], "readwrite"),
+    done = finished(tx),
+    control = tx.objectStore("control");
+  let changed = false;
+  const saved = tx.objectStore("checkpoints").count(plan.checkpoint),
+    pending = control.get("pendingReadback"),
+    active = control.get("active");
+  active.onsuccess = () => {
+    if (
+      (active.result ?? null) !== base.id ||
+      pending.result ||
+      saved.result !== 1
+    ) {
+      changed = true;
+      tx.abort();
+      return;
+    }
+    control.put(id, "active");
+    control.add(
+      {
+        previous: base.id,
+        checkpoint: plan.checkpoint,
+        id,
+        digest: record.digest,
+      },
+      "receipt:" + id,
+    );
+    control.add(id, "pendingReadback");
+  };
+  try {
+    await done;
+  } catch (err) {
+    if (changed) throw new Error("復元先または退避物が変更されました");
+    throw err;
+  }
+  try {
+    const actual = await inspectAndConfirm(db);
+    if (actual.id !== id) throw new Error();
+    return { id, status: "COMMITTED", checkpoint: plan.checkpoint };
+  } catch {
+    throw new Error(
+      "SAVE_UNKNOWN: 確定後の読戻し結果を確認できません。自動再試行を停止しました",
+    );
+  }
+}
+export async function inspectAndConfirm(db) {
+  const actual = await currentWorkspace(db);
+  if (!actual.id) return actual;
+  const receipt = await get(db, "control", "receipt:" + actual.id);
+  if (
+    !receipt ||
+    (await sha(await encode(actual.state, actual.coverage, actual.id))) !==
+      receipt.digest
+  )
+    throw new Error("SAVE_UNKNOWN: 原受領票と世代の読戻しが一致しません");
+  const tx = db.transaction("control", "readwrite"),
+    done = finished(tx),
+    control = tx.objectStore("control");
+  const pending = control.get("pendingReadback"),
+    active = control.get("active");
+  active.onsuccess = () => {
+    if (
+      active.result !== actual.id ||
+      (pending.result && pending.result !== actual.id)
+    ) {
+      tx.abort();
+      return;
+    }
+    if (pending.result === actual.id) {
+      control.delete("pendingReadback");
+      control.put(
+        { status: "COMMITTED", digest: receipt.digest },
+        "verified:" + actual.id,
+      );
+    }
+  };
+  await done;
+  return actual;
+}
+export async function exportActive(db) {
+  const active = await currentWorkspace(db);
+  if (!active.id) throw new Error("隔離復元領域は空です");
+  return encode(active.state, active.coverage, active.id);
+}
+export async function readCheckpoint(db, id) {
+  const bytes = await get(db, "checkpoints", id);
+  if (!bytes) throw new Error("退避物がありません");
+  const file = new Blob([bytes]);
+  await decode(file);
+  return file;
+}
+export async function checkpointIds(db) {
+  const tx = db.transaction("checkpoints", "readonly"),
+    done = finished(tx);
+  const read = tx.objectStore("checkpoints").getAllKeys();
+  await done;
+  return read.result;
+}
