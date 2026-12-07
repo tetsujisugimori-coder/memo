@@ -1,12 +1,26 @@
-import { decode, same, sha } from "../backup-workspace/archive.js";
+import { decode, safeData, same, sha } from "../backup-workspace/archive.js";
 import { checkTransition, createIdentity, createPacket, inspectPacket, PacketError, packetLimit, readPolicy } from "./protocol.js";
 
 const database = "memo-nexus-isolated-sync-v1";
 const names = ["control", "events", "sequences", "quarantine"];
+const binaryType = { type: "application/octet-stream" };
 const load = (request) => new Promise((resolve, reject) => {
   request.onsuccess = () => resolve(request.result);
   request.onerror = () => reject(request.error);
 });
+
+function storedFile(record) {
+  if (record?.bytes instanceof ArrayBuffer) return new Blob([record.bytes], binaryType);
+  // Early isolated candidates stored Blobs. Read them using the same signature checks.
+  return record?.file instanceof Blob ? record.file : null;
+}
+
+async function readBytes(file) {
+  if (!(file instanceof Blob) || file.size > packetLimit) throw new PacketError("invalid-size");
+  const bytes = await file.arrayBuffer();
+  if (bytes.byteLength !== file.size) throw new PacketError("input-length-mismatch");
+  return bytes;
+}
 
 async function transaction(db, stores, mode, run) {
   const tx = mode === "readwrite"
@@ -99,8 +113,9 @@ async function verifiedActive({ meta, active, activeIndex }, policy) {
     if (meta.generation !== 0 || Object.keys(meta.positions).length) throw new PacketError("ledger-missing");
     return null;
   }
-  if (!active?.file) throw new PacketError("ledger-missing");
-  const packet = await inspectPacket(policy, active.file).catch(() => { throw new PacketError("committed-external-change"); });
+  const file = storedFile(active);
+  if (!file) throw new PacketError("ledger-missing");
+  const packet = await inspectPacket(policy, file).catch(() => { throw new PacketError("committed-external-change"); });
   const { event } = packet;
   if (packet.id !== meta.head || event.generation !== meta.generation ||
       activeIndex !== meta.head || event.device !== meta.headDevice || event.sequence !== meta.headSequence ||
@@ -116,7 +131,7 @@ export async function currentSync(db) {
   const { meta, active } = controls;
   const policy = await readPolicy(meta.policy);
   const packet = await verifiedActive(controls, policy);
-  return { meta, packet, file: active?.file ?? null };
+  return { meta, packet, file: storedFile(active) };
 }
 
 function follows(event, generation, positions) {
@@ -153,8 +168,9 @@ function delivery(policy, incoming, { meta, seen }, otherParent, allowGenesis) {
 }
 
 async function verifyIndexed(policy, record, id) {
-  if (!record?.file) throw new PacketError("ledger-mismatch");
-  const packet = await inspectPacket(policy, record.file).catch(() => { throw new PacketError("ledger-mismatch"); });
+  const file = storedFile(record);
+  if (!file) throw new PacketError("ledger-mismatch");
+  const packet = await inspectPacket(policy, file).catch(() => { throw new PacketError("ledger-mismatch"); });
   if (packet.id !== id) throw new PacketError("ledger-mismatch");
   return packet.event;
 }
@@ -194,26 +210,29 @@ async function evaluate(db, file, allowGenesis) {
 }
 
 export async function previewPacket(db, file) {
-  const result = await evaluate(db, file, false);
+  const bytes = await readBytes(file);
+  const result = await evaluate(db, new Blob([bytes], binaryType), false);
   return {
     head: result.meta.head, status: result.status, id: result.incoming?.id,
     parent: result.incoming?.event.parent, generation: result.incoming?.event.generation,
-    counts: result.incoming?.snapshot.manifest.counts,
+    counts: result.incoming?.snapshot.manifest.counts, wire: await sha(bytes),
   };
 }
 
-async function applyPacket(db, file, { allowGenesis = false, expectedHead } = {}) {
-  if (!(file instanceof Blob) || file.size > packetLimit) throw new PacketError("invalid-size");
-  const { incoming, meta, status } = await evaluate(db, file, allowGenesis);
+async function applyPacket(db, file, { allowGenesis = false, expectedHead, expectedWire } = {}) {
+  const bytes = await readBytes(file);
+  const previewHash = expectedWire === undefined ? null : await sha(bytes);
+  if (previewHash !== null && previewHash !== expectedWire) throw new PacketError("preview-input-changed");
+  const { incoming, meta, status } = await evaluate(db, new Blob([bytes], binaryType), allowGenesis);
   if (expectedHead !== undefined && meta.head !== expectedHead) throw new PacketError("read-head-changed");
-  const wire = status === "ready" || status === "duplicate" ? null : await sha(file);
+  const wire = status === "ready" || status === "duplicate" ? null : previewHash ?? await sha(bytes);
   return transaction(db, names, "readwrite", async (tx) => {
     const control = tx.objectStore("control");
     const live = await load(control.get("state"));
     if (live.version !== meta.version) throw new PacketError("read-head-changed");
     if (status === "duplicate") return { status, id: incoming.id };
     if (status !== "ready") {
-      tx.objectStore("quarantine").put({ status, file }, wire);
+      tx.objectStore("quarantine").put({ status, bytes }, wire);
       if (!meta.hold && ["fork", "device-sequence-collision"].includes(status)) {
         control.put({ ...meta, version: meta.version + 1, hold: true }, "state");
       }
@@ -222,7 +241,7 @@ async function applyPacket(db, file, { allowGenesis = false, expectedHead } = {}
     const { event, id } = incoming;
     const positions = { ...meta.positions, [event.device]: event.sequence };
     const receipts = { ...meta.receipts, [event.device]: positions };
-    tx.objectStore("events").add({ file }, id);
+    tx.objectStore("events").add({ bytes }, id);
     tx.objectStore("sequences").add(id, [event.device, event.sequence]);
     control.put({ ...meta, version: meta.version + 1, genesis: meta.genesis ?? id,
       head: id, headDevice: event.device, headSequence: event.sequence,
@@ -231,15 +250,16 @@ async function applyPacket(db, file, { allowGenesis = false, expectedHead } = {}
   });
 }
 
-export function receivePacket(db, file, expectedHead) {
-  return applyPacket(db, file, { expectedHead });
+export function receivePacket(db, file, expectedHead, expectedWire) {
+  return applyPacket(db, file, { expectedHead, expectedWire });
 }
 
 export async function startSync(db, file, expectedSha) {
   const { meta } = await currentSync(db);
   if (meta.head || meta.genesis) throw new PacketError("genesis-already-pinned");
-  if (!(file instanceof Blob) || file.size > packetLimit || await sha(file) !== expectedSha) throw new PacketError("backup-fingerprint");
-  const source = await decode(file);
+  const bytes = await readBytes(file);
+  if (await sha(bytes) !== expectedSha) throw new PacketError("backup-fingerprint");
+  const source = await decode(new Blob([bytes], binaryType));
   if (source.kind !== "complete") throw new PacketError("partial-snapshot");
   const policy = await readPolicy(meta.policy);
   const packet = await createPacket(policy, await localIdentity(db), null, source.state, source.manifest.coverage);
@@ -251,7 +271,8 @@ export async function publishChange(db, expectedHead, mutate) {
   if (!packet || meta.head !== expectedHead) throw new PacketError("read-head-changed");
   if (meta.hold) throw new PacketError("held");
   const { snapshot } = packet;
-  const next = structuredClone(snapshot.state);
+  const { attachments, ...data } = snapshot.state;
+  const next = { ...safeData(data), attachments: attachments.map(({ blob, ...fields }) => ({ ...safeData(fields), blob })) };
   await mutate(next);
   checkTransition(snapshot.state, next);
   const policy = await readPolicy(meta.policy);
@@ -264,8 +285,12 @@ export async function publishChange(db, expectedHead, mutate) {
   }
 }
 
-export function readHeldPacket(db, id) {
-  return transaction(db, ["quarantine"], "readonly", (tx) => load(tx.objectStore("quarantine").get(id)));
+export async function readHeldPacket(db, id) {
+  const record = await transaction(db, ["quarantine"], "readonly", (tx) => load(tx.objectStore("quarantine").get(id)));
+  const file = storedFile(record);
+  if (!file) return null;
+  if (await sha(file) !== id) throw new PacketError("quarantine-external-change");
+  return { file, status: record.status };
 }
 
 export async function readCommittedPacket(db, id) {
@@ -278,7 +303,7 @@ export async function readCommittedPacket(db, id) {
   const indexed = await transaction(db, ["sequences"], "readonly", (tx) =>
     load(tx.objectStore("sequences").get([event.device, event.sequence])));
   if (indexed !== id || (meta.positions[event.device] ?? 0) < event.sequence) throw new PacketError("ledger-mismatch");
-  return { file: record.file, parent: event.parent, generation: event.generation };
+  return { file: storedFile(record), parent: event.parent, generation: event.generation };
 }
 
 export async function repairActive(db, file, expectedHead) {
@@ -287,12 +312,13 @@ export async function repairActive(db, file, expectedHead) {
   const { meta } = controls;
   if (!meta.head || meta.head !== expectedHead) throw new PacketError("read-head-changed");
   const policy = await readPolicy(meta.policy);
-  await verifiedActive({ ...controls, active: { file } }, policy);
+  const bytes = await readBytes(file);
+  await verifiedActive({ ...controls, active: { bytes } }, policy);
   return transaction(db, ["control", "events"], "readwrite", async (tx) => {
     const control = tx.objectStore("control");
     const live = await load(control.get("state"));
     if (live.version !== meta.version) throw new PacketError("read-head-changed");
-    tx.objectStore("events").put({ file }, meta.head);
+    tx.objectStore("events").put({ bytes }, meta.head);
     control.put({ ...meta, version: meta.version + 1 }, "state");
     return { status: "repaired", id: meta.head };
   });

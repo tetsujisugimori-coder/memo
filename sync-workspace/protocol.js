@@ -86,7 +86,7 @@ export async function createPacket(policy, identity, cursor, state, coverage) {
   const header = json({ ...event, signature });
   const length = new ArrayBuffer(4);
   new DataView(length).setUint32(0, header.length, true);
-  return new Blob([bytes(format), length, header, bundle]);
+  return new Blob([bytes(format), length, header, bundle], { type: "application/octet-stream" });
 }
 
 export async function inspectPacket(policy, file) {

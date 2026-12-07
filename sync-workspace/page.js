@@ -105,14 +105,14 @@ bind("preview", async () => {
   const selected = file("incoming");
   const info = await previewPacket(db, selected);
   if (selected !== file("incoming")) return;
-  draft = { selected, head: info.head };
+  draft = { selected, head: info.head, wire: info.wire };
   $("preview-value").textContent = JSON.stringify(info, null, 2);
   status("受信候補を検証しました。");
 });
 bind("receive", async () => {
-  const { selected, head } = draft;
+  const { selected, head, wire } = draft;
   draft = null;
-  const result = await receivePacket(db, selected, head);
+  const result = await receivePacket(db, selected, head, wire);
   await refresh();
   report(result);
 });

@@ -170,10 +170,16 @@ async function main() {
   observed("actual v7 exported payloads rejected without rollback", { attempts: deniedLegacy.length });
 
   const secondReceipt = await mutate(a, "new");
-  assert.equal(secondReceipt.status, "committed");
+  assert.equal(secondReceipt.status, "committed", JSON.stringify(secondReceipt));
   const second = await exportHead(a);
   assert.equal((await mutate(a, "east")).status, "committed");
   const third = await exportHead(a);
+  const replaced = await evaluate(b, async ({ store, db, blob, shown, selected }) => {
+    const info = await store.previewPacket(db, blob(shown));
+    return store.receivePacket(db, blob(selected), info.head, info.wire);
+  }, { shown: third, selected: second });
+  assert.equal(replaced.error, "preview-input-changed");
+  observed("selected packet cannot be replaced between preview and confirmation");
   assert.equal((await receive(b, third)).status, "generation-gap");
   assert.deepEqual(await read(b), before);
   await a.locator("#history-id").fill(secondReceipt.id);
@@ -189,15 +195,19 @@ async function main() {
 
   assert.equal((await mutate(b, "west")).status, "committed");
   const fourth = await exportHead(b);
+  const beforeDisconnect = await read(a);
   await ctxA.setOffline(true);
   assert.equal(await a.evaluate(() => navigator.onLine), false);
+  await ctxA.setOffline(false);
+  assert.deepEqual(await read(a), beforeDisconnect);
+  observed("simulated network disconnection leaves the prior committed head after reconnect");
   const partial = Buffer.from(fourth, "base64").subarray(0, -32);
-  assert.equal((await receive(a, partial.toString("base64"))).status, "payload-mismatch");
+  const partialResult = await receive(a, partial.toString("base64"));
+  assert.equal(partialResult.status, "payload-mismatch", JSON.stringify(partialResult));
   assert.equal((await read(a)).body, "east");
   const substituted = Buffer.from(fourth, "base64");
   substituted[substituted.length - 1] ^= 1;
   assert.equal((await receive(a, substituted.toString("base64"))).status, "payload-mismatch");
-  await ctxA.setOffline(false);
   assert.equal((await receive(a, fourth)).status, "committed");
   assert.equal((await read(a)).body, "west");
   observed("B-to-A delivery with older edit clock; truncated and altered bytes blocked", { damaged: 2 });
