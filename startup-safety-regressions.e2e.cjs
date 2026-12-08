@@ -119,6 +119,25 @@ async function observeOrphanRestore(page) {
   });
 }
 
+async function verifyReferenceReadback(trace, target, read) {
+  if (!trace) return read();
+  trace(target + "-readback-start");
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(target + " readback exceeded " + referenceTimeoutMs + " ms")), referenceTimeoutMs);
+    });
+    const result = await Promise.race([read(), deadline]);
+    trace(target + "-readback-done");
+    return result;
+  } catch (error) {
+    trace(target + "-readback-failed", { message: error.message });
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function upload(restore, stores, name = "synthetic.json") {
   await restore.locator("#emergencyFile").setInputFiles(file(name, stores));
   await restore.getByText("形式検証OK").waitFor();
@@ -249,18 +268,20 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
       }
       const message = await status.textContent();
       trace?.("terminal-status", { message });
+      const noteExists = () => verifyReferenceReadback(trace, "notes", () => exists(app, id));
+      const orphanExists = () => verifyReferenceReadback(trace, "attachments", () => attachmentExists(app, "orphan"));
       if (observeOrphanWrite) assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
       if (index === 3 && browserName === "webkit" && baseline && /復元トランザクションが失敗/.test(message)) {
-        assert.equal(await exists(app, id), false);
-        assert.equal(await attachmentExists(app, "orphan"), false);
+        assert.equal(await noteExists(), false);
+        assert.equal(await orphanExists(), false);
         console.log("WebKit baseline rolled back the orphan attachment case; both IDs were absent");
         return;
       }
       assert.match(message, baseline ? /復元完了/ : /復元失敗/);
-      assert.equal(await exists(app, id), baseline);
+      assert.equal(await noteExists(), baseline);
       if (index === 3) {
         if (!baseline) assert.match(message, /添付の所有メモが見つかりません/);
-        assert.equal(await attachmentExists(app, "orphan"), baseline);
+        assert.equal(await orphanExists(), baseline);
       }
     });
   }
