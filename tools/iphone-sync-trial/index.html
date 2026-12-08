@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memo-Nexus iPhone 隔離試験</title>
+  <link rel="stylesheet" href="/backup-workspace/page.css">
+  <script type="module" src="/trial-recorder.js"></script>
+</head>
+<body>
+<main>
+  <h1>Memo-Nexus iPhone 隔離試験</h1>
+  <p>この専用URLで合成ファイルだけを使います。「停止」や件数の相違が出たときは確定を押さず、結果JSONと選んだ合成ファイルを残してください。</p>
+  <p id="trial-version">固定版を確認中</p>
+  <section>
+    <h2>試験を始める</h2>
+    <ol>
+      <li>下の合成バックアップと、旧形式の合成ZIPを「ファイル」に保存します。</li>
+      <li>「同期試験」で端末の公開情報を表示し、担当者に渡します。担当者から受け取った集合設定、照合済みSHA-256、初回世代IDを入力します。</li>
+      <li>受け取った同期ファイルを選び「検証して件数を確認」を押します。初回は659メモ・77添付・32コレクション・11タグ・完全削除1件を確認してから確定します。</li>
+      <li>「復元試験」では合成バックアップを選び、退避・承認・読戻しを行います。旧ZIPでは「Selected」を選び、原稿を新IDで救済します。</li>
+      <li>終了時、または異常時に下の「結果JSONを保存」を押します。再開前に「確定済み世代を読み直す」で先端を確認してください。</li>
+    </ol>
+    <p><a href="/fixtures/trial.mnbackup" download>合成バックアップ</a> · <a href="/fixtures/old-portable.zip" download>旧形式の合成ZIP</a></p>
+    <pre id="trial-fixture"></pre>
+    <p><a href="/sync-workspace/index.html">同期試験</a> · <a href="/backup-workspace/index.html">復元試験</a></p>
+  </section>
+  <section>
+    <h2>実機の確認票</h2>
+    <p>各操作の後に観測結果を選びます。未実施は「未実施」のままにしてください。容量不足は専用枠が用意された場合に実施します。</p>
+    <div id="trial-checklist"></div>
+    <button id="trial-export" type="button" disabled>結果JSONを保存</button>
+    <p id="trial-storage" role="status"></p>
+  </section>
+</main>
+</body>
+</html>

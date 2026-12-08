@@ -1,0 +1,99 @@
+name: Isolated sync and restore history
+
+on:
+  pull_request:
+    branches: [main, recovery/p-ab-20261206]
+    paths:
+      - sync-workspace/**
+      - backup-workspace/**
+      - sync-workspace.e2e.cjs
+      - restore-history.e2e.cjs
+      - shared-folder-conflict.e2e.cjs
+      - scripts/build-sync-fixture.cjs
+      - attachment-utils.js
+      - backup-bundle-utils.js
+      - note-conflict-store.js
+      - package.json
+      - package-lock.json
+      - .github/actions/checkout-identity/**
+      - .github/workflows/isolated-sync.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sync-and-history:
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --user 1001 --ipc=host
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    env:
+      MEMO_TRIAL_BROWSER: ${{ matrix.browser }}
+      MEMO_BU_BROWSER: chromium
+      MEMO_BW_EVIDENCE: e2e-artifacts/isolated-sync/packets
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Generate the synthetic bundle and legacy v7 output
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=e2e-artifacts/isolated-sync
+          mkdir -p "$out/packets" "$RUNNER_TEMP/memo-sync-legacy"
+          node scripts/build-sync-fixture.cjs "$out/fixture"
+          node shared-folder-conflict.e2e.cjs "$RUNNER_TEMP/memo-sync-legacy" 2>&1 | tee "$out/legacy.log"
+          legacy=( "$RUNNER_TEMP"/memo-sync-legacy/bu-*/v7-output.json )
+          test "${#legacy[@]}" -eq 1
+          cp "${legacy[0]}" "$out/legacy-v7-output.json"
+      - name: Verify isolated sync and its negative controls
+        shell: bash
+        run: |
+          set -o pipefail
+          out=e2e-artifacts/isolated-sync
+          node sync-workspace.e2e.cjs "$MEMO_TRIAL_BROWSER" "$out/fixture/trial.mnbackup" "$out/legacy-v7-output.json" 2>&1 | tee "$out/sync.jsonl"
+      - name: Verify restore history and selected rescue
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          out=e2e-artifacts/isolated-sync
+          mkdir -p "$out"
+          node restore-history.e2e.cjs "$MEMO_TRIAL_BROWSER" 2>&1 | tee "$out/restore-history.log"
+      - name: Record evidence inventory
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=e2e-artifacts/isolated-sync
+          mkdir -p "$root"
+          {
+            echo "checkout_head=$(git rev-parse HEAD)"
+            echo "checkout_tree=$(git rev-parse 'HEAD^{tree}')"
+            echo "workflow_revision=$GITHUB_WORKFLOW_SHA"
+            echo "workflow_ref=$GITHUB_WORKFLOW_REF"
+            echo "browser=$MEMO_TRIAL_BROWSER"
+            echo "producer_state=${{ job.status }}"
+          } > "$root/identity.txt"
+          (cd "$root"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum) > "$root/SHA256SUMS"
+          du -sb "$root"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: isolated-sync-${{ matrix.browser }}
+          path: e2e-artifacts/isolated-sync
+          if-no-files-found: error
+          retention-days: 7

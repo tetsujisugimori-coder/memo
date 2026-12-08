@@ -1,4 +1,5 @@
 "use strict";
+const { assertBackupBlocked, restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises"), path = require("node:path"), os = require("node:os");
 const { execFileSync } = require("node:child_process");
@@ -196,13 +197,13 @@ async function regressions(browser, name, origin) {
         : route.fulfill({ status: 200, contentType: route.request().resourceType() === "stylesheet" ? "text/css" : "application/javascript", body: "" }));
       const restored = await restoredContext.newPage(); restored.setDefaultTimeout(10000); result.logs.push(observe(restored));
       await openApp(restored, `${origin}/index.html`);
-      await restored.locator("#importMarkdownZipInput").setInputFiles({ name: "isolated429.zip", mimeType: "application/zip", buffer: zip });
-      await restored.locator("#confirmBackupPreviewBtn").click();
-      await restored.locator("#confirmBackupPreviewBtn").waitFor({ state: "hidden" });
-      const imported = await snapshot(restored);
-      assert.equal(imported.stores.notes.find((row) => row.id === "isolated-legacy-429").body, "sequential-three");
-      result.checks.push({ name: "existing-zip-restored-through-real-preview-confirmation", status: "PASS", snapshot: imported });
+      await assertBackupBlocked(restored, zip, "isolated-legacy-429");
+      result.checks.push({ name: "cross-profile-zip-blocked-and-unchanged", status: "PASS" });
     } finally { await restoredContext.close(); }
+    await restoreIssuedBackup(first, zip, "isolated-legacy-429");
+    const imported = await snapshot(first);
+    assert.equal(imported.stores.notes.find(row => row.id === "isolated-legacy-429").body, "sequential-three");
+    result.checks.push({ name: "existing-zip-restored-through-real-preview-confirmation", status: "PASS", snapshot: imported });
     await first.locator("#newBtn").click();
     await first.waitForFunction(() => currentId !== "isolated-legacy-429");
     const secondId = await first.evaluate(() => currentId);

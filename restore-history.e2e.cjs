@@ -79,15 +79,21 @@ async function run() {
       await rescue.reload();
       await rescue.locator("#inspect").click();
       await rescue.waitForFunction(() => !document.querySelector("#export").disabled);
-      const found = await rescue.evaluate(async ({expectedBody,sourceId}) => {
+      const sourceHash = createHash("sha256").update(bytes).digest("hex");
+      const found = await rescue.evaluate(async ({expectedBody,sourceId,sourceHash}) => {
         const s = await import("./storage.js"), d = await s.openWorkspace();
         try {
           const {state} = await s.inspectAndConfirm(d);
           return {newIds:state.notes.filter(n=>n.body===expectedBody && n.id!==sourceId).map(n=>n.id),
-            oldPresent:state.notes.some(n=>n.id===sourceId), total:state.notes.length};
+            oldPresent:state.notes.some(n=>n.id===sourceId), total:state.notes.length,
+            provenance:state.notes.filter(n=>n.rescueOrigin?.noteId===sourceId &&
+              n.rescueOrigin.sha256===sourceHash && n.body===expectedBody && n.id!==sourceId)
+              .map(n=>n.rescueOrigin.format)};
         } finally {d.close();}
-      },{expectedBody,sourceId});
+      },{expectedBody,sourceId,sourceHash});
       check("only selected note under fresh ID after reload " + name, !found.oldPresent && found.total===found.newIds.length && found.total>0);
+      check("source identity and SHA-256 retained " + name, found.provenance.length===1 &&
+        found.provenance[0]===(name.endsWith(".zip") ? "portable-zip" : "mnbackup-v1"));
     }
     await rescueFile(data, "old.zip", originals ? "BK fixture":"Selected", chosenId);
     if (originals) {

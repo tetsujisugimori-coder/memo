@@ -1,4 +1,5 @@
 "use strict";
+const { restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),http=require('node:http'),os=require('node:os');
 const {spawnSync}=require('node:child_process');
@@ -52,11 +53,8 @@ async function ready(page){await page.evaluate(async()=>{await attachmentRenderP
         const downloadPromise=page.waitForEvent('download');await page.locator('#backupBtn').click();const archive=await downloadPromise;assert.equal(await archive.failure(),null);await archive.saveAs(path.join(out,sampleId+'.zip'));
         result.archive=sampleId+'.zip';
         if(sampleId!=='R01'){
-          const noteId=await page.evaluate(()=>currentId);await context.close();profiles.push(fs.mkdtempSync(path.join(os.tmpdir(),'memo-report-fixed-')));
-          context=await openContext();page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
-          await page.goto(`http://127.0.0.1:${server.address().port}`);await page.locator('#appStartupGuard').waitFor({state:'hidden'});
-          await page.locator('#importMarkdownZipInput').setInputFiles(path.join(out,sampleId+'.zip'));
-          await page.locator('#backupPreviewDialog').waitFor({state:'visible'});await page.locator('#confirmBackupPreviewBtn').click();await page.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await page.locator('#cancelBackupPreviewBtn').click();await page.evaluate(id=>openNote(id),noteId);await idle(page);
+          const noteId=await page.evaluate(()=>currentId);
+          await restoreIssuedBackup(page,fs.readFileSync(path.join(out,sampleId+'.zip')),noteId);
           const loaded = await snapshot(page);
           assert.equal(loaded.attachments.length, before.attachments.length);
           for (const original of before.attachments) {

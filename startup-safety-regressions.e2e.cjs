@@ -13,6 +13,7 @@ const root = path.resolve(baselinePath || __dirname);
 const browserName = process.env.MEMO_PR461_BROWSER || "chromium";
 const browserType = browserName === "webkit" ? webkit : chromium;
 const mode = baseline ? "baseline defect control" : "revised behavior";
+const referenceTimeoutMs = 20000;
 const watchdog = setTimeout(() => {
   console.error("Synthetic browser suite exceeded 180 seconds:", browserName, mode);
   process.exit(1);
@@ -57,13 +58,84 @@ async function appPage(context) {
   return page;
 }
 
-async function fixture(t) {
+async function fixture(t, trace) {
+  trace?.("context-open");
   const context = await browser.newContext();
   t.after(() => context.close());
+  if (trace) {
+    context.setDefaultTimeout(referenceTimeoutMs);
+    context.setDefaultNavigationTimeout(referenceTimeoutMs);
+    context.on("page", page => {
+      page.on("pageerror", error => trace("page-error", { name: error.name }));
+    });
+  }
+  trace?.("app-open");
   const app = await appPage(context);
+  trace?.("app-ready");
   const restore = await context.newPage();
+  restore.on("console", message => {
+    if (message.text().startsWith("startup-safety-idb:")) trace?.(message.text());
+  });
+  trace?.("restore-open");
   await restore.goto(origin + "/emergency-restore.html");
+  trace?.("restore-ready");
   return { app, restore, context };
+}
+
+async function observeOrphanRestore(page) {
+  await page.evaluate(() => {
+    const observe = (label, target, events) => {
+      for (const type of events) {
+        target.addEventListener(type, () => {
+          const errorName = type === "error" && "error" in target ? target.error?.name : null;
+          console.log(["startup-safety-idb", label, type, errorName].filter(Boolean).join(":"));
+        }, { once: true });
+      }
+    };
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = transaction.apply(this, args);
+      if (tx.mode === "readwrite" && tx.objectStoreNames.contains("attachments")) {
+        console.log("startup-safety-idb:attachments:transaction-open");
+        observe("transaction", tx, ["complete", "abort", "error"]);
+      }
+      return tx;
+    };
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (record, ...args) {
+      if (this.name !== "attachments" || record?.id !== "orphan") {
+        return add.call(this, record, ...args);
+      }
+      console.log("startup-safety-idb:orphan:add-called");
+      try {
+        const request = add.call(this, record, ...args);
+        observe("orphan", request, ["success", "error"]);
+        return request;
+      } catch (error) {
+        console.log("startup-safety-idb:orphan:add-threw:" + error.name);
+        throw error;
+      }
+    };
+  });
+}
+
+async function verifyReferenceReadback(trace, target, read) {
+  if (!trace) return read();
+  trace(target + "-readback-start");
+  let timer;
+  try {
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(target + " readback exceeded " + referenceTimeoutMs + " ms")), referenceTimeoutMs);
+    });
+    const result = await Promise.race([read(), deadline]);
+    trace(target + "-readback-done");
+    return result;
+  } catch (error) {
+    trace(target + "-readback-failed", { message: error.message });
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function upload(restore, stores, name = "synthetic.json") {
@@ -165,7 +237,11 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
   ];
   for (const [index, bad] of badReferences.entries()) {
     await t.test("reference control " + index, async subtest => {
-      const { app, restore } = await fixture(subtest);
+      const trace = index === 3 && browserName === "webkit"
+        ? (stage, detail) => console.log("startup-safety-reference", JSON.stringify({ control: index, mode, stage, ...detail }))
+        : undefined;
+      const { app, restore } = await fixture(subtest, trace);
+      if (trace) await observeOrphanRestore(restore);
       const id = "control-" + index;
       const observeOrphanWrite = index === 3 && browserName !== "webkit";
       if (observeOrphanWrite) {
@@ -177,22 +253,35 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
           };
         });
       }
+      trace?.("upload-start");
       await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json");
+      trace?.("restore-clicked");
       const status = restore.locator("#restoreStatus");
-      await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
+      try {
+        await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
+      } catch (error) {
+        if (trace) {
+          const text = await status.textContent({ timeout: 1000 }).catch(() => "<unavailable>");
+          trace("terminal-status-unobserved", { text });
+        }
+        throw error;
+      }
       const message = await status.textContent();
+      trace?.("terminal-status", { message });
+      const noteExists = () => verifyReferenceReadback(trace, "notes", () => exists(app, id));
+      const orphanExists = () => verifyReferenceReadback(trace, "attachments", () => attachmentExists(app, "orphan"));
       if (observeOrphanWrite) assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
       if (index === 3 && browserName === "webkit" && baseline && /復元トランザクションが失敗/.test(message)) {
-        assert.equal(await exists(app, id), false);
-        assert.equal(await attachmentExists(app, "orphan"), false);
-        console.log("WebKit baseline rolled back the orphan attachment case; the add call was not instrumented");
+        assert.equal(await noteExists(), false);
+        assert.equal(await orphanExists(), false);
+        console.log("WebKit baseline rolled back the orphan attachment case; both IDs were absent");
         return;
       }
       assert.match(message, baseline ? /復元完了/ : /復元失敗/);
-      assert.equal(await exists(app, id), baseline);
+      assert.equal(await noteExists(), baseline);
       if (index === 3) {
         if (!baseline) assert.match(message, /添付の所有メモが見つかりません/);
-        assert.equal(await attachmentExists(app, "orphan"), baseline);
+        assert.equal(await orphanExists(), baseline);
       }
     });
   }
