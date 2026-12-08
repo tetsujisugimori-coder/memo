@@ -328,6 +328,8 @@ async function duplicateReferences(page, baseline) {
     const markdownZip = Buffer.from(await page.evaluate(async () =>
       Array.from(new Uint8Array(await (await makeZip((await buildSingleNoteExportBundle(currentNote())).files)).arrayBuffer()))));
     const backupZip = await issueBackup(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForFunction(() => layoutMode === "wide");
     for (const [name, buffer] of [["markdown", markdownZip], ["backup", backupZip]]) {
       const restored = name === "backup" ? page : await open();
       if (name === "backup") await restoreIssuedBackup(restored, buffer, noteId);
@@ -344,8 +346,6 @@ async function duplicateReferences(page, baseline) {
       assert.deepEqual((await saved(restored)).timelines, exportState.timelines);
       if (restored !== page) await restored.close();
     }
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await page.waitForFunction(() => layoutMode === "wide");
     await page.locator(".timeline-edit").first().click();
     await (await itemEditor(page, 2)).getByRole("button", { name: "項目を削除", exact: true }).click();
     await page.locator("#timelineForm").getByRole("button", { name: "Timelineを保存", exact: true }).click();
