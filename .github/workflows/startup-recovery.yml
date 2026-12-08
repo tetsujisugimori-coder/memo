@@ -1,7 +1,7 @@
 name: Startup recovery fault controls
 on:
   pull_request:
-    branches: [main]
+    branches: [main, recovery/p-ab-20261206]
     paths:
       - app.js
       - index.html
@@ -13,6 +13,8 @@ on:
       - emergency-restore.html
       - emergency-restore-ui.js
       - backup-workspace/**
+      - sync-workspace/**
+      - sync-workspace.e2e.cjs
       - backup-workspace.e2e.cjs
       - local-generation.js
       - local-generation.e2e.cjs
@@ -34,6 +36,9 @@ permissions:
 jobs:
   synthetic-recovery:
     runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --user 1001 --ipc=host
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -47,7 +52,6 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npx playwright install --with-deps chromium webkit
       - name: Synthetic stalled permission, baseline contrast, and readonly export
         run: npm run test:e2e:startup-recovery
       - name: ZIP and legacy backup recovery (Chromium)

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Memo Nexus 隔離同期</title>
+  <link rel="stylesheet" href="../backup-workspace/page.css">
+  <script defer src="../markdown-fence-utils.js"></script>
+  <script defer src="../export-utils.js"></script>
+  <script defer src="../figure-metadata-utils.js"></script>
+  <script defer src="../attachment-utils.js"></script>
+  <script defer src="../backup-bundle-utils.js"></script>
+  <script defer src="../note-conflict-store.js"></script>
+  <script type="module" src="page.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Memo Nexus 隔離同期</h1>
+    <p>専用プロファイルと隔離URLで開いてください。ファイルは手動で受け渡します。</p>
+    <p id="status" role="status" aria-live="polite">準備中</p>
+    <section>
+      <h2>参加設定</h2>
+      <button id="identity">端末の公開情報を表示</button>
+      <pre id="identity-value"></pre>
+      <label for="members">参加端末の公開情報（1行に1端末）</label>
+      <textarea id="members" rows="3" spellcheck="false"></textarea>
+      <button id="make-policy">作成端末として設定案を作る</button>
+      <label for="policy">集合設定JSON</label>
+      <textarea id="policy" rows="4" spellcheck="false"></textarea>
+      <label for="policy-sha">所有者と別経路で照合した集合設定のSHA-256</label>
+      <input id="policy-sha" spellcheck="false" autocomplete="off">
+      <label for="genesis">初回世代ID（参加端末で必須）</label>
+      <input id="genesis" spellcheck="false" autocomplete="off">
+      <button id="configure">参加設定を固定</button>
+    </section>
+    <section>
+      <h2>初回世代を作成</h2>
+      <label for="initial">形式1の完全バックアップ</label>
+      <input type="file" id="initial" accept=".mnbackup">
+      <label for="initial-sha">取得元で確認したバックアップのSHA-256</label>
+      <input id="initial-sha" spellcheck="false" autocomplete="off">
+      <button id="start">隔離領域で初回確定</button>
+    </section>
+    <section>
+      <h2>受信</h2>
+      <label for="incoming">同期ファイル</label>
+      <input type="file" id="incoming">
+      <button id="preview">検証して件数を確認</button>
+      <pre id="preview-value"></pre>
+      <button id="receive" disabled>確定または隔離</button>
+    </section>
+    <section>
+      <h2>確定済み世代</h2>
+      <button id="refresh">確定済み世代を読み直す</button>
+      <pre id="active"></pre>
+      <label for="notes">メモを選ぶ</label>
+      <select id="notes"></select>
+      <label for="body">選択したメモの本文</label>
+      <textarea id="body" rows="6"></textarea>
+      <button id="publish" disabled>本文を更新して次の世代を作る</button>
+      <button id="export" disabled>現在の同期ファイルを保存</button>
+      <label for="history-id">配送し直す確定済み世代ID</label>
+      <input id="history-id" spellcheck="false" autocomplete="off">
+      <button id="export-history">指定世代を照合して保存</button>
+    </section>
+    <section>
+      <h2>隔離原物と障害復旧</h2>
+      <label for="held-id">結果に表示された隔離ファイルID</label>
+      <input id="held-id" spellcheck="false" autocomplete="off">
+      <button id="export-held">隔離原物を保存</button>
+      <label for="repair-id">確認済みの現在世代ID</label>
+      <input id="repair-id" spellcheck="false" autocomplete="off">
+      <label for="repair-file">同じ確定済み世代の同期ファイル</label>
+      <input id="repair-file" type="file">
+      <button id="repair">照合して現在世代の原物を補修</button>
+    </section>
+  </main>
+</body>
+</html>

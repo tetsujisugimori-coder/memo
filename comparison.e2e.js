@@ -1,4 +1,5 @@
 "use strict";
+const { restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 
 const assert = require("node:assert/strict");
@@ -349,15 +350,9 @@ async function screenshotBlock(page, file) {
     assert.equal(manifest.version, 6);
     assert.equal(manifest.formatVersion, 6);
     for (const [name, buffer] of [["markdown", markdownZip], ["backup", backupZip]]) {
-      const restored = await open();
-      await restored.locator("#importMarkdownZipInput").setInputFiles({ name: `${name}.zip`, mimeType: "application/zip", buffer });
-      if (name === "backup") {
-        await restored.locator("#backupPreviewDialog").waitFor({ state: "visible" });
-        await restored.locator("#confirmBackupPreviewBtn").click();
-        await restored.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
-        await restored.locator("#cancelBackupPreviewBtn").click();
-        await restored.evaluate((noteId) => openNote(noteId), id);
-      }
+      const restored = name === "backup" ? page : await open();
+      if (name === "backup") await restoreIssuedBackup(restored, buffer, id);
+      else await restored.locator("#importMarkdownZipInput").setInputFiles({ name: `${name}.zip`, mimeType: "application/zip", buffer });
       await restored.locator(".image-comparison").waitFor();
       const result = await block(restored);
       assert.equal(result.displayMode, "comparison");

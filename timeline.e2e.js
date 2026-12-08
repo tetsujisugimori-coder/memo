@@ -1,4 +1,5 @@
 "use strict";
+const { issueBackup, restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -324,20 +325,15 @@ async function duplicateReferences(page, baseline) {
     await page.screenshot({ path: path.join(screenshots, "timeline-preview-320.png") });
     const exportState = await saved(page);
     const noteId = await page.evaluate(() => currentId);
-    for (const name of ["markdown", "backup"]) {
-      const bytes = await page.evaluate(async (name) => {
-        const files = name === "backup" ? await buildPortableBackupZipFiles() : (await buildSingleNoteExportBundle(currentNote())).files;
-        return Array.from(new Uint8Array(await (await makeZip(files)).arrayBuffer()));
-      }, name);
-      const restored = await open();
-      await restored.locator("#importMarkdownZipInput").setInputFiles({ name: name + ".zip", mimeType: "application/zip", buffer: Buffer.from(bytes) });
-      if (name === "backup") {
-        await restored.locator("#backupPreviewDialog").waitFor({ state: "visible" });
-        await restored.locator("#confirmBackupPreviewBtn").click();
-        await restored.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
-        await restored.locator("#cancelBackupPreviewBtn").click();
-        await restored.evaluate((id) => openNote(id), noteId);
-      }
+    const markdownZip = Buffer.from(await page.evaluate(async () =>
+      Array.from(new Uint8Array(await (await makeZip((await buildSingleNoteExportBundle(currentNote())).files)).arrayBuffer()))));
+    const backupZip = await issueBackup(page);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.waitForFunction(() => layoutMode === "wide");
+    for (const [name, buffer] of [["markdown", markdownZip], ["backup", backupZip]]) {
+      const restored = name === "backup" ? page : await open();
+      if (name === "backup") await restoreIssuedBackup(restored, buffer, noteId);
+      else await restored.locator("#importMarkdownZipInput").setInputFiles({ name: name + ".zip", mimeType: "application/zip", buffer });
       await restored.locator(".timeline-block").first().waitFor();
       const result = await saved(restored);
       assert.deepEqual(result.timelines, exportState.timelines);
@@ -348,10 +344,8 @@ async function duplicateReferences(page, baseline) {
       await restored.reload();
       await restored.locator("#appStartupGuard").waitFor({ state: "hidden" });
       assert.deepEqual((await saved(restored)).timelines, exportState.timelines);
-      await restored.close();
+      if (restored !== page) await restored.close();
     }
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await page.waitForFunction(() => layoutMode === "wide");
     await page.locator(".timeline-edit").first().click();
     await (await itemEditor(page, 2)).getByRole("button", { name: "項目を削除", exact: true }).click();
     await page.locator("#timelineForm").getByRole("button", { name: "Timelineを保存", exact: true }).click();

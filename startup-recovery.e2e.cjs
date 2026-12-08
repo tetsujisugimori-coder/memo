@@ -152,6 +152,20 @@ async function configure(page, mode, { legacy = false, stalledTags = false } = {
           assert.notEqual(await page.evaluate(() => localSaveState.status), "saved");
           await page.waitForTimeout(mode.startsWith("late-") ? 1000 : 50);
           assert.notEqual(await page.evaluate(() => localSavePermissionApprovedGeneration), await page.evaluate(() => localSaveTargetGeneration), "late approval must be ignored");
+          if (mode === "never") {
+            const before = await page.evaluate(() => getStoredNotes());
+            const sync = await context.newPage();
+            await sync.goto(url + "/sync-workspace/index.html");
+            await sync.locator("#identity").click();
+            await sync.locator("#status").getByText("公開情報を表示しました。").waitFor();
+            assert.ok(await sync.locator("#identity-value").textContent());
+            await page.bringToFront();
+            await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+            assert.deepEqual(await page.evaluate(() => getStoredNotes()), before);
+            assert.equal(await page.evaluate(() => localSavePermissionIsApproved()), false);
+            console.log("sync identity open during startup recovery preserves ordinary notes", engineName, before.length);
+            await sync.close();
+          }
           await page.close();
         }
         const sticky = await context.newPage();

@@ -1,4 +1,5 @@
 "use strict";
+const { issueBackup, restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 
 const assert = require("node:assert/strict");
@@ -118,23 +119,16 @@ const { chromium } = require("playwright");
     const markdownZip = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await makeZip(
       (await buildSingleNoteExportBundle(currentNote())).files
     )).arrayBuffer()))));
-    const backupZip = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await makeZip(
-      await buildPortableBackupZipFiles()
-    )).arrayBuffer()))));
+    const noteId = await page.evaluate(() => currentId);
+    const backupZip = await issueBackup(page);
     const markdownPage = await browser.newPage();
     await markdownPage.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: "domcontentloaded" });
     await markdownPage.locator("#appStartupGuard").waitFor({ state: "hidden" });
     await markdownPage.locator("#importMarkdownZipInput").setInputFiles({ name: "sources.zip", mimeType: "application/zip", buffer: markdownZip });
     await markdownPage.waitForFunction(() => [...notes].some((note) => note.body.includes("memo-nexus:sources-v1:")));
     assert.equal(await markdownPage.locator("#preview .report-sources li").count(), 2);
-    const backupPage = await browser.newPage();
-    await backupPage.goto(`http://127.0.0.1:${server.address().port}`, { waitUntil: "domcontentloaded" });
-    await backupPage.locator("#appStartupGuard").waitFor({ state: "hidden" });
-    await backupPage.locator("#importMarkdownZipInput").setInputFiles({ name: "sources-backup.zip", mimeType: "application/zip", buffer: backupZip });
-    await backupPage.locator("#backupPreviewDialog").waitFor({ state: "visible" });
-    await backupPage.locator("#confirmBackupPreviewBtn").click();
-    await backupPage.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
-    assert.equal(await backupPage.locator("#preview .report-sources li").count(), 2);
+    await restoreIssuedBackup(page, backupZip, noteId);
+    assert.equal(await page.locator("#preview .report-sources li").count(), 2);
     await page.evaluate(() => { editor.value = "本文\n<!-- memo-nexus:sources-v1:zz -->\n[@missing]"; renderPreview(); });
     await page.locator("#preview").getByText("[@missing]", { exact: false }).waitFor();
     assert.match(await page.locator("#preview").innerText(), /memo-nexus:sources-v1:zz/);

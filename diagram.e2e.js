@@ -1,4 +1,5 @@
 "use strict";
+const { restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -324,18 +325,14 @@ async function layout(page) {
     const markdown=await download(page,async()=>{await page.locator("#noteExportBtn").click();await page.locator("#downloadExportBtn").click();});
     const backup=await download(page,()=>page.locator("#backupBtn").click());
     for(const [name,buffer] of [["markdown",markdown],["backup",backup]]){
-      const restored=await open();
-      await restored.locator("#importMarkdownZipInput").setInputFiles({name:name+".zip",mimeType:"application/zip",buffer});
-      if(name==="backup"){
-        await restored.locator("#backupPreviewDialog").waitFor({state:"visible"});await restored.locator("#confirmBackupPreviewBtn").click();
-        await restored.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();await restored.locator("#cancelBackupPreviewBtn").click();
-        await restored.evaluate(id=>openNote(id),noteId);
-      }
+      const restored = name === "backup" ? page : await open();
+      if (name === "backup") await restoreIssuedBackup(restored, buffer, noteId);
+      else await restored.locator("#importMarkdownZipInput").setInputFiles({name:name+".zip",mimeType:"application/zip",buffer});
       await restored.locator(".geometry-preview").waitFor();let result=await saved(restored);
       assert.deepEqual(result.geometries,state.geometries);assert.deepEqual(result.sources,state.sources);
       assert.equal(await restored.locator(".report-sources li").count(),2);await layout(restored);
       await restored.reload();await restored.locator("#appStartupGuard").waitFor({state:"hidden"});
-      assert.deepEqual((await saved(restored)).geometries,state.geometries);await restored.close();
+      assert.deepEqual((await saved(restored)).geometries,state.geometries);if (restored !== page) await restored.close();
     }
     // Missing IDs stay visible and selected; reopening and saving must not reconnect or erase them.
     await page.evaluate(()=>{
