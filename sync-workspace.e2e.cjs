@@ -11,6 +11,7 @@ const [engine, sourcePath, legacyPath] = process.argv.slice(2);
 const checks = [];
 const server = createServer(__dirname);
 const contexts = new Set();
+let tmp;
 const hash = (file) => createHash("sha256").update(file).digest("hex");
 const fixtureNote = "bw-cb-synthetic-note";
 
@@ -92,7 +93,7 @@ async function main() {
   assert.ok(["edge", "chromium", "webkit"].includes(engine) && sourcePath && legacyPath);
   const source = await fs.readFile(sourcePath);
   const oldOutput = JSON.parse(await fs.readFile(legacyPath, "utf8"));
-  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mn-bw-cb-"));
+  tmp = await fs.mkdtemp(path.join(os.tmpdir(), "mn-bw-cb-"));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${server.address().port}/sync-workspace/index.html`;
   async function profile(name) {
@@ -154,6 +155,9 @@ async function main() {
   assert.equal(before.normalDb, false);
   await ctxB.close();
   contexts.delete(ctxB);
+  // Copy only the closed synthetic profile. The test never exports its private key.
+  await fs.cp(path.join(tmp, "b"), path.join(tmp, "clone-one"), { recursive: true });
+  await fs.cp(path.join(tmp, "b"), path.join(tmp, "clone-two"), { recursive: true });
   [ctxB, b] = await profile("b");
   assert.deepEqual(await read(b), before);
   observed("persistent profile restart with full payload inventory", { payloads: 85, trash: 67, fixtureCollections: 26, counts: before.counts });
@@ -356,11 +360,47 @@ async function main() {
   assert.equal(missing.error, "ledger-missing");
   assert.equal((await receive(b, aFork)).error, "ledger-missing");
   observed("missing sequence ledger blocks read and receipt");
+  const [cloneOne, one] = await profile("clone-one");
+  const [cloneTwo, two] = await profile("clone-two");
+  const publicPoint = (page) => evaluate(page, async ({ store, db }) => (await store.localIdentity(db)).publicPoint);
+  assert.equal(await publicPoint(one), await publicPoint(two));
+  assert.equal((await read(one)).head, genesis);
+  assert.equal((await read(two)).head, genesis);
+  const cloneResults = await Promise.all([forkNote(one, " clone one"), forkNote(two, " clone two")]);
+  assert.deepEqual(cloneResults.map((result) => result.status), ["committed", "committed"]);
+  const firstWire = await exportHead(one);
+  const secondWire = await exportHead(two);
+  assert.notEqual(firstWire, secondWire);
+  const rejectedClone = await receive(one, secondWire);
+  assert.equal(rejectedClone.status, "device-sequence-collision");
+  assert.equal((await read(one)).head, cloneResults[0].id);
+  assert.equal((await read(one)).hold, true);
+  const heldClone = await evaluate(one, async ({ store, db, wire, id }) =>
+    wire((await store.readHeldPacket(db, id)).file), { id: rejectedClone.id });
+  assert.equal(heldClone, secondWire);
+  await preserve("cloned-device-first", firstWire);
+  await preserve("cloned-device-conflict", secondWire);
+  for (const context of [cloneOne, cloneTwo]) {
+    await context.close();
+    contexts.delete(context);
+  }
+  observed("copied profile uses the same device identity; conflicting deliveries stop on collision");
+
   console.log(JSON.stringify({ result: "PASS", engine, checks, genesis, sourceSha256: hash(source) }));
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; }).finally(async () => {
+main().catch(async (error) => {
+  console.error(error);
+  process.exitCode = 1;
+  if (!process.env.MEMO_BW_EVIDENCE) return;
+  const pages = [...contexts].flatMap((context) => context.pages());
+  await Promise.allSettled(pages.map((page, index) => page.screenshot({
+    path: path.join(process.env.MEMO_BW_EVIDENCE, `${engine}-failure-${index}.png`),
+    timeout: 3000,
+  })));
+}).finally(async () => {
   await Promise.allSettled([...contexts].map((context) => context.close()));
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
+  if (tmp) await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5 });
 });

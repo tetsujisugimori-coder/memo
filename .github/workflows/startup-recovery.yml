@@ -1,7 +1,7 @@
 name: Startup recovery fault controls
 on:
   pull_request:
-    branches: [main]
+    branches: [main, recovery/p-ab-20261206]
     paths:
       - app.js
       - index.html
@@ -13,6 +13,8 @@ on:
       - emergency-restore.html
       - emergency-restore-ui.js
       - backup-workspace/**
+      - sync-workspace/**
+      - sync-workspace.e2e.cjs
       - backup-workspace.e2e.cjs
       - local-generation.js
       - local-generation.e2e.cjs

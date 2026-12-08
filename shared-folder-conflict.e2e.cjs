@@ -28,7 +28,8 @@ async function run() {
     await new Promise(ok => server.listen(0, "127.0.0.1", ok));
     const origin = "http://127.0.0.1:" + server.address().port;
     const ctx = await chromium.launchPersistentContext(path.join(area, label), {
-      channel:"msedge", chromiumSandbox:true, serviceWorkers:"block"
+      ...(process.env.MEMO_BU_BROWSER === "chromium" ? {} : {channel:"msedge", chromiumSandbox:true}),
+      serviceWorkers:"block"
     });
     contexts.push(ctx);
     await ctx.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
