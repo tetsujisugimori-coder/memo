@@ -1,4 +1,5 @@
 "use strict";
+const { restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl, closeFeaturePalette } = require("./feature-palette.e2e-support.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -94,8 +95,9 @@ async function verifyFenceSources(page,open) {
   await fillBody(page,await page.evaluate(({content,known})=>withSources(content,known),{content,known}));const originalZip=await state(page),noteId=await page.evaluate(()=>currentId);
   const markdown=await download(page,async()=>{await page.locator('#noteExportBtn').click();await page.locator('#downloadExportBtn').click();});const backup=await download(page,()=>page.locator('#backupBtn').click());
   for(const [name,buffer] of [['markdown',markdown],['backup',backup]]){
-    const restored=await open();await restored.locator('#importMarkdownZipInput').setInputFiles({name:'fence-'+name+'.zip',mimeType:'application/zip',buffer});
-    if(name==='backup'){await restored.locator('#backupPreviewDialog').waitFor({state:'visible'});await restored.locator('#confirmBackupPreviewBtn').click();await restored.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await restored.locator('#cancelBackupPreviewBtn').click();await restored.evaluate(id=>openNote(id),noteId);}
+    const restored = name === "backup" ? page : await open();
+    if (name === "backup") await restoreIssuedBackup(restored, buffer, noteId);
+    else await restored.locator("#importMarkdownZipInput").setInputFiles({name:'fence-'+name+'.zip',mimeType:'application/zip',buffer});
     await restored.locator('#preview .table-block').waitFor().catch(async error=>{console.error('Fence ZIP diagnostic',name,await restored.evaluate(async()=>({id:currentId,body:editor.value,notes:(await getStoredNotes()).map(n=>({id:n.id,title:n.title,body:n.body})),status:document.querySelector('#importStatus')?.textContent})));throw error;});const imported=await saved(restored);
     const originalAttachmentId = originalZip.images[0].images[0].id;
     const importedAttachmentId = imported.images[0].images[0].id;
@@ -108,7 +110,7 @@ async function verifyFenceSources(page,open) {
     }
     assert.equal(imported.body,expectedBody,name+' preserves the body after resolving attachment references');assert.deepEqual(imported.sources,originalZip.sources);assert.deepEqual(imported.tables,originalZip.tables);
     assert.deepEqual(imported.images[0].images[0].figureMetadata,originalZip.images[0].images[0].figureMetadata);
-    await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,expectedBody);await restored.context().close();
+    await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,expectedBody);if (restored !== page) await restored.context().close();
   }
   await fillBody(page,'');console.log('Fence Source regressions passed: unclosed saves, no marker growth, deletion/display agreement, ambiguous legacy protection, history and ZIPs');
 }
@@ -316,8 +318,9 @@ async function verifyFenceSources(page,open) {
     const markdown=await download(page,async()=>{await page.locator('#noteExportBtn').click();await page.locator('#downloadExportBtn').click();});
     const backup=await download(page,()=>page.locator('#backupBtn').click());
     for(const [name,buffer] of [['markdown',markdown],['backup',backup]]){
-      const restored=await open();await restored.locator('#importMarkdownZipInput').setInputFiles({name:name+'.zip',mimeType:'application/zip',buffer});
-      if(name==='backup'){await restored.locator('#backupPreviewDialog').waitFor({state:'visible'});await restored.locator('#confirmBackupPreviewBtn').click();await restored.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await restored.locator('#cancelBackupPreviewBtn').click();await restored.evaluate(id=>openNote(id),noteId);}
+      const restored = name === "backup" ? page : await open();
+      if (name === "backup") await restoreIssuedBackup(restored, buffer, noteId);
+      else await restored.locator("#importMarkdownZipInput").setInputFiles({name:name+'.zip',mimeType:'application/zip',buffer});
       await restored.locator('#preview .table-block').waitFor();const result=await saved(restored);
       assert.deepEqual(result.sources,mixed.sources);assert.deepEqual(result.tables,mixed.tables);assert.deepEqual(result.charts,mixed.charts);
       assert.deepEqual(result.images.slice(0,mixed.images.length).map(b=>b.images.map(i=>i.figureMetadata)),mixed.images.map(b=>b.images.map(i=>i.figureMetadata)));
@@ -327,7 +330,7 @@ async function verifyFenceSources(page,open) {
       if(name==='markdown')assert.notEqual(result.images[0].images[0].id,mixed.images[0].images[0].id);
       assert.deepEqual(await restored.locator('.timeline-item .content-citations .citation-link').allTextContents(),['[2]','[1]']);
       assert.equal(await restored.locator('.report-sources li').count(),2);
-      await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,result.body);await restored.context().close();
+      await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,result.body);if (restored !== page) await restored.context().close();
     }
     // Direct body removal releases references and cannot reconnect to the remaining metadata.
     await fillBody(page,await page.evaluate(()=>withSources('全ブロックを削除した検証',parseSourceDocument(editor.value).sources)));

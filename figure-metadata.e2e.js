@@ -1,4 +1,6 @@
 "use strict";
+const { createHash } = require("node:crypto");
+const { issueBackup, assertBackupBlocked, restoreIssuedBackup } = require("./portable-restore.e2e-support.js");
 const { clickPaletteControl } = require("./feature-palette.e2e-support.js");
 
 const assert = require("node:assert/strict");
@@ -102,7 +104,7 @@ async function openFigureEditor(page) {
     });
     assert.equal(JSON.parse(files.find((file) => file.name === "manifest.json").content).version, 6);
     assert.ok(files.some((file) => file.name.startsWith("assets/")));
-    const backup = Buffer.from(await page.evaluate(async () => Array.from(new Uint8Array(await (await makeZip(await buildPortableBackupZipFiles())).arrayBuffer()))));
+    const backup = await issueBackup(page);
     const parsed = await page.evaluate((bytes) => {
       const entries = parseStoredZipEntries(Uint8Array.from(bytes));
       return {
@@ -115,13 +117,11 @@ async function openFigureEditor(page) {
     assert.ok(parsed.names.some((name) => name.startsWith("assets/")));
 
     const second = await openApp(browser, origin);
-    await second.page.locator("#importMarkdownZipInput").setInputFiles({ name: "figure-backup.zip", mimeType: "application/zip", buffer: backup });
-    await second.page.locator("#backupPreviewDialog").waitFor({ state: "visible" });
-    await second.page.locator("#confirmBackupPreviewBtn").click();
-    await second.page.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
-    const restored = await second.page.evaluate(async (id) => {
-      const note = (await getStoredNotes()).find((item) => item.id === id);
-      return { metadata: splitImageBlocks(note.body).find((block) => block.type === "image").images[0].figureMetadata,
+    await assertBackupBlocked(second.page, backup, noteId);
+    await restoreIssuedBackup(page, backup, noteId);
+    const restored = await page.evaluate(async (id) => {
+      const note = (await getStoredNotes()).find(item => item.id === id);
+      return { metadata: splitImageBlocks(note.body).find(block => block.type === "image").images[0].figureMetadata,
         attachments: (await getAttachmentsForMemo(id)).length };
     }, noteId);
     assert.deepEqual(restored.metadata, expected);
@@ -143,16 +143,44 @@ async function openFigureEditor(page) {
       manifest.content = JSON.stringify(parsed);
       return Array.from(new Uint8Array(await (await makeZip(files)).arrayBuffer()));
     }, noteId));
-    const third = await openApp(browser, origin);
-    await third.page.locator("#importMarkdownZipInput").setInputFiles({ name: "old-backup.zip", mimeType: "application/zip", buffer: oldBackup });
-    await third.page.locator("#backupPreviewDialog").waitFor({ state: "visible" });
-    await third.page.locator("#confirmBackupPreviewBtn").click();
-    await third.page.locator("#backupPreviewStatus").getByText(/取り込みが完了しました/).waitFor();
-    assert.equal(await third.page.evaluate(async (id) => {
-      const note = (await getStoredNotes()).find((item) => item.id === id);
-      return splitImageBlocks(note.body).find((block) => block.type === "image").images[0].figureMetadata;
-    }, noteId), undefined);
-    assert.equal(await third.page.evaluate(async (id) => (await getAttachmentsForMemo(id)).length, noteId), 1);
+    await assertBackupBlocked(second.page, oldBackup, noteId);
+    const rescue = await second.context.newPage();
+    const rescueErrors = [];
+    rescue.on("pageerror", error => rescueErrors.push(error.message));
+    await rescue.goto(new URL(await second.page.locator("#backupRescueLink").getAttribute("href"), origin).href);
+    await rescue.locator("#rescue-file").setInputFiles({ name: "old-backup.zip", mimeType: "application/zip", buffer: oldBackup });
+    const title = await page.evaluate(() => currentNote().title);
+    await rescue.locator("#rescue-source").selectOption({ label: title });
+    await rescue.locator("#prepare-rescue").click();
+    await rescue.locator("#checkpoint").click();
+    await rescue.locator("#confirm").click();
+    await rescue.locator("#status").getByText(/復元完了・読戻し一致/).waitFor();
+    await rescue.reload();
+    const recovered = await rescue.evaluate(async () => {
+      const { openWorkspace, inspectAndConfirm } = await import("./storage.js");
+      const isolated = await openWorkspace();
+      try {
+        const { state } = await inspectAndConfirm(isolated);
+        const [note] = state.notes;
+        const [attachment] = state.attachments;
+        return { note, noteCount: state.notes.length, attachmentCount: state.attachments.length,
+          assetId: attachment.id, owner: attachment.memoId, bytes: Array.from(new Uint8Array(await attachment.blob.arrayBuffer())) };
+      } finally { isolated.close(); }
+    });
+    assert.equal(recovered.noteCount, 1);
+    assert.equal(recovered.attachmentCount, 1);
+    assert.notEqual(recovered.note.id, noteId);
+    assert.equal(recovered.owner, recovered.note.id);
+    assert.equal(recovered.note.rescueOrigin.noteId, noteId);
+    assert.equal(recovered.note.rescueOrigin.sha256, createHash("sha256").update(oldBackup).digest("hex"));
+    assert.deepEqual(Buffer.from(recovered.bytes), image);
+    const rescuedImage = await second.page.evaluate(body =>
+      splitImageBlocks(body).find(block => block.type === "image").images[0], recovered.note.body);
+    assert.equal(rescuedImage.id, recovered.assetId);
+    assert.equal(rescuedImage.figureMetadata, undefined);
+    assert.deepEqual(await second.page.evaluate(async id => (await getStoredNotes()).filter(note => note.id === id),
+      recovered.note.id), []);
+    assert.deepEqual(rescueErrors, []);
 
     await page.locator(".image-block").hover();
     await page.locator(".image-block-menu-toggle").click();
@@ -181,10 +209,9 @@ async function openFigureEditor(page) {
     page.once("dialog", (dialog) => dialog.accept());
     await page.locator(".image-block-remove").first().click();
     assert.equal(await page.evaluate(() => splitImageBlocks(editor.value).find((item) => item.type === "image").images[0].figureMetadata.caption), expected.caption);
-    assert.deepEqual([...first.errors, ...second.errors, ...third.errors], []);
+    assert.deepEqual([...first.errors, ...second.errors], []);
     await first.context.close();
     await second.context.close();
-    await third.context.close();
     process.stdout.write("Figure metadata E2E: PASS\n");
   } finally {
     if (browser) await browser.close();
