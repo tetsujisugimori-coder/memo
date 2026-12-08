@@ -10,6 +10,12 @@ on:
       - restore-history.e2e.cjs
       - shared-folder-conflict.e2e.cjs
       - scripts/build-sync-fixture.cjs
+      - attachment-utils.js
+      - backup-bundle-utils.js
+      - note-conflict-store.js
+      - package.json
+      - package-lock.json
+      - .github/actions/checkout-identity/**
       - .github/workflows/isolated-sync.yml
 
 permissions:

@@ -10,7 +10,7 @@ entries = {
     }),
     "collections.json": "[]",
     "tags.json": "[]",
-    "notes/selected.md": "---\nid: trial-old-selected\ntitle: Selected\n"
+    "notes/selected.md": "---\nmemoNexusId: trial-old-selected\ntitle: Selected\n"
         'createdAt: "2000-01-01T00:00:00.000Z"\n'
         'updatedAt: "2000-01-01T00:00:00.000Z"\n'
         "---\n\nSelected synthetic text\n",
