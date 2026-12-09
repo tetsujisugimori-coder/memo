@@ -3874,7 +3874,7 @@ async function reconnectLocalSaveFolder() {
     stage = "verifyLocalTarget";
     start = performance.now();
     record(stage, "start", start);
-    const storedState = await startupResilience.withDeadline(
+    await startupResilience.withDeadline(
       () => localFs.verifyLocalTarget(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding),
       startupResilience.LIMITS.localConfig, stage
     );
@@ -3890,6 +3890,17 @@ async function reconnectLocalSaveFolder() {
     }, startupResilience.LIMITS.localConfig, stage);
     if (!current()) return false;
     record(stage, "complete", start);
+    // A peer may change the durable binding or acquire a write intent while the
+    // directory probe is pending. Recheck before adopting any permission locally.
+    stage = "verifyLocalTarget";
+    start = performance.now();
+    record(stage, "recheck:start", start);
+    const storedState = await startupResilience.withDeadline(
+      () => localFs.verifyLocalTarget(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding),
+      startupResilience.LIMITS.localConfig, stage
+    );
+    if (!current()) return false;
+    record(stage, "recheck:complete", start);
     localSavePermissionApprovedGeneration = localSaveTargetGeneration;
     const status = localSaveState.pendingChanges || storedState?.pendingChanges || !previous.lastSuccessAt ? "pending" : "connected-unverified";
     setLocalSaveState(status, {
