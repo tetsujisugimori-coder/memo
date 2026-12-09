@@ -2,7 +2,7 @@ name: EH-ER Windows-local recovery candidate
 on:
   push:
     branches: [research/eh-er-windows-recovery-20261209]
-    paths: ['.github/workflows/local-recovery-eh-er.yml', 'research/memo-eh-er/reconnect-contract.cjs', 'app.js', 'index.html', 'local-save-state.js']
+    paths: ['.github/workflows/local-recovery-eh-er.yml', 'research/memo-eh-er/reconnect-contract.cjs', 'app.js', 'index.html', 'local-save-state.js', 'status-time-utils.test.js']
 permissions:
   contents: read
 concurrency:
@@ -44,7 +44,7 @@ jobs:
           mkdir -p eh-er-evidence
           git rev-parse HEAD 'HEAD^{tree}' | tee eh-er-evidence/identity.txt
           sha256sum attachment-storage-preview.js app.js emergency-json-restore.js research/local-attachment-dw-eg/products.py research/memo-eh-er/reconnect-contract.cjs | tee eh-er-evidence/source-sha256.txt
-          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js note-conflict-custom-writers.test.js version.test.js | tee eh-er-evidence/contracts.log
+          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js status-time-utils.test.js note-conflict-custom-writers.test.js version.test.js | tee eh-er-evidence/contracts.log
           node research/memo-eh-er/reconnect-contract.cjs | tee eh-er-evidence/reconnect-contract.log
           executable="$(node -e 'console.log(require("playwright")[process.argv[1]].executablePath())' "$ENGINE")"
           python research/local-attachment-dw-eg/products.py "$ENGINE" "$executable" | tee eh-er-evidence/browser.json
