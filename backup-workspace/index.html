@@ -23,8 +23,7 @@
     <script defer src="../note-conflict-store.js"></script>
     <script defer src="../note-tombstone.js"></script>
     <script defer src="snapshot-lock.js?v=0.5.0-1"></script>
-    <script type="module" src="page.js?v=3"></script>
-    <script type="module" src="recovery-check.js"></script>
+    <script type="module" src="page.js?v=4"></script>
   </head>
   <body>
     <main>
@@ -45,7 +44,7 @@
       </section>
       <section id="recovery-check">
         <h2>別に保管した記録でバックアップを照合</h2>
-        <p>これは検査専用です。通常のメモ、隔離復元先、選択したファイルには書き込みません。</p>
+        <p>照合結果から隔離復元の計画を作成できます。照合ではデータを書き換えません。</p>
         <p>同じフォルダーにある値ではなく、別に控えていたSHA-256と世代を使ってください。記録を失った場合は、完全復旧として扱わず、元ファイルを残したまま隔離救済を検討します。</p>
         <div class="recovery-fields">
           <label>バックアップ <input id="recovery-check-bundle" type="file" accept=".mnback,.mnbackup" /></label>
@@ -56,6 +55,7 @@
         </div>
         <p><button type="button" id="recovery-check-run">照合する（復旧はしない）</button></p>
         <output id="recovery-check-result" role="status" aria-live="polite">まだ照合していません。</output>
+        <p><button type="button" id="prepare-recovery" disabled>照合済みバックアップの復元計画を作成</button></p>
       </section>
       <section>
         <h2>別プロファイルへ移行（隔離領域で検証）</h2>
@@ -73,22 +73,23 @@
       </section>
       <section>
         <h2>原稿を選んで隔離救済</h2>
-        <p>元のファイルを選び、必要な原稿を1件ずつ新しいIDで隔離領域へ保存します。</p>
+        <p>元のファイルから必要な原稿を1件ずつ選びます。承認後は別IDの隔離原稿になり、選んだ原稿だけを書き出せます。</p>
         <label>移植ZIP・完全または部分バックアップ <input id="rescue-file" type="file" accept=".zip,.mnbackup" /></label>
         <label>救済する原稿 <select id="rescue-source" disabled></select></label>
         <pre id="rescue-text"></pre>
         <button id="prepare-rescue" disabled>選んだ原稿の救済内容を確認</button>
+        <button id="export-rescue" disabled>承認済みの選択原稿を書き出す</button>
       </section>
       <section>
-        <h2>ファイルから隔離復元</h2>
+        <h2>隔離復元の確認と承認</h2>
         <p>
-          復元先はこのブラウザー専用の隔離領域です。通常のメモには書き込みません。確認できない項目を含むファイルには「部分」と表示します。
+          このブラウザーの隔離領域で復元します。部分バックアップはここで選べます。完全バックアップは上の照合欄から復元計画を作成してください。
         </p>
         <label
-          >バックアップを選択 <input type="file" id="file" accept=".mnbackup"
+          >部分バックアップを選択 <input type="file" id="file" accept=".mnbackup"
         /></label>
         <pre id="preview">ファイルを選ぶと、復元内容を確認できます。</pre>
-        <button id="checkpoint" disabled>現在の隔離領域を退避・照合</button>
+        <button id="checkpoint" disabled>現在の隔離領域を退避し、復元予定を照合</button>
         <button id="confirm" disabled>内容を承認して隔離復元</button>
       </section>
       <section>

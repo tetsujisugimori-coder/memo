@@ -11,12 +11,29 @@ const engine = process.argv[2] || "chromium",
 const server = createServer(__dirname),
   contexts = [];
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+async function recoveryRecord(bytes) {
+  const { codecFrom } = require("./research/memo-ah-complete-recovery/detached-commit.cjs");
+  const codec = await codecFrom(__dirname);
+  const { manifest: m, state, kind } = await codec.decode(new Blob([bytes]));
+  assert.equal(kind, "complete");
+  const jsonHash = (value) => hash(Buffer.from(JSON.stringify(value)));
+  return Buffer.from(JSON.stringify({
+    recordVersion: 1, status: "committed", sequence: 1, parentReceiptSha256: null,
+    createdAt: new Date(1700000000000).toISOString(), archiveBytes: bytes.length,
+    archiveSha256: hash(bytes),
+    bundle: {
+      generation: m.generation, version: m.version, schema: m.schema, appVersion: m.appVersion,
+      counts: m.counts, inventory: m.inventory, inventorySha256: jsonHash(m.inventory),
+      tombstonesSha256: jsonHash(state["note-tombstones"]), coverage: kind,
+    },
+  }));
+}
 async function main() {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "MNBB-"));
   await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
   const origin = "http://127.0.0.1:" + server.address().port;
   const workspace = origin + "/backup-workspace/index.html";
-  async function profile(name) {
+  async function profile(name, options = {}) {
     const ctx = await (
       engine === "edge" ? pw.chromium : pw[engine]
     ).launchPersistentContext(path.join(tmp, name), {
@@ -25,6 +42,7 @@ async function main() {
         ? { channel: "msedge", chromiumSandbox: true }
         : {}),
       acceptDownloads: true,
+      ...options,
     });
     contexts.push(ctx);
     return ctx;
@@ -60,6 +78,7 @@ async function main() {
     add("collections", { id: "bb-child", name: "Child", parentId: "bb-root" });
     add("tags", { id: "test", name: "test", color: "#123456" });
     add("notes", base);
+    add("notes", { ...base, id: "bb-trash", title: "ごみ箱の対照", deletedAt: now + 1 });
     add("attachments", {
       id: "bb-asset",
       memoId: base.id,
@@ -76,6 +95,16 @@ async function main() {
       deletedAt: new Date(now).toISOString(),
       schemaVersion: 1,
     });
+    for (const [index, [fileName, bytes]] of [
+      ["sample.bin", [3, 1, 4, 9]], ["Sample.bin", [4, 2, 1, 0]],
+      ["資料.bin", [5, 6]], ["empty.bin", []], ["CON", [1]],
+    ].entries()) {
+      add("attachments", {
+        id: "bb-extra-" + index, memoId: base.id, fileName,
+        mimeType: "application/octet-stream", size: bytes.length,
+        blob: new Blob([new Uint8Array(bytes)], { type: "application/octet-stream" }),
+      });
+    }
     const records = MemoNexusNoteConflictStore.conflictRecords(
       { ...base, id: "bb-deleted", body: "draft from deleted memo" },
       null,
@@ -132,11 +161,36 @@ async function main() {
     view = dest.pages()[0];
   await view.goto(workspace);
   await view.locator("#file").setInputFiles(captured.out);
+  await view.waitForFunction(() => document.querySelector("#status").textContent.includes("復元計画を作成"));
+  assert.equal(await view.locator("#confirm").isDisabled(), true);
+  const record = await recoveryRecord(captured.file);
+  await view.locator("#recovery-check-bundle").setInputFiles(captured.out);
+  await view.locator("#recovery-check-receipt").setInputFiles({
+    name: "commit.json", mimeType: "application/json", buffer: record,
+  });
+  await view.locator("#recovery-check-hash").fill(hash(record));
+  await view.locator("#recovery-check-minimum").fill("1");
+  await view.locator("#recovery-check-run").click();
+  await view.locator("#prepare-recovery").click();
+  await view.locator("#recovery-check-minimum").fill("2");
+  assert.equal(await view.locator("#checkpoint").isDisabled(), true);
+  await view.locator("#recovery-check-minimum").fill("1");
+  await view.locator("#recovery-check-run").click();
+  await view.locator("#prepare-recovery").click();
   await view.waitForFunction(
     () => !document.querySelector("#checkpoint").disabled,
   );
   assert.equal(await view.locator("#confirm").isDisabled(), true);
   assert.match(await view.locator("#preview").innerText(), /完全バックアップ/);
+  if (process.env.MEMO_RECOVERY_SCREENSHOTS) {
+    for (const width of [1280, 390]) {
+      await view.setViewportSize({ width, height: 900 });
+      await view.locator("#recovery-check").screenshot({
+        path: path.join(process.env.MEMO_RECOVERY_SCREENSHOTS, `${engine}-${width}-recovery.png`),
+      });
+    }
+    await view.setViewportSize({ width: 1280, height: 900 });
+  }
   const back = view.waitForEvent("download");
   await view.locator("#checkpoint").click();
   const backup = await back;
@@ -200,19 +254,68 @@ async function main() {
   run.cases.push(
     "complete snapshot; verified persistent checkpoint; materialized fresh-profile restore and readback",
   );
-  const adverse = await view.evaluate(async () => {
+  const adverse = await view.evaluate(async ({ original, receipt, expectedHash }) => {
     const api = await import("./storage.js"),
       archive = await import("./archive.js"),
       db = await api.openWorkspace(),
       out = [];
     try {
-      const initial = await api.currentWorkspace(db),
-        file = await api.exportActive(db);
+      const initial = await api.currentWorkspace(db);
+      const verified = {
+        archive: new Blob([new Uint8Array(original)]),
+        receiptFile: new Blob([new Uint8Array(receipt)]),
+        expectedHash,
+        minimum: 1,
+      };
+      const blocked = async (message, action) => {
+        try {
+          await action();
+        } catch {
+          if ((await api.currentWorkspace(db)).id !== initial.id)
+            throw new Error("blocked recovery changed the active generation");
+          out.push(message);
+          return;
+        }
+        throw new Error(message + " was accepted");
+      };
+      await blocked("complete backup requires a verified record in storage", () =>
+        api.preview(db, verified.archive));
+      await blocked("fabricated plan rejected", () =>
+        api.commit(db, { checkpoint: "fabricated" }, true, verified));
+      const noApproval = await api.previewVerifiedRecovery(db, verified);
+      await blocked("cannot activate before staging", () => api.commit(db, noApproval, true, verified));
+      await api.checkpoint(db, noApproval);
+      await blocked("cannot activate before approval", () => api.commit(db, noApproval, false, verified));
+      await blocked("cannot activate without rechecking", () => api.commit(db, noApproval, true));
+      const wrongArchive = await api.previewVerifiedRecovery(db, verified);
+      await api.checkpoint(db, wrongArchive);
+      const changed = new Uint8Array(original);
+      changed[changed.length - 1] ^= 1;
+      await blocked("backup substitution rejected at activation", () =>
+        api.commit(db, wrongArchive, true, { ...verified, archive: new Blob([changed]) }));
+      const wrongRecord = await api.previewVerifiedRecovery(db, verified);
+      await api.checkpoint(db, wrongRecord);
+      const replacement = new Blob([JSON.stringify({
+        ...JSON.parse(await verified.receiptFile.text()), createdAt: "2026-12-10T00:00:01Z",
+      })]);
+      await blocked("different valid record rejected after planning", async () =>
+        api.commit(db, wrongRecord, true, {
+          ...verified, receiptFile: replacement, expectedHash: await archive.sha(replacement),
+        }));
+      const coverage = { ...initial.coverage, ownerQuiescent: false };
+      const file = await archive.encode(initial.state, coverage, "partial-adverse");
       const a = await api.preview(db, file),
         b = await api.preview(db, file);
       await api.checkpoint(db, a);
       await api.checkpoint(db, b);
       await api.commit(db, a, true);
+      try {
+        await api.commit(db, a, true);
+        throw new Error("plan applied twice");
+      } catch (err) {
+        if (err.message === "plan applied twice") throw err;
+        out.push("already used plan rejected");
+      }
       try {
         await api.commit(db, b, true);
       } catch {
@@ -244,7 +347,7 @@ async function main() {
       ];
       const plan = await api.preview(
         db,
-        await archive.encode(old, initial.coverage, "older-source"),
+        await archive.encode(old, coverage, "older-source"),
       );
       if (
         !plan.state.notes.some((n) => n.id === "bb-deleted") &&
@@ -282,13 +385,20 @@ async function main() {
         IDBObjectStore.prototype.get = originalGet;
       }
       try {
+        await api.exportActive(db);
+        throw new Error("unconfirmed generation exported");
+      } catch (err) {
+        if (!err.message.includes("SAVE_UNKNOWN")) throw err;
+        out.push("unconfirmed generation cannot be exported");
+      }
+      try {
         await api.preview(db, file);
       } catch (err) {
         if (err.message.includes("SAVE_UNKNOWN"))
           out.push("restart cannot clear missing readback");
       }
       await api.inspectAndConfirm(db);
-      if ((await api.preview(db, file)).incoming.kind === "complete")
+      if ((await api.preview(db, file)).incoming.kind === "partial")
         out.push(
           "explicit receipt and content verification enables further restore",
         );
@@ -332,8 +442,8 @@ async function main() {
     } finally {
       db.close();
     }
-  });
-  assert.equal(adverse.out.length, 9);
+  }, { original: [...captured.file], receipt: [...record], expectedHash: hash(record) });
+  assert.equal(adverse.out.length, 18);
   run.cases.push(...adverse.out);
   run.large = adverse.largeMs;
   run.largeBytes = adverse.largeBytes;
@@ -407,14 +517,90 @@ async function main() {
     () => document.querySelector("#export").disabled === false,
   );
   assert.ok((await again.locator("#notes option").count()) >= 3);
+  assert.deepEqual(await again.evaluate(async () => {
+    const { openWorkspace, currentWorkspace } = await import("./storage.js");
+    const db = await openWorkspace();
+    try {
+      const { state } = await currentWorkspace(db);
+      return Promise.all(state.attachments.filter((row) => row.id.startsWith("bb-extra-")).map(async (row) =>
+        [row.fileName, row.memoId, row.mimeType, row.size, [...new Uint8Array(await row.blob.arrayBuffer())]]));
+    } finally {
+      db.close();
+    }
+  }), [
+    ["sample.bin", "bb-note", "application/octet-stream", 4, [3, 1, 4, 9]],
+    ["Sample.bin", "bb-note", "application/octet-stream", 4, [4, 2, 1, 0]],
+    ["資料.bin", "bb-note", "application/octet-stream", 2, [5, 6]],
+    ["empty.bin", "bb-note", "application/octet-stream", 0, []],
+    ["CON", "bb-note", "application/octet-stream", 1, [1]],
+  ]);
   run.cases.push("process restart recovered isolated data");
+  run.cases.push("restart preserved duplicate, case-sensitive, Japanese, empty and Windows-reserved attachment metadata and bytes");
+  const isolated = await profile("rescue"), rescue = isolated.pages()[0];
+  await rescue.goto(workspace);
+  await rescue.locator("#rescue-file").setInputFiles(captured.out);
+  await rescue.waitForFunction(() => document.querySelector("#rescue-source").options.length >= 2);
+  const choices = await rescue.locator("#rescue-source option").allTextContents();
+  assert(!choices.includes("ごみ箱の対照"));
+  assert(!choices.includes("原稿　架空"));
+  await rescue.locator("#rescue-source").selectOption({ label: "架空" });
+  assert.match(await rescue.locator("#rescue-text").innerText(), /最終的な削除状態は不明/);
+  assert.match(await rescue.locator("#rescue-text").innerText(), /資料\.bin/);
+  await rescue.locator("#prepare-rescue").click();
+  const rescueCheckpoint = rescue.waitForEvent("download");
+  await rescue.locator("#checkpoint").click();
+  await rescueCheckpoint;
+  assert.equal(await rescue.locator("#export-rescue").isDisabled(), true);
+  await rescue.locator("#confirm").click();
+  const rescueDownload = rescue.waitForEvent("download");
+  await rescue.locator("#export-rescue").click();
+  const rescueItem = await rescueDownload;
+  const rescueBytes = await fs.readFile(await rescueItem.path());
+  const codec = await require("./research/memo-ah-complete-recovery/detached-commit.cjs").codecFrom(__dirname);
+  const rescued = await codec.decode(new Blob([rescueBytes]));
+  assert.equal(rescued.kind, "partial");
+  assert.equal(rescued.state.notes.length, 1);
+  assert.notEqual(rescued.state.notes[0].id, "bb-note");
+  assert.equal(rescued.state.notes[0].rescueOrigin.noteId, "bb-note");
+  assert.equal(rescued.state.attachments.length, 6);
+  assert(rescued.state.attachments.every((a) => a.memoId === rescued.state.notes[0].id));
+  run.cases.push("selected rescue excluded known deletions, changed IDs, kept provenance and exported one approved note");
+  if (engine === "edge" && process.env.MEMO_RECOVERY_OFFLINE) {
+    await src.close();
+    const cold = await profile("source", { offline: true });
+    const coldPage = cold.pages()[0];
+    const start = performance.now();
+    try {
+      await coldPage.goto(origin, { timeout: 5000 });
+      await coldPage.locator("#editor").waitFor({ timeout: 5000 });
+      run.coldOffline = { appStarts: true, milliseconds: Math.round(performance.now() - start) };
+    } catch (error) {
+      run.coldOffline = { appStarts: false, failure: error.message.split("\n")[0] };
+    }
+    await cold.setOffline(false);
+    await coldPage.goto(origin);
+    await coldPage.locator("#appStartupGuard[aria-busy='false']").waitFor({ state: "attached", timeout: 5000 });
+    run.coldOffline.onlineAppStarts = await coldPage.locator("#editor").isVisible();
+    if (!run.coldOffline.onlineAppStarts)
+      run.coldOffline.onlineGuard = await coldPage.locator("#appStartupGuard").innerText();
+    await coldPage.goto(workspace);
+    const title = await coldPage.evaluate(async () => {
+      const { readSource } = await import("./storage.js");
+      const { decode } = await import("./archive.js");
+      const snapshot = await readSource(true, async () => true);
+      return (await decode(snapshot.file)).state.notes.find(({ id }) => id === "bb-note")?.title;
+    });
+    assert.equal(title, "changed together");
+    run.coldOffline.onlineDatabaseReadback = true;
+  }
   run.sourceSha = hash(captured.file);
   run.checkpointSha = hash(await fs.readFile(before));
-  run.browser = await page.evaluate(() => navigator.userAgent);
+  run.browser = await again.evaluate(() => navigator.userAgent);
   run.status = "PASS";
   if (process.env.MEMO_BACKUP_EVIDENCE) {
     const output = path.resolve(process.env.MEMO_BACKUP_EVIDENCE, engine);
     await fs.mkdir(output, { recursive: true });
+    await fs.writeFile(path.join(output, "synthetic-commit.json"), record, { flag: "wx" });
     for (const [name, srcFile] of [
       ["source.mnbackup", captured.out],
       ["partial.mnbackup", partial.out],
