@@ -31,8 +31,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Install Playwright runtime for existing pinned browsers
-        run: python -m pip install playwright==1.62.1
+      - name: Install locked Playwright execution dependencies
+        run: |
+          npm ci --ignore-scripts
+          python -m pip install playwright==1.62.0
       - name: Verify candidate identity, unit contract, and browser data
         shell: bash
         env:
@@ -43,7 +45,7 @@ jobs:
           git rev-parse HEAD 'HEAD^{tree}' | tee dw-eg-evidence/identity.txt
           sha256sum attachment-storage-preview.js app.js emergency-json-restore.js research/local-attachment-dw-eg/products.py | tee dw-eg-evidence/source-sha256.txt
           node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js | tee dw-eg-evidence/contracts.log
-          executable="$(python -c 'from playwright.sync_api import sync_playwright; import sys; p=sync_playwright().start(); print(getattr(p, sys.argv[1]).executable_path); p.stop()' "$ENGINE")"
+          executable="$(node -e 'console.log(require("playwright")[process.argv[1]].executablePath())' "$ENGINE")"
           python research/local-attachment-dw-eg/products.py "$ENGINE" "$executable" | tee dw-eg-evidence/browser.json
       - uses: actions/upload-artifact@v6
         if: always()
