@@ -2,7 +2,7 @@ name: DW-EG Windows-local candidate regression
 on:
   push:
     branches: [research/dw-eg-windows-local-20261209]
-    paths: ['.github/workflows/local-attachment-dw-eg.yml', 'research/local-attachment-dw-eg/**', 'attachment-storage-preview.js', 'app.js']
+    paths: ['.github/workflows/local-attachment-dw-eg.yml', 'research/local-attachment-dw-eg/**', 'attachment-storage-preview.js', 'app.js', 'index.html', 'version.test.js', 'note-conflict-custom-writers.test.js']
 permissions:
   contents: read
 concurrency:
@@ -44,7 +44,7 @@ jobs:
           mkdir -p dw-eg-evidence
           git rev-parse HEAD 'HEAD^{tree}' | tee dw-eg-evidence/identity.txt
           sha256sum attachment-storage-preview.js app.js emergency-json-restore.js research/local-attachment-dw-eg/products.py | tee dw-eg-evidence/source-sha256.txt
-          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js | tee dw-eg-evidence/contracts.log
+          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js note-conflict-custom-writers.test.js version.test.js | tee dw-eg-evidence/contracts.log
           executable="$(node -e 'console.log(require("playwright")[process.argv[1]].executablePath())' "$ENGINE")"
           python research/local-attachment-dw-eg/products.py "$ENGINE" "$executable" | tee dw-eg-evidence/browser.json
       - uses: actions/upload-artifact@v6

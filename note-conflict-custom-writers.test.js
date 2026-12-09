@@ -60,7 +60,7 @@ function fixture({ stale = true, fail = null, hold = false, empty = false } = {}
     maybeFinish(); return tx;
   } };
   const bases = new Map([[base.id, structuredClone(base)]]);
-  const context = vm.createContext({ db, noteSaveBases: bases, noteConflictStates: new Map(), noteConflictStore: conflict,
+  const context = vm.createContext({ db, isAttachmentStoragePreview: false, noteSaveBases: bases, noteConflictStates: new Map(), noteConflictStore: conflict,
     noteConflictOwnerId: "synthetic-owner", noteConflictAttemptId: note => `attempt-${note.id}`,
     normalizeNoteRevision: n => Number(n) || 0, cloneNoteSnapshot: structuredClone, mergeStoredCodexThread,
     STORE_NAME: "notes", COLLECTION_STORE_NAME: "collections", ATTACHMENT_STORE_NAME: "attachments",
