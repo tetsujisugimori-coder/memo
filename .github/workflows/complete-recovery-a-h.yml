@@ -1,0 +1,39 @@
+name: Complete recovery A-H scoped
+on:
+  push:
+    branches: [research/complete-recovery-a-h-20261209]
+    paths:
+      - '.github/workflows/complete-recovery-a-h.yml'
+      - 'backup-workspace/recovery-check.*'
+      - 'backup-workspace/index.html'
+      - 'research/memo-ah-complete-recovery/**'
+permissions:
+  contents: read
+jobs:
+  detached-and-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run confirmed filesystem and existing policy controls
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          git log -1 --format='%H %T' | tee ci-evidence/checkout.txt
+          node --version | tee -a ci-evidence/checkout.txt
+          node --check backup-workspace/recovery-check.js
+          MEMO_SOURCE="$PWD" node --test research/memo-ah-complete-recovery/detached-commit.test.cjs research/memo-es-fd/complete-generation-preflight.test.cjs local-generation.test.cjs | tee ci-evidence/controls.tap
+          (cd ci-evidence && sha256sum checkout.txt controls.tap > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: complete-recovery-scoped-controls
+          path: ci-evidence
+          retention-days: 14
