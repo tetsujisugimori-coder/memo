@@ -1,0 +1,9 @@
+#recovery-check { padding: 1rem; border: 1px solid GrayText; border-radius: .65rem; margin-block: 1rem; }
+#recovery-check .recovery-fields { display: grid; align-items: start; gap: .65rem; }
+#recovery-check label { display: grid; gap: .2rem; min-width: 0; }
+#recovery-check input { box-sizing: border-box; width: 100%; min-height: 2.5rem; }
+#recovery-check button { min-height: 2.75rem; margin-inline: 0; }
+#recovery-check-result { display: block; border-inline-start: .25rem solid GrayText; padding: .55rem .75rem; background: color-mix(in srgb, Canvas 89%, CanvasText); }
+#recovery-check-result[data-state=blocked] { border-color: #b84e33; }
+#recovery-check-result[data-state=matches] { border-color: #327b65; }
+@media (min-width: 42rem) { #recovery-check .recovery-fields { grid-template-columns: 1fr 1fr; } }
