@@ -642,7 +642,7 @@ test("最後に書いたハッシュと異なる外部変更を自動上書き�
 });
 
 test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", () => {
-  assert.match(html, /local-save-state\.js\?v=0\.5\.0-6/);
+  assert.match(html, /local-save-state\.js\?v=0\.5\.0-7/);
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);

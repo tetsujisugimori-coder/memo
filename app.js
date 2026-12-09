@@ -3197,7 +3197,7 @@ async function initializeLocalFolderSaving(epoch = localFolderInitEpoch) {
   localSavePermissionApprovedGeneration = generation;
   localSaveState = createLocalSaveState({
     ...localSaveState,
-    status: localSaveState.pendingChanges || localWorkspaceChangeVersion > 0 || !localSaveState.lastSuccessAt ? "pending" : "saved",
+    status: localSaveState.pendingChanges || localWorkspaceChangeVersion > 0 || !localSaveState.lastSuccessAt ? "pending" : "connected-unverified",
     directoryName: localDirectoryHandle.name,
     pendingChanges: localSaveState.pendingChanges || localWorkspaceChangeVersion > 0,
     requiresUserAction: false
@@ -3847,48 +3847,83 @@ async function reconnectLocalSaveFolder() {
   const epoch = ++localFolderInitEpoch;
   localSavePermissionApprovedGeneration = -1;
   const request = createLocalSaveRequest("reconnect");
+  const current = () => epoch === localFolderInitEpoch && localSaveRequestIsCurrent(request);
+  const previous = localSaveState;
+  const record = (stage, value, start) => startupJournal.record(stage, value, performance.now() - start);
+  let stage = "reconnectPermission";
+  let start = performance.now();
+  let connected = false;
+  // A user may need time to answer the browser prompt, unlike a passive startup query.
+  // Retain the short deadline for the DB and directory probes. A late grant never
+  // authorizes this attempt, and concurrent actions cannot borrow a pending grant.
+  localFolderSelectionInProgress = true;
+  setLocalSaveState("permission-checking", {
+    errorCode: "", errorMessage: "ブラウザーが許可を尋ねたら、この保存先だけを選んで応答してください。メモの編集は続けられます。"
+  }, { persist: false });
   try {
-    const permission = await startupResilience.withDeadline(
-      () => localFs.requestPermission(request.directoryHandle, "readwrite"),
-      startupResilience.LIMITS.permission, "reconnectPermission"
-    );
-    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
+    const activation = window.navigator?.userActivation;
+    record(stage, activation ? (activation.isActive ? "start:user-active" : "start:user-inactive") : "start:activation-unknown", start);
+    const response = localFs.requestPermission(request.directoryHandle, "readwrite");
+    const permission = await startupResilience.withDeadline(() => response, 30000, stage);
+    if (!current()) return false;
+    record(stage, permission === "granted" ? "granted" : permission === "denied" ? "denied" : "not-granted", start);
     if (permission !== "granted") {
-      const denied = Object.assign(new Error("保存先への読み書き権限が許可されませんでした"), { code: "permission" });
-      const failure = classifyLocalSaveFailure(denied);
-      recordLocalConfigFailure(denied, "reconnectPermission");
-      setLocalSaveState(failure.status, { directoryName: localDirectoryHandle.name, ...failure }, { persist: false });
+      setLocalSaveState("permission-required", { errorCode: "permission", errorMessage: "ブラウザーで保存先への読み書きが許可されていません。" }, { persist: false });
       return false;
     }
+    stage = "verifyLocalTarget";
+    start = performance.now();
+    record(stage, "start", start);
     const storedState = await startupResilience.withDeadline(
       () => localFs.verifyLocalTarget(db, LOCAL_CONFIG_STORE_NAME, request.targetBinding),
-      startupResilience.LIMITS.localConfig, "verifyLocalTarget"
+      startupResilience.LIMITS.localConfig, stage
     );
-    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
+    if (!current()) return false;
+    record(stage, "complete", start);
+    stage = "verifyLocalDirectoryRead";
+    start = performance.now();
+    record(stage, "start", start);
+    await startupResilience.withDeadline(async () => {
+      // Confirm the actual granted handle can still enumerate its directory.
+      // Never create a directory or record a path, entry name or body here.
+      await request.directoryHandle.keys().next();
+    }, startupResilience.LIMITS.localConfig, stage);
+    if (!current()) return false;
+    record(stage, "complete", start);
     localSavePermissionApprovedGeneration = localSaveTargetGeneration;
-    const status = localSaveState.pendingChanges || storedState?.pendingChanges || !localSaveState.lastSuccessAt ? "pending" : "saved";
+    const status = localSaveState.pendingChanges || storedState?.pendingChanges || !previous.lastSuccessAt ? "pending" : "connected-unverified";
     setLocalSaveState(status, {
-      directoryName: localDirectoryHandle.name,
-      lastSuccessAt: localSaveState.lastSuccessAt,
-      errorCode: "",
-      errorMessage: "",
-      requiresUserAction: false
+      directoryName: localDirectoryHandle.name, lastSuccessAt: previous.lastSuccessAt,
+      errorCode: "", errorMessage: "", requiresUserAction: false
     }, { persist: false });
-    localFolderStatus.textContent = "再接続しました。外部変更の確認または保存は、対応するボタンを押したときに実行します。";
+    connected = true;
     return true;
   } catch (error) {
-    if (epoch !== localFolderInitEpoch || !localSaveRequestIsCurrent(request)) return false;
-    recordLocalConfigFailure(error, "reconnectPermission");
+    if (!current()) return false;
+    record(stage, error?.code === "STARTUP_TIMEOUT" ? "timeout" : "failed", start);
+    recordLocalConfigFailure(error, stage);
     if (["write-outcome-unknown", "write-intent-pending"].includes(error?.code)) {
       showLocalTargetWriteBlock(error.code);
       return false;
     }
     if (error?.code === "local-target-changed") localSaveConfigVerified = false;
-    setLocalSaveState(error?.code === "STARTUP_TIMEOUT" ? "permission-timeout" : "error", {
-      errorCode: error?.code || error?.name || "Error",
-      errorMessage: "保存先を確認できませんでした。ページを再読み込みしてください。"
+    const permissionPhase = stage === "reconnectPermission";
+    const timedOut = error?.code === "STARTUP_TIMEOUT";
+    const notAllowed = ["AbortError", "NotAllowedError", "SecurityError"].includes(error?.name);
+    setLocalSaveState(permissionPhase && timedOut ? "permission-timeout" : notAllowed ? "permission-required" : "error", {
+      errorCode: timedOut ? stage + "-timeout" : error?.code || error?.name || "Error",
+      errorMessage: permissionPhase
+        ? (timedOut ? "許可の応答を確認できませんでした。表示中の許可画面を閉じ、再接続を押してください。"
+          : "読み書きの許可が完了しませんでした。必要なら再接続してください。")
+        : stage === "verifyLocalTarget"
+          ? "登録された保存先を確認できません。ページを再読み込みしてください。"
+          : "許可は得ましたがフォルダーを読み取れません。フォルダーが移動・変更されていないか確認してください。"
     }, { persist: false });
     return false;
+  } finally {
+    localFolderSelectionInProgress = false;
+    renderLocalFolderSettings();
+    if (connected) localFolderStatus.textContent = "再接続しました。この操作ではファイルを変更していません。外部変更の確認または保存は、対応するボタンを押したときに実行します。";
   }
 }
 
@@ -4559,9 +4594,11 @@ function renderLocalFolderSettings() {
     ["選択中のフォルダ", localDirectoryHandle?.name || "未選択"],
     ["権限状態", permissionLabel],
     ["現在の状態", localSaveLabel(localSaveState.status)],
-    ["最終保存成功日時", localSaveState.lastSuccessAt ? formatDateTimeWithSeconds(localSaveState.lastSuccessAt) : "—"]
+    ["過去の実ファイルへの最終保存", localSaveState.lastSuccessAt ? formatDateTimeWithSeconds(localSaveState.lastSuccessAt) : "—"]
   ].map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join("");
-  localFolderStatus.textContent = localSaveState.errorMessage || support.reason || (localSaveSettings.enabled
+  localFolderStatus.textContent = localSaveState.errorMessage || support.reason || (localSaveState.status === "connected-unverified"
+    ? "フォルダーには接続しています。現在の実ファイルが最新かは未確認です。外部Markdownを再スキャンできます。"
+    : localSaveSettings.enabled
     ? "本文はブラウザへ自動保存されます。ローカルファイルは「ローカルへ保存」を押したときだけ更新します。"
     : "ローカル保存は無効です。");
 }
@@ -16678,6 +16715,7 @@ function renderSaveStatusPopovers(browser, local) {
     const description = local.state === "unconfigured" ? "ローカルフォルダ保存はまだ設定されていません。"
       : local.state === "unsupported" ? local.notice
         : local.state === "saved" ? `「${local.directoryName}」へ保存済みです。`
+          : local.state === "connected-unverified" ? "保存先は接続済みですが、現在のファイルは未照合です。"
           : local.notice || `「${local.directoryName || "選択フォルダ"}」への保存状態を確認してください。`;
     localSavePopoverBody.innerHTML = statusPopoverMarkup("ローカル保存", local, description, '<button type="button" data-open-local-settings>ローカル保存設定を開く</button>');
   }
@@ -16719,7 +16757,7 @@ function renderSaveStatus() {
   renderTimestamp(localSaveSuccessTime, local.savedAt, formatSaveSuccessTime);
   renderTimestamp(browserSaveSuccessTime, browser.savedAt, formatSaveSuccessTime);
   if (combinedSaveStatusBtn) {
-    const localNeedsAttention = ["error", "conflict", "permission-required", "permission-checking", "permission-timeout", "save-unknown", "pending", "saving"].includes(local.state);
+    const localNeedsAttention = ["error", "conflict", "permission-required", "permission-checking", "permission-timeout", "save-unknown", "pending", "saving", "connected-unverified"].includes(local.state);
     const combinedState = localNeedsAttention ? local.state : browser.state;
     const combinedLabel = localNeedsAttention ? local.label : browser.label;
     combinedSaveStatusBtn.dataset.state = combinedState;

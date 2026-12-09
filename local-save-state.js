@@ -10,8 +10,9 @@
   const STATUS_LABELS = Object.freeze({
     unconfigured: "未設定",
     saving: "保存中",
-    saved: "保存済み",
-    pending: "要保存",
+    saved: "実ファイルへ保存済み",
+    "connected-unverified": "接続済み・実ファイル未照合",
+    pending: "実ファイルへの保存待ち",
     "permission-checking": "権限確認中",
     "permission-timeout": "権限確認タイムアウト",
     "save-unknown": "保存結果不明",
