@@ -1,0 +1,52 @@
+name: DL-DV isolated attachment verification
+on:
+  push:
+    branches: [research/local-attachment-dl-dv-20261209]
+    paths:
+      - research/local-attachment-dl-dv/**
+      - .github/workflows/local-attachment-dl-dv.yml
+permissions:
+  contents: read
+concurrency:
+  group: local-attachment-dl-dv-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --user 1001 --ipc=host
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    env:
+      DL_ENGINE: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install locked runtime
+        run: npm ci --ignore-scripts
+      - name: Run scoped isolation checks
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          mkdir -p dl-dv-evidence
+          git rev-parse HEAD 'HEAD^{tree}' | tee dl-dv-evidence/identity.txt
+          node --version | tee dl-dv-evidence/node.txt
+          sha256sum research/local-attachment-dl-dv/* | tee dl-dv-evidence/source-sha256.txt
+          node --test research/local-attachment-dl-dv/attachment-store.test.mjs | tee dl-dv-evidence/node.log
+          node research/local-attachment-dl-dv/browser-check.mjs | tee dl-dv-evidence/browser.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dl-dv-${{ matrix.browser }}
+          path: dl-dv-evidence/
+          retention-days: 14
