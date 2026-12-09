@@ -1,0 +1,56 @@
+name: EH-ER Windows-local recovery candidate
+on:
+  push:
+    branches: [research/eh-er-windows-recovery-20261209]
+    paths: ['.github/workflows/local-recovery-eh-er.yml', 'research/memo-eh-er/reconnect-contract.cjs', 'app.js', 'index.html', 'local-save-state.js']
+permissions:
+  contents: read
+concurrency:
+  group: local-recovery-eh-er-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --user 1001 --ipc=host
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install locked Playwright execution dependencies
+        run: |
+          npm ci --ignore-scripts
+          python -m pip install playwright==1.62.0
+      - name: Verify candidate identity, unit contract, and browser data
+        shell: bash
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          mkdir -p eh-er-evidence
+          git rev-parse HEAD 'HEAD^{tree}' | tee eh-er-evidence/identity.txt
+          sha256sum attachment-storage-preview.js app.js emergency-json-restore.js research/local-attachment-dw-eg/products.py research/memo-eh-er/reconnect-contract.cjs | tee eh-er-evidence/source-sha256.txt
+          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js note-conflict-custom-writers.test.js version.test.js | tee eh-er-evidence/contracts.log
+          node research/memo-eh-er/reconnect-contract.cjs | tee eh-er-evidence/reconnect-contract.log
+          executable="$(node -e 'console.log(require("playwright")[process.argv[1]].executablePath())' "$ENGINE")"
+          python research/local-attachment-dw-eg/products.py "$ENGINE" "$executable" | tee eh-er-evidence/browser.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: eh-er-${{ matrix.engine }}
+          path: eh-er-evidence/
+          retention-days: 14
