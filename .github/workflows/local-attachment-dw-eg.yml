@@ -1,0 +1,53 @@
+name: DW-EG Windows-local candidate regression
+on:
+  push:
+    branches: [research/dw-eg-windows-local-20261209]
+    paths: ['.github/workflows/local-attachment-dw-eg.yml', 'research/local-attachment-dw-eg/**', 'attachment-storage-preview.js', 'app.js']
+permissions:
+  contents: read
+concurrency:
+  group: local-attachment-dw-eg-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    container:
+      image: mcr.microsoft.com/playwright:v1.62.1-noble@sha256:dcc5531e97840b9b5e794f2814476b21571c5124a3fca2267d73041f56e7580e
+      options: --user 1001 --ipc=host
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-identity
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Playwright runtime for existing pinned browsers
+        run: python -m pip install playwright==1.62.1
+      - name: Verify candidate identity, unit contract, and browser data
+        shell: bash
+        env:
+          ENGINE: ${{ matrix.engine }}
+        run: |
+          set -euo pipefail
+          mkdir -p dw-eg-evidence
+          git rev-parse HEAD 'HEAD^{tree}' | tee dw-eg-evidence/identity.txt
+          sha256sum attachment-storage-preview.js app.js emergency-json-restore.js research/local-attachment-dw-eg/products.py | tee dw-eg-evidence/source-sha256.txt
+          node --test attachment-storage-preview.test.cjs emergency-json-restore.test.cjs startup-resilience.test.cjs attachment-utils.test.js note-tombstone.test.js backup-integrity.test.cjs local-save.test.js | tee dw-eg-evidence/contracts.log
+          executable="$(python -c 'from playwright.sync_api import sync_playwright; import sys; p=sync_playwright().start(); print(getattr(p, sys.argv[1]).executable_path); p.stop()' "$ENGINE")"
+          python research/local-attachment-dw-eg/products.py "$ENGINE" "$executable" | tee dw-eg-evidence/browser.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: dw-eg-${{ matrix.engine }}
+          path: dw-eg-evidence/
+          retention-days: 14
