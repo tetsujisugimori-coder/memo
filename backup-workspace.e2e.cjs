@@ -582,6 +582,14 @@ async function main() {
   await again.waitForFunction(() => !document.querySelector("#checkpoint").disabled);
   assert.match(await again.locator("#preview").innerText(), /部分バックアップ/);
   run.cases.push("an existing draft from a complete generation still produces a partial rescue plan");
+  const draftCheckpoint = again.waitForEvent("download");
+  await again.locator("#checkpoint").click();
+  await draftCheckpoint;
+  assert.equal(await again.locator("#confirm").isDisabled(), false);
+  await again.locator("#notes").selectOption({ label: "架空" });
+  assert.equal(await again.locator("#confirm").isDisabled(), true);
+  assert.equal(await again.locator("#export-rescue").isDisabled(), true);
+  run.cases.push("changing a saved draft selection invalidates a staged rescue before approval");
   const isolated = await profile("rescue"), rescue = isolated.pages()[0];
   await rescue.goto(workspace);
   await rescue.locator("#rescue-file").setInputFiles(captured.out);

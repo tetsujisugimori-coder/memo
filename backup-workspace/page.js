@@ -252,6 +252,7 @@ action("view", "click", () => {
 });
 $("notes").addEventListener("change", () => {
   rescueExport = null;
+  if (plan && plan === rescuePackage?.plan) invalidatePlan();
   buttons();
 });
 action("asset", "click", () => {
