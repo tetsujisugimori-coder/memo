@@ -353,11 +353,16 @@ function combineCoverage(a, b) {
     Object.keys(captured).map((key) => [key, a[key] && b[key]]),
   );
 }
-export async function preview(db, file) {
+export async function previewRescue(db, file) {
   const incoming = await decode(file);
-  if (incoming.kind === "complete" || isTransfer(incoming.manifest))
-    throw new Error("完全バックアップには確定記録との照合が必要です");
-  return makePlan(db, incoming);
+  const [note] = incoming.state.notes;
+  const origin = note?.rescueOrigin;
+  if (incoming.kind !== "partial" || incoming.state.notes.length !== 1 ||
+      incoming.state.drafts.length || incoming.state["note-conflicts"].length ||
+      incoming.state["note-tombstones"].length || !origin?.noteId || note.id === origin.noteId ||
+      note.deletedAt != null)
+    throw new Error("資料の一括復元はできません。救済する原稿を選んでください");
+  return makePlan(db, incoming, { rescue: true });
 }
 
 export async function previewVerifiedRecovery(db, inputs) {
@@ -372,6 +377,7 @@ async function makePlan(db, incoming, authority = {}) {
   if (await get(db, "control", "pendingReadback"))
     throw new Error("SAVE_UNKNOWN: 先の世代を開いて読戻しを完了してください");
   const base = await currentWorkspace(db);
+  if (authority.rescue) checkRescueDestination(base, incoming.state.notes[0]);
   const state = await mergeProtected(base.state, incoming.state);
   const coverage = combineCoverage(base.coverage, incoming.manifest.coverage);
   const plan = {
@@ -388,6 +394,23 @@ async function makePlan(db, incoming, authority = {}) {
     coverage: { ...coverage }, checkpoint: null, staged: null, committing: false,
   });
   return plan;
+}
+
+function checkRescueDestination(base, note) {
+  const { format, generation, noteId } = note.rescueOrigin;
+  const deleted = new Set(base.state["note-tombstones"].map((row) => row.noteId));
+  if (deleted.has(note.id) || base.state.notes.some((row) => row.id === note.id))
+    throw new Error("新しい救済IDが復元先で使われています");
+  if (format === "isolated-draft") {
+    const hasDraft = base.state.drafts.some((row) => row.id === noteId) ||
+      base.state["note-conflicts"].some((row) => row.kind === "memo-conflict-draft" && row.snapshot.id === noteId);
+    if (generation !== base.id || !hasDraft)
+      throw new Error("現在の隔離世代で退避原稿を確認できません");
+    return;
+  }
+  if (!["portable-zip", "mnbackup-v1"].includes(format) || deleted.has(noteId) ||
+      base.state.notes.some((row) => row.id === noteId && row.deletedAt != null))
+    throw new Error("復元先の履歴からこの原稿の救済を停止しました");
 }
 
 function requiredPlan(db, plan) {
@@ -423,6 +446,7 @@ async function readStagedGeneration(db, id, digest) {
   if (staged?.digest !== digest)
     throw new Error("ステージング結果が一致しません");
   await verifyGeneration(id, staged, hydrate(staged.data));
+  return staged;
 }
 
 export async function checkpoint(db, plan) {
@@ -484,19 +508,21 @@ async function activatePlan(db, plan, inputs) {
   if (!check || (await sha(check)) !== checkpoint.digest)
     throw new Error("退避物の照合に失敗しました");
   const { id, digest } = staged;
-  await readStagedGeneration(db, id, digest);
-  const tx = db.transaction(["control", "checkpoints"], "readwrite"),
+  const verified = await readStagedGeneration(db, id, digest);
+  const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite"),
     done = finished(tx),
     control = tx.objectStore("control");
   let changed = false;
   const saved = tx.objectStore("checkpoints").get(checkpoint.id),
+    stagedReadback = tx.objectStore("generations").get(id),
     pending = control.get("pendingReadback"),
     active = control.get("active");
   active.onsuccess = () => {
     if (
       (active.result ?? null) !== base.id ||
       pending.result ||
-      !equalCheckpoint(saved.result, check)
+      !equalCheckpoint(saved.result, check) ||
+      !equalGeneration(stagedReadback.result, verified)
     ) {
       changed = true;
       tx.abort();
@@ -529,6 +555,18 @@ async function activatePlan(db, plan, inputs) {
       "SAVE_UNKNOWN: 確定後の読戻し結果を確認できません。自動再試行を停止しました",
     );
   }
+}
+
+function equalGeneration(actual, expected) {
+  if (!actual || actual.digest !== expected.digest || !actual.data) return false;
+  const { attachments, ...rows } = actual.data;
+  const { attachments: originals, ...originalRows } = expected.data;
+  if (!Array.isArray(attachments) || attachments.length !== originals.length ||
+      !same(rows, originalRows) || !same(actual.coverage, expected.coverage)) return false;
+  return originals.every(({ bytes, ...meta }, index) => {
+    const { bytes: savedBytes, ...savedMeta } = attachments[index];
+    return same(meta, savedMeta) && equalCheckpoint(savedBytes, bytes);
+  });
 }
 
 function equalCheckpoint(actual, expected) {

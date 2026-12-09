@@ -23,7 +23,7 @@
     <script defer src="../note-conflict-store.js"></script>
     <script defer src="../note-tombstone.js"></script>
     <script defer src="snapshot-lock.js?v=0.5.0-1"></script>
-    <script type="module" src="page.js?v=4"></script>
+    <script type="module" src="page.js?v=5"></script>
   </head>
   <body>
     <main>
@@ -83,12 +83,9 @@
       <section>
         <h2>隔離復元の確認と承認</h2>
         <p>
-          このブラウザーの隔離領域で復元します。部分バックアップはここで選べます。完全バックアップは上の照合欄から復元計画を作成してください。
+          このブラウザーの隔離領域で復元します。完全バックアップは上の照合欄から、部分バックアップは救済欄から計画を作成してください。
         </p>
-        <label
-          >部分バックアップを選択 <input type="file" id="file" accept=".mnbackup"
-        /></label>
-        <pre id="preview">ファイルを選ぶと、復元内容を確認できます。</pre>
+        <pre id="preview">照合または選択救済の結果をここに表示します。</pre>
         <button id="checkpoint" disabled>現在の隔離領域を退避し、復元予定を照合</button>
         <button id="confirm" disabled>内容を承認して隔離復元</button>
       </section>

@@ -160,8 +160,7 @@ async function main() {
   const dest = await profile("destination"),
     view = dest.pages()[0];
   await view.goto(workspace);
-  await view.locator("#file").setInputFiles(captured.out);
-  await view.waitForFunction(() => document.querySelector("#status").textContent.includes("復元計画を作成"));
+  assert.equal(await view.locator("#file").count(), 0);
   assert.equal(await view.locator("#confirm").isDisabled(), true);
   const record = await recoveryRecord(captured.file);
   await view.locator("#recovery-check-bundle").setInputFiles(captured.out);
@@ -279,7 +278,21 @@ async function main() {
         throw new Error(message + " was accepted");
       };
       await blocked("complete backup requires a verified record in storage", () =>
-        api.preview(db, verified.archive));
+        api.previewRescue(db, verified.archive));
+      const partialWithSameIds = await archive.encode(initial.state,
+        { ...initial.coverage, ownerQuiescent: false }, "partial-adverse");
+      await blocked("ordinary partial backup cannot restore original IDs", () =>
+        api.previewRescue(db, partialWithSameIds));
+      const oldSource = archive.emptyState();
+      oldSource.collections = initial.state.collections;
+      oldSource.notes = [{
+        ...initial.state.notes.find(({ id }) => id === "bb-note"), id: "synthetic-new-id",
+        rescueOrigin: { format: "mnbackup-v1", noteId: "bb-deleted" },
+      }];
+      const externalRescue = await archive.encode(oldSource,
+        { ...initial.coverage, ownerQuiescent: false }, "external-rescue");
+      await blocked("known deletion on destination prevents external rescue", () =>
+        api.previewRescue(db, externalRescue));
       await blocked("fabricated plan rejected", () =>
         api.commit(db, { checkpoint: "fabricated" }, true, verified));
       const noApproval = await api.previewVerifiedRecovery(db, verified);
@@ -302,32 +315,56 @@ async function main() {
         api.commit(db, wrongRecord, true, {
           ...verified, receiptFile: replacement, expectedHash: await archive.sha(replacement),
         }));
-      const coverage = { ...initial.coverage, ownerQuiescent: false };
-      const file = await archive.encode(initial.state, coverage, "partial-adverse");
-      const a = await api.preview(db, file),
-        b = await api.preview(db, file);
+      const generations = () => new Promise((resolve, reject) => {
+        const request = db.transaction("generations").objectStore("generations").getAllKeys();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const priorGenerations = new Set(await generations());
+      const racing = await api.previewVerifiedRecovery(db, verified);
+      await api.checkpoint(db, racing);
+      const newGeneration = (await generations()).find((id) => !priorGenerations.has(id));
+      let raced = false;
+      const transaction = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function (stores, mode, ...args) {
+        if (!raced && this === db && mode === "readwrite" &&
+            Array.isArray(stores) && stores.includes("generations") && stores.includes("control")) {
+          raced = true;
+          transaction.call(db, "generations", "readwrite").objectStore("generations").delete(newGeneration);
+        }
+        return transaction.call(this, stores, mode, ...args);
+      };
+      try {
+        await blocked("staged generation disappeared before activation, previous generation retained", () =>
+          api.commit(db, racing, true, verified));
+      } finally {
+        IDBDatabase.prototype.transaction = transaction;
+      }
+      if (!raced) throw new Error("the staging fault did not fire");
+      const a = await api.previewVerifiedRecovery(db, verified),
+        b = await api.previewVerifiedRecovery(db, verified);
       await api.checkpoint(db, a);
       await api.checkpoint(db, b);
-      await api.commit(db, a, true);
+      await api.commit(db, a, true, verified);
       try {
-        await api.commit(db, a, true);
+        await api.commit(db, a, true, verified);
         throw new Error("plan applied twice");
       } catch (err) {
         if (err.message === "plan applied twice") throw err;
         out.push("already used plan rejected");
       }
       try {
-        await api.commit(db, b, true);
+        await api.commit(db, b, true, verified);
       } catch {
         out.push("stale target rejected");
       }
-      const p = await api.preview(db, file);
+      const p = await api.previewVerifiedRecovery(db, verified);
       await api.checkpoint(db, p);
       const tx = db.transaction("checkpoints", "readwrite");
       tx.objectStore("checkpoints").put(new Uint8Array([0]), p.checkpoint);
       await new Promise((ok) => (tx.oncomplete = ok));
       try {
-        await api.commit(db, p, true);
+        await api.commit(db, p, true, verified);
       } catch {
         out.push("damaged checkpoint rejected");
       }
@@ -345,23 +382,20 @@ async function main() {
           revision: 1,
         },
       ];
-      const plan = await api.preview(
-        db,
-        await archive.encode(old, coverage, "older-source"),
-      );
+      const protectedMerge = await api.mergeProtected(initial.state, old);
       if (
-        !plan.state.notes.some((n) => n.id === "bb-deleted") &&
-        plan.state.drafts.some((d) => d.body === "old body")
+        !protectedMerge.notes.some((n) => n.id === "bb-deleted") &&
+        protectedMerge.drafts.some((d) => d.body === "old body")
       )
         out.push("old note held as a draft behind destination tombstone");
-      const corrupt = new Uint8Array(await file.arrayBuffer());
+      const corrupt = new Uint8Array(original);
       corrupt[corrupt.length - 1] ^= 1;
       try {
-        await api.preview(db, new Blob([corrupt]));
+        await api.previewVerifiedRecovery(db, { ...verified, archive: new Blob([corrupt]) });
       } catch {
         out.push("corrupt input rejected");
       }
-      const interrupted = await api.preview(db, file);
+      const interrupted = await api.previewVerifiedRecovery(db, verified);
       await api.checkpoint(db, interrupted);
       const originalGet = IDBObjectStore.prototype.get;
       let injected = false;
@@ -377,7 +411,7 @@ async function main() {
         return originalGet.call(this, key);
       };
       try {
-        await api.commit(db, interrupted, true);
+        await api.commit(db, interrupted, true, verified);
       } catch (err) {
         if (injected && err.message.includes("SAVE_UNKNOWN"))
           out.push("failed final readback remains unknown");
@@ -392,13 +426,13 @@ async function main() {
         out.push("unconfirmed generation cannot be exported");
       }
       try {
-        await api.preview(db, file);
+        await api.previewVerifiedRecovery(db, verified);
       } catch (err) {
         if (err.message.includes("SAVE_UNKNOWN"))
           out.push("restart cannot clear missing readback");
       }
       await api.inspectAndConfirm(db);
-      if ((await api.preview(db, file)).incoming.kind === "partial")
+      if ((await api.previewVerifiedRecovery(db, verified)).incoming.kind === "complete")
         out.push(
           "explicit receipt and content verification enables further restore",
         );
@@ -443,7 +477,7 @@ async function main() {
       db.close();
     }
   }, { original: [...captured.file], receipt: [...record], expectedHash: hash(record) });
-  assert.equal(adverse.out.length, 18);
+  assert.equal(adverse.out.length, 21);
   run.cases.push(...adverse.out);
   run.large = adverse.largeMs;
   run.largeBytes = adverse.largeBytes;
@@ -536,6 +570,11 @@ async function main() {
   ]);
   run.cases.push("process restart recovered isolated data");
   run.cases.push("restart preserved duplicate, case-sensitive, Japanese, empty and Windows-reserved attachment metadata and bytes");
+  await again.locator("#notes").selectOption({ label: "原稿　raw" });
+  await again.locator("#rescue").click();
+  await again.waitForFunction(() => !document.querySelector("#checkpoint").disabled);
+  assert.match(await again.locator("#preview").innerText(), /部分バックアップ/);
+  run.cases.push("an existing draft from a complete generation still produces a partial rescue plan");
   const isolated = await profile("rescue"), rescue = isolated.pages()[0];
   await rescue.goto(workspace);
   await rescue.locator("#rescue-file").setInputFiles(captured.out);
@@ -564,6 +603,8 @@ async function main() {
   assert.equal(rescued.state.notes[0].rescueOrigin.noteId, "bb-note");
   assert.equal(rescued.state.attachments.length, 6);
   assert(rescued.state.attachments.every((a) => a.memoId === rescued.state.notes[0].id));
+  await rescue.locator("#rescue-source").selectOption({ label: "原稿　raw" });
+  assert.equal(await rescue.locator("#export-rescue").isDisabled(), true);
   run.cases.push("selected rescue excluded known deletions, changed IDs, kept provenance and exported one approved note");
   if (engine === "edge" && process.env.MEMO_RECOVERY_OFFLINE) {
     await src.close();

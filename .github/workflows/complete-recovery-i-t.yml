@@ -1,0 +1,81 @@
+name: Complete recovery I-T candidate
+
+on:
+  push:
+    branches: [integrate/complete-recovery-i-t-20261209]
+    paths:
+      - '.github/workflows/complete-recovery-i-t.yml'
+      - 'backup-workspace/**'
+      - 'backup-workspace.e2e.cjs'
+      - 'research/memo-ah-complete-recovery/**'
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MEMO_SOURCE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Full Node suite
+        shell: bash
+        run: |
+          mkdir -p ci-evidence
+          git log -1 --format='%H %T' | tee ci-evidence/checkout.txt
+          node --version | tee -a ci-evidence/checkout.txt
+          node --test --test-reporter=tap | tee ci-evidence/unit.tap
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-it-unit
+          path: ci-evidence
+          retention-days: 14
+
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, browser: chromium }
+          - { os: ubuntu-24.04, browser: webkit }
+          - { os: windows-latest, browser: edge }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      MEMO_SOURCE: ${{ github.workspace }}
+      BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - if: runner.os == 'Linux'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Windows filesystem and existing preflight contracts
+        if: runner.os == 'Windows'
+        run: node --test research/memo-ah-complete-recovery/detached-commit.test.cjs research/memo-es-fd/complete-generation-preflight.test.cjs local-generation.test.cjs
+      - name: Recovery product route and isolated synthetic regressions
+        shell: bash
+        run: |
+          mkdir -p ci-evidence
+          git log -1 --format='%H %T' | tee ci-evidence/checkout.txt
+          node --version | tee -a ci-evidence/checkout.txt
+          node backup-workspace.e2e.cjs "$BROWSER" | tee ci-evidence/recovery.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: recovery-it-${{ matrix.browser }}
+          path: ci-evidence
+          retention-days: 14

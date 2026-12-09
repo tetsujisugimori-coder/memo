@@ -8,7 +8,7 @@ import {
   openWorkspace,
   currentWorkspace,
   inspectAndConfirm,
-  preview,
+  previewRescue,
   previewVerifiedRecovery,
   checkpoint,
   commit,
@@ -95,7 +95,7 @@ function buttons() {
   $("rescue-source").disabled = !rescueSource || busy;
   $("prepare-rescue").disabled = !$("rescue-source").value || busy;
   $("export-rescue").disabled = !rescueExport || busy;
-  for (const id of ["file", "rescue-file", "capture", "inspect", "quiet",
+  for (const id of ["rescue-file", "capture", "inspect", "quiet",
     "start-transfer", "source-request", "transfer-freeze", "issue-transfer", "transfer-file",
     "transfer-digest", "preview-transfer"])
     $(id).disabled = busy;
@@ -116,17 +116,6 @@ function action(id, event, fn) {
   });
 }
 const label = (kind) => (kind === "complete" ? "完全" : "部分");
-async function showPlan(file) {
-  plan = null;
-  completePlan = false;
-  $("preview").textContent = "検証中";
-  const checked = await decode(file);
-  if (isTransfer(checked.manifest))
-    throw new Error("移行ファイルは「移行先で照合して内容を確認」から開いてください");
-  if (checked.kind === "complete")
-    throw new Error("上の「別に保管した記録でバックアップを照合」から復元計画を作成してください");
-  displayPlan(await preview(await workspace(), file));
-}
 function displayPlan(p) {
   plan = p;
   const s = p.state,
@@ -216,7 +205,7 @@ action("issue-transfer", "click", async () => {
 action("preview-transfer", "click", async () => {
   invalidatePlan();
   clearRescueSource();
-  $("file").value = $("rescue-file").value = "";
+  $("rescue-file").value = "";
   const p = await previewTransfer(await workspace(), $("transfer-file").files[0],
     targetRequest, $("transfer-digest").value.trim());
   displayPlan(p);
@@ -224,18 +213,11 @@ action("preview-transfer", "click", async () => {
 action("prepare-recovery", "click", async () => {
   invalidatePlan();
   clearRescueSource();
-  $("file").value = $("rescue-file").value = "";
+  $("rescue-file").value = "";
   if (!recovery.matches()) throw new Error("バックアップと確定記録を照合してください");
   const p = await previewVerifiedRecovery(await workspace(), recovery.inputs());
   completePlan = true;
   displayPlan(p);
-});
-action("file", "change", async () => {
-  clearRescueSource();
-  $("rescue-file").value = "";
-  plan = null;
-  const file = $("file").files[0];
-  if (file) await showPlan(file);
 });
 action("checkpoint", "click", async () => {
   const f = await checkpoint(db, plan);
@@ -280,10 +262,11 @@ action("download-checkpoint", "click", async () =>
   ),
 );
 action("rescue", "click", async () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const row = rows[Number($("notes").value)];
   if (!row?.draft) return;
-  await planRescue(row, view.state, view.coverage, {
+  await planRescue(row, view.state, {
     format: "isolated-draft",
     generation: view.id,
   });
@@ -291,6 +274,7 @@ action("rescue", "click", async () => {
 
 function clearRescueSource() {
   rescueSource = null;
+  rescueExport = null;
   $("rescue-source").replaceChildren();
   $("rescue-text").textContent = "";
 }
@@ -302,8 +286,7 @@ function eligibleRescueRows(state, rows) {
 
 action("rescue-file", "change", async () => {
   clearRescueSource();
-  $("file").value = "";
-  plan = null;
+  invalidatePlan();
   $("preview").textContent = "原稿を選んでください。";
   const file = $("rescue-file").files[0];
   if (!file) return;
@@ -354,7 +337,8 @@ action("rescue-file", "change", async () => {
 });
 
 $("rescue-source").addEventListener("change", () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const value = $("rescue-source").value;
   const row = value ? rescueSource?.choices[Number(value)] : null;
   if (row) {
@@ -380,20 +364,19 @@ $("rescue-source").addEventListener("change", () => {
 });
 
 action("prepare-rescue", "click", async () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const value = $("rescue-source").value;
   if (!value || !rescueSource) return;
   const row = rescueSource.choices[Number(value)];
   if (row.missing) throw new Error("選んだ原稿の添付を確認できません。元のファイルを保持してください。");
-  await planRescue(row, rescueSource.state, {
-    stores:false, soleClient:false, draftsStable:false, settingsStable:false, externalSettled:false, ownerQuiescent:false
-  }, rescueSource.origin);
+  await planRescue(row, rescueSource.state, rescueSource.origin);
 });
 action("export-rescue", "click", () => {
   if (rescueExport) save(rescueExport, "memo-isolated-rescue.mnbackup");
 });
 
-async function planRescue(row, sourceState, coverage, origin) {
+async function planRescue(row, sourceState, origin) {
   const now = Date.now(),
     state = emptyState(),
     id = crypto.randomUUID(),
@@ -447,7 +430,10 @@ async function planRescue(row, sourceState, coverage, origin) {
       rescueOrigin: { ...origin, noteId: note.id },
     },
   ];
-  const file = await encode(state, coverage, id);
-  await showPlan(file);
+  const file = await encode(state, {
+    stores: false, soleClient: false, draftsStable: false, settingsStable: false,
+    externalSettled: false, ownerQuiescent: false,
+  }, id);
+  displayPlan(await previewRescue(await workspace(), file));
   rescuePackage = { plan, file };
 }
