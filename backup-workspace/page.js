@@ -1,4 +1,4 @@
-import { emptyState, encode, decode, coverageOf, sha } from "./archive.js";
+import { emptyState, decode, coverageOf, sha } from "./archive.js";
 import { bindRecoveryCheck } from "./recovery-check.js";
 import {
   readSource,
@@ -250,7 +250,10 @@ action("export", "click", async () =>
 action("view", "click", () => {
   $("body").textContent = rows[Number($("notes").value)].note.body;
 });
-$("notes").addEventListener("change", buttons);
+$("notes").addEventListener("change", () => {
+  rescueExport = null;
+  buttons();
+});
 action("asset", "click", () => {
   const r = view.state.attachments[Number($("assets").value)];
   save(r.blob, r.fileName);
@@ -313,6 +316,7 @@ action("rescue-file", "change", async () => {
       }
       return {note, missing:missingAttachmentPaths?.length > 0};
     });
+    state.notes = choices.map(({ note }) => note);
   } else {
     const decoded = await decode(file);
     state = decoded.state;
@@ -377,63 +381,7 @@ action("export-rescue", "click", () => {
 });
 
 async function planRescue(row, sourceState, origin) {
-  const now = Date.now(),
-    state = emptyState(),
-    id = crypto.randomUUID(),
-    note = row.note;
-  const groups = new Map(sourceState.collections.map(group => [group.id, group]));
-  let collection = groups.get(note.collectionId);
-  if (!collection && note.collectionId && note.collectionId !== "system-unclassified")
-    throw new Error("原稿の所属先を確認できません");
-  // Older ZIPs can omit the system collection. Give that selection its own
-  // group rather than inventing metadata for the reserved system ID.
-  collection ??= groups.get("system-unclassified") || {
-    id: crypto.randomUUID(), name: "救済（所属なし）", parentId: null,
-  };
-  const seen = new Set();
-  for (let group = collection; group; group = groups.get(group.parentId)) {
-    if (seen.has(group.id) || (group.parentId && !groups.has(group.parentId))) throw new Error("所属先の階層を確認できません");
-    seen.add(group.id);
-    state.collections.push(group);
-  }
-  const tags = note.tags || [];
-  state.tags = sourceState.tags.filter(tag => tags.includes(tag.id));
-  const attachmentUtils = globalThis.MemoNexusAttachmentUtils,
-    replacements = [];
-  const owned = new Map(sourceState.attachments.filter(a => a.memoId === note.id).map(a => [a.id, a]));
-  const wanted = new Set(attachmentUtils.extractAttachmentReferenceIds(note.body));
-  if (!row.draft) for (const assetId of owned.keys()) wanted.add(assetId);
-  for (const priorId of wanted) {
-    const source = owned.get(priorId);
-    if (!source)
-      throw new Error("原稿の添付本体を確認できません。原稿を保持しました");
-    const newId = crypto.randomUUID();
-    replacements.push({ sourceId: priorId, id: newId });
-    state.attachments.push({ ...source, id: newId, memoId: id });
-  }
-  if (tags.some((tag) => !state.tags.some((row) => row.id === tag)))
-    throw new Error("原稿のタグ定義が不足しています");
-  state.notes = [
-    {
-      id,
-      title: note.title,
-      body: attachmentUtils.remapImportedAttachmentReferences(
-        note.body,
-        replacements,
-      ),
-      revision: 0,
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-      collectionId: collection.id,
-      tags,
-      rescueOrigin: { ...origin, noteId: note.id },
-    },
-  ];
-  const file = await encode(state, {
-    stores: false, soleClient: false, draftsStable: false, settingsStable: false,
-    externalSettled: false, ownerQuiescent: false,
-  }, id);
-  displayPlan(await previewRescue(await workspace(), file));
-  rescuePackage = { plan, file };
+  const result = await previewRescue(await workspace(), { row, sourceState, origin });
+  displayPlan(result.plan);
+  rescuePackage = result;
 }

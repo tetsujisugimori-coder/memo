@@ -285,14 +285,21 @@ async function main() {
         api.previewRescue(db, partialWithSameIds));
       const oldSource = archive.emptyState();
       oldSource.collections = initial.state.collections;
-      oldSource.notes = [{
-        ...initial.state.notes.find(({ id }) => id === "bb-note"), id: "synthetic-new-id",
-        rescueOrigin: { format: "mnbackup-v1", noteId: "bb-deleted" },
-      }];
-      const externalRescue = await archive.encode(oldSource,
-        { ...initial.coverage, ownerQuiescent: false }, "external-rescue");
+      oldSource.tags = initial.state.tags;
+      const deleted = { ...initial.state.notes.find(({ id }) => id === "bb-note"), id: "bb-deleted" };
+      oldSource.notes = [deleted];
       await blocked("known deletion on destination prevents external rescue", () =>
-        api.previewRescue(db, externalRescue));
+        api.previewRescue(db, { row: { note: deleted }, sourceState: oldSource, origin: { format: "mnbackup-v1" } }));
+      const previouslyRescued = { ...deleted, id: "rescue-export-id",
+        rescueOrigin: { format: "mnbackup-v1", noteId: "intermediate-id", originalNoteId: "bb-deleted" } };
+      await blocked("rescue export keeps the original deletion boundary", () =>
+        api.previewRescue(db, { row: { note: previouslyRescued }, sourceState: { ...oldSource, notes: [previouslyRescued] },
+          origin: { format: "mnbackup-v1" } }));
+      const fakeDraft = { ...initial.state.drafts[0], body: "unrelated substituted draft" };
+      await blocked("unrelated data cannot pose as a saved isolated draft", () =>
+        api.previewRescue(db, { row: { draft: true, note: fakeDraft },
+          sourceState: { ...oldSource, drafts: [fakeDraft] },
+          origin: { format: "isolated-draft", generation: initial.id } }));
       await blocked("fabricated plan rejected", () =>
         api.commit(db, { checkpoint: "fabricated" }, true, verified));
       const noApproval = await api.previewVerifiedRecovery(db, verified);
@@ -477,7 +484,7 @@ async function main() {
       db.close();
     }
   }, { original: [...captured.file], receipt: [...record], expectedHash: hash(record) });
-  assert.equal(adverse.out.length, 21);
+  assert.equal(adverse.out.length, 23);
   run.cases.push(...adverse.out);
   run.large = adverse.largeMs;
   run.largeBytes = adverse.largeBytes;

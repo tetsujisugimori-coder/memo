@@ -353,16 +353,91 @@ function combineCoverage(a, b) {
     Object.keys(captured).map((key) => [key, a[key] && b[key]]),
   );
 }
-export async function previewRescue(db, file) {
-  const incoming = await decode(file);
-  const [note] = incoming.state.notes;
-  const origin = note?.rescueOrigin;
-  if (incoming.kind !== "partial" || incoming.state.notes.length !== 1 ||
-      incoming.state.drafts.length || incoming.state["note-conflicts"].length ||
-      incoming.state["note-tombstones"].length || !origin?.noteId || note.id === origin.noteId ||
-      note.deletedAt != null)
+export async function previewRescue(db, { row, sourceState, origin }) {
+  if (!row || !sourceState || !origin)
     throw new Error("資料の一括復元はできません。救済する原稿を選んでください");
-  return makePlan(db, incoming, { rescue: true });
+  row = structuredClone(row);
+  origin = structuredClone(origin);
+  const upstreamId = row.note.rescueOrigin?.originalNoteId ?? row.note.rescueOrigin?.noteId ?? row.note.id;
+  const sourceIds = new Set([row.note.id, upstreamId]);
+  if (origin.format === "isolated-draft") {
+    const current = await currentWorkspace(db);
+    if (!row.draft || origin.generation !== current.id)
+      throw new Error("現在の隔離世代で退避原稿を確認できません");
+    sourceState = current.state;
+  } else if (sourceState["note-tombstones"].some(({ noteId }) => sourceIds.has(noteId))) {
+    throw new Error("出典で完全削除済みの原稿は選べません");
+  }
+  if (!memberRescueRows(sourceState, row.draft).some((source) => same(source, row.note)))
+    throw new Error("選んだ原稿と出典が一致しません");
+  const now = Date.now(),
+    state = emptyState(),
+    id = crypto.randomUUID(),
+    note = row.note;
+  const groups = new Map(sourceState.collections.map(group => [group.id, group]));
+  let collection = groups.get(note.collectionId);
+  if (!collection && note.collectionId && note.collectionId !== "system-unclassified")
+    throw new Error("原稿の所属先を確認できません");
+  // Older ZIPs can omit the system collection. Give that selection its own
+  // group rather than inventing metadata for the reserved system ID.
+  collection ??= groups.get("system-unclassified") || {
+    id: crypto.randomUUID(), name: "救済（所属なし）", parentId: null,
+  };
+  const seen = new Set();
+  for (let group = collection; group; group = groups.get(group.parentId)) {
+    if (seen.has(group.id) || (group.parentId && !groups.has(group.parentId))) throw new Error("所属先の階層を確認できません");
+    seen.add(group.id);
+    state.collections.push(group);
+  }
+  const tags = note.tags || [];
+  state.tags = sourceState.tags.filter(tag => tags.includes(tag.id));
+  const attachmentUtils = globalThis.MemoNexusAttachmentUtils,
+    replacements = [];
+  const owned = new Map(sourceState.attachments.filter(a => a.memoId === note.id).map(a => [a.id, a]));
+  const wanted = new Set(attachmentUtils.extractAttachmentReferenceIds(note.body));
+  if (!row.draft) for (const assetId of owned.keys()) wanted.add(assetId);
+  for (const priorId of wanted) {
+    const source = owned.get(priorId);
+    if (!source)
+      throw new Error("原稿の添付本体を確認できません。原稿を保持しました");
+    const newId = crypto.randomUUID();
+    replacements.push({ sourceId: priorId, id: newId });
+    state.attachments.push({ ...source, id: newId, memoId: id });
+  }
+  if (tags.some((tag) => !state.tags.some((row) => row.id === tag)))
+    throw new Error("原稿のタグ定義が不足しています");
+  state.notes = [
+    {
+      id,
+      title: note.title,
+      body: attachmentUtils.remapImportedAttachmentReferences(
+        note.body,
+        replacements,
+      ),
+      revision: 0,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+      collectionId: collection.id,
+      tags,
+      rescueOrigin: { ...origin, noteId: note.id, originalNoteId: upstreamId },
+    },
+  ];
+  const file = await encode(state, {
+    stores: false, soleClient: false, draftsStable: false, settingsStable: false,
+    externalSettled: false, ownerQuiescent: false,
+  }, id);
+  const incoming = await decode(file);
+  const plan = await makePlan(db, incoming, { rescueSource: row.note });
+  return { plan, file };
+}
+
+function memberRescueRows(state, draft) {
+  if (!draft) return state.notes;
+  return [
+    ...state.drafts,
+    ...state["note-conflicts"].filter((row) => row.kind === "memo-conflict-draft").map((row) => row.snapshot),
+  ];
 }
 
 export async function previewVerifiedRecovery(db, inputs) {
@@ -377,7 +452,8 @@ async function makePlan(db, incoming, authority = {}) {
   if (await get(db, "control", "pendingReadback"))
     throw new Error("SAVE_UNKNOWN: 先の世代を開いて読戻しを完了してください");
   const base = await currentWorkspace(db);
-  if (authority.rescue) checkRescueDestination(base, incoming.state.notes[0]);
+  if (authority.rescueSource)
+    checkRescueDestination(base, incoming.state.notes[0], authority.rescueSource);
   const state = await mergeProtected(base.state, incoming.state);
   const coverage = combineCoverage(base.coverage, incoming.manifest.coverage);
   const plan = {
@@ -396,20 +472,21 @@ async function makePlan(db, incoming, authority = {}) {
   return plan;
 }
 
-function checkRescueDestination(base, note) {
-  const { format, generation, noteId } = note.rescueOrigin;
+function checkRescueDestination(base, note, source) {
+  const { format, generation, noteId, originalNoteId } = note.rescueOrigin;
   const deleted = new Set(base.state["note-tombstones"].map((row) => row.noteId));
   if (deleted.has(note.id) || base.state.notes.some((row) => row.id === note.id))
     throw new Error("新しい救済IDが復元先で使われています");
   if (format === "isolated-draft") {
-    const hasDraft = base.state.drafts.some((row) => row.id === noteId) ||
-      base.state["note-conflicts"].some((row) => row.kind === "memo-conflict-draft" && row.snapshot.id === noteId);
+    const hasDraft = memberRescueRows(base.state, true).some((row) => same(row, source));
     if (generation !== base.id || !hasDraft)
       throw new Error("現在の隔離世代で退避原稿を確認できません");
     return;
   }
-  if (!["portable-zip", "mnbackup-v1"].includes(format) || deleted.has(noteId) ||
-      base.state.notes.some((row) => row.id === noteId && row.deletedAt != null))
+  const sourceIds = new Set([noteId, originalNoteId]);
+  if (!["portable-zip", "mnbackup-v1"].includes(format) || source.deletedAt != null ||
+      [...sourceIds].some((id) => deleted.has(id)) ||
+      base.state.notes.some((row) => sourceIds.has(row.id) && row.deletedAt != null))
     throw new Error("復元先の履歴からこの原稿の救済を停止しました");
 }
 
