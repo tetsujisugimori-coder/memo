@@ -119,7 +119,7 @@
   function openExistingDatabase(factory) {
     return new Promise((resolve, reject) => {
       let blocked = false;
-      const request = factory.open("memo-nexus");
+      const request = factory.open(root.MemoNexusAttachmentStoragePreview?.databaseName() ?? "memo-nexus");
       request.onupgradeneeded = () => request.transaction.abort(); // Do not create an empty production DB.
       request.onsuccess = () => {
         if (blocked) request.result.close();
@@ -220,6 +220,8 @@
 
   async function restoreMissingOnly(plan, factory) {
     const prepared = prepareRecords(plan);
+    const codec = root.MemoNexusAttachmentStoragePreview;
+    if (codec?.enabled()) prepared.attachments = await Promise.all(prepared.attachments.map(record => codec.encode({ ...record, mimeType: record.mimeType ?? record.blob.type })));
     const db = await openExistingDatabase(factory);
     try {
       const names = [...RESTORABLE, TOMBSTONES];

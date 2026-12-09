@@ -1,6 +1,10 @@
 // IndexedDBで使うデータベース名・保存箱名・バージョン。
 // バージョンを上げると、あとで保存形式の変更処理を追加できます。
-const DB_NAME = "memo-nexus";
+const attachmentStoragePreview = globalThis.MemoNexusAttachmentStoragePreview;
+const DB_NAME = attachmentStoragePreview?.databaseName() ?? "memo-nexus";
+const isAttachmentStoragePreview = attachmentStoragePreview?.enabled() === true;
+const attachmentForRead = (item) => attachmentStoragePreview?.asBlob(item) ?? item;
+const prepareAttachmentWrites = (items) => Promise.all(items.map(item => attachmentStoragePreview?.encode(item) ?? item));
 const STORE_NAME = "notes";
 const COLLECTION_STORE_NAME = "collections";
 const ATTACHMENT_STORE_NAME = "attachments";
@@ -2886,7 +2890,10 @@ function attachmentTx(mode = "readonly") {
 function getAttachmentsForMemo(memoId) {
   return new Promise((resolve, reject) => {
     const request = attachmentTx().index("memoId").getAll(memoId);
-    request.onsuccess = () => resolve(request.result.sort((a, b) => compareDateTimes(a.createdAt, b.createdAt) || String(a.id).localeCompare(String(b.id))));
+    request.onsuccess = () => {
+      try { resolve(request.result.map(attachmentForRead).sort((a, b) => compareDateTimes(a.createdAt, b.createdAt) || String(a.id).localeCompare(String(b.id)))); }
+      catch (error) { reject(error); }
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -2894,20 +2901,23 @@ function getAttachmentsForMemo(memoId) {
 function getAttachmentRecord(id) {
   return new Promise((resolve, reject) => {
     const request = attachmentTx().get(id);
-    request.onsuccess = () => resolve(request.result || null);
+    request.onsuccess = () => {
+      try { resolve(attachmentForRead(request.result) || null); } catch (error) { reject(error); }
+    };
     request.onerror = () => reject(request.error);
   });
 }
 
 function putAttachments(items) {
-  return writeAttachmentsWithTombstoneGuard({
+  const records = isAttachmentStoragePreview ? prepareAttachmentWrites(items) : Promise.resolve(items);
+  return records.then((storedItems) => writeAttachmentsWithTombstoneGuard({
     database: db,
-    items,
+    items: storedItems,
     attachmentStoreName: ATTACHMENT_STORE_NAME,
     tombstoneStoreName: TOMBSTONE_STORE_NAME
-  }).then((saved) => {
+  })).then(() => {
     markLocalWorkspacePending();
-    return saved;
+    return items;
   });
 }
 
@@ -4338,6 +4348,7 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
     restoreAttachmentReferences(candidate.parsed.body, attachmentResult.assets),
     attachmentResult.assets
   );
+  const storedAttachments = isAttachmentStoragePreview ? await prepareAttachmentWrites(attachmentResult.records) : attachmentResult.records;
   suppressLocalSaveQueue = true;
   try {
     if (overwrite) {
@@ -4348,7 +4359,7 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
         Object.assign(note, draft, { revision });
       }, items => updateNotesTransaction(items, {
         preserveStoredCodexThread: true, localRequest: request,
-        localCandidate: { path: candidate.path, attachments: attachmentResult.records, base: overwrite }
+        localCandidate: { path: candidate.path, attachments: storedAttachments, base: overwrite }
       }), {
         applyCommittedChangesWhenDirty: false,
         clearScheduledSaves: false,
@@ -4356,7 +4367,7 @@ async function applyLocalCandidate(index, action, request = createLocalSaveReque
       });
       if (!results.length) return false;
     } else {
-      const saved = await writeLocalRestoreCandidate(request, candidate, draft, attachmentResult.records);
+      const saved = await writeLocalRestoreCandidate(request, candidate, draft, storedAttachments);
       if (!saved) return false;
       candidate.restoreCommittedId = saved.id;
       notes.unshift(saved);
@@ -5174,8 +5185,11 @@ function readPortableBackupState(digest) {
       request.onsuccess = () => { state[name] = request.result; };
     });
     transaction.oncomplete = () => {
-      if (witness) state.restoreReceipt = witness();
-      resolve(state);
+      try {
+        state[ATTACHMENT_STORE_NAME] = state[ATTACHMENT_STORE_NAME].map(attachmentForRead);
+        if (witness) state.restoreReceipt = witness();
+        resolve(state);
+      } catch (error) { reject(error); }
     };
     transaction.onerror = () => reject(noteTransactionError(transaction, "復元前の保存データを読めませんでした"));
     transaction.onabort = () => reject(noteTransactionError(transaction, "復元前の保存データを読めませんでした"));
@@ -5188,7 +5202,7 @@ async function portableBackupStateSignature(state, attachmentComparison) {
   const assetIds = new Set(attachmentComparison.assetIds);
   const relevantAttachments = state[ATTACHMENT_STORE_NAME].filter((item) => memoIds.has(item.memoId) || assetIds.has(item.id));
   const attachments = await Promise.all(stable(relevantAttachments, "id").map(async (record) => {
-    const { blob, ...metadata } = record;
+    const { blob, ...metadata } = attachmentForRead(record);
     const bytes = blob ? await blob.arrayBuffer() : new ArrayBuffer(0);
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     return { metadata, digest: Array.from(new Uint8Array(digest)) };
@@ -5506,8 +5520,9 @@ async function applyPortableBackupImport(plan) {
   }
 }
 
-function applyPortableBackupTransaction(plan, notePlans) {
+async function applyPortableBackupTransaction(plan, notePlans) {
   const { collectionUpdates, oldAttachmentIds, attachmentRecords, tagUpdates } = plan;
+  const storedAttachments = isAttachmentStoragePreview ? await prepareAttachmentWrites(attachmentRecords) : attachmentRecords;
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([...BACKUP_STATE_STORES, LOCAL_CONFIG_STORE_NAME], "readwrite");
     const witness = window.MemoNexusNoteTombstone.readRestoreWitness(transaction.objectStore(LOCAL_CONFIG_STORE_NAME), plan.digest);
@@ -5540,7 +5555,7 @@ function applyPortableBackupTransaction(plan, notePlans) {
         guardNoteWrites(transaction, notePlans.map((item) => item.note.id), () => {
           collectionUpdates.forEach((collection) => collectionStore.put(collection));
           oldAttachmentIds.forEach((id) => attachmentStore.delete(id));
-          attachmentRecords.forEach((attachment) => attachmentStore.put(attachment));
+          storedAttachments.forEach((attachment) => attachmentStore.put(attachment));
           tagUpdates.forEach((definition) => tagStore.put(definition));
           notePlans.forEach((item) => noteStore.put(item.note));
         }, TOMBSTONE_STORE_NAME);
@@ -6833,12 +6848,13 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
 
   try {
     if (existingNote) {
+      const storedAttachments = isAttachmentStoragePreview ? await prepareAttachmentWrites(prepared) : prepared;
       const writeWebClipTransaction = (noteSnapshots) => updateNotesTransaction(noteSnapshots, {
         preserveStoredCodexThread: true,
         additionalStores: [ATTACHMENT_STORE_NAME],
         stageSideEffects: (transaction) => {
           const attachmentStore = transaction.objectStore(ATTACHMENT_STORE_NAME);
-          prepared.forEach((attachment) => attachmentStore.put(attachment));
+          storedAttachments.forEach((attachment) => attachmentStore.put(attachment));
           previousWebClipAttachments.forEach((attachment) => attachmentStore.delete(attachment.id));
         }
       });

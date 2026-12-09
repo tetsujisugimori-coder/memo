@@ -142,7 +142,7 @@
           result.stores[name] = await withDeadline(() => serialize(records.filter((r) => r?.key !== "directoryHandle")), perStoreMs, "encode:" + name);
           result.statuses[name] = "partial_directory_handle_excluded";
         } else {
-          result.stores[name] = await withDeadline(() => serialize(records), perStoreMs, "encode:" + name);
+          result.stores[name] = await withDeadline(() => serialize(name === "attachments" ? records.map(record => scope.MemoNexusAttachmentStoragePreview?.asBlob(record) ?? record) : records), perStoreMs, "encode:" + name);
           result.statuses[name] = "collected";
         }
       } catch (error) {

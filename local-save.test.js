@@ -293,6 +293,7 @@ test("本番ローカル保存は固定した保存先だけへ書き、旧世�
 
 function mockAttachmentPersistence(store) {
   const getAttachmentRecord = loadAppFunction("getAttachmentRecord", {
+    attachmentForRead: (item) => item,
     attachmentTx: () => ({ get: (id) => store.getRequest(id) })
   });
   let pendingMarks = 0;
@@ -310,6 +311,7 @@ function mockAttachmentPersistence(store) {
   };
   const putAttachments = loadAppFunction("putAttachments", {
     db,
+    isAttachmentStoragePreview: false,
     ATTACHMENT_STORE_NAME: "attachments",
     TOMBSTONE_STORE_NAME: "note-tombstones",
     writeAttachmentsWithTombstoneGuard: async ({ items }) => {

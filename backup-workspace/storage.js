@@ -1,3 +1,4 @@
+import "../attachment-storage-preview.js";
 import {
   stores,
   emptyState,
@@ -11,6 +12,8 @@ import {
   sha,
 } from "./archive.js";
 
+const attachmentCodec = globalThis.MemoNexusAttachmentStoragePreview;
+const sourceDB = attachmentCodec?.databaseName() ?? "memo-nexus";
 const archiveDB = "memo-nexus-isolated-restore-v1";
 const captured = {
   stores: true,
@@ -35,7 +38,7 @@ function result(request) {
   });
 }
 async function openExisting() {
-  const request = indexedDB.open("memo-nexus");
+  const request = indexedDB.open(sourceDB);
   request.onupgradeneeded = () => request.transaction.abort(); // Never create or migrate the normal DB.
   const db = await result(request);
   if (
@@ -125,7 +128,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
         try {
           const cursor = scan.result;
           if (!cursor) return;
-          const row = cursor.value;
+          const row = name === "attachments" ? (attachmentCodec?.asBlob(cursor.value) ?? cursor.value) : cursor.value;
           if (name === "attachments") {
             if (!(row.blob instanceof Blob))
               throw new Error("未対応の添付本体です");
@@ -208,7 +211,7 @@ export function isTransfer(manifest) {
 }
 
 export async function requireFreshProfile() {
-  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === "memo-nexus"))
+  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === sourceDB))
     throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
 }
 

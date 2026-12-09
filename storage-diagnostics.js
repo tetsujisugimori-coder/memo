@@ -1,7 +1,7 @@
 (function initStorageDiagnostics(scope) {
   "use strict";
 
-  const DATABASE = "memo-nexus";
+  const DATABASE = scope.MemoNexusAttachmentStoragePreview?.databaseName() ?? "memo-nexus";
   const SUPPORTED_VERSIONS = [7, 8];
   const APP_VERSION = "0.5.0";
   const STORES = ["notes", "collections", "tags", "attachments", "note-tombstones", "note-conflicts", "local-config"];
