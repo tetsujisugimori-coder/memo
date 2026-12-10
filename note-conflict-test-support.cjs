@@ -3,11 +3,13 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const http = require("node:http");
 const assert = require("node:assert/strict");
-function createServer(root = process.env.MEMO_SAVE_APP_ROOT || __dirname) {
+function createServer(root = process.env.MEMO_SAVE_APP_ROOT || __dirname, { dailyTrial = false } = {}) {
   root = path.resolve(root);
   return http.createServer(async (request, response) => {
     try {
-      const relative = decodeURIComponent(new URL(request.url, "http://127.0.0.1").pathname).replace(/^\/+/, "") || "index.html";
+      let relative = decodeURIComponent(new URL(request.url, "http://127.0.0.1").pathname).replace(/^\/+/, "");
+      if (dailyTrial) relative = relative.replace(/^__memo_daily_trial__\//, "");
+      relative ||= "index.html";
       const file = path.resolve(root, relative);
       if (!file.startsWith(root + path.sep)) return response.writeHead(403).end();
       const data = await fs.readFile(file);

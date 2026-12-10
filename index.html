@@ -13,6 +13,7 @@
   <link id="reportPrintStyles" rel="stylesheet" href="report-print.css?v=0.5.0-3" media="print">
 </head>
 <body class="app-starting">
+  <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <a href="backup-workspace/trial.html">試験DBへ反映</a></aside>
   <section id="appStartupGuard" class="app-startup-guard" role="status" aria-live="polite" aria-busy="true">
     <div class="app-startup-card">
       <h1 id="appStartupTitle">メモを読み込んでいます</h1>
@@ -765,6 +766,10 @@
         <h2>データ管理</h2>
         <section class="local-folder-settings-section" aria-labelledby="localFolderSettingsHeading">
           <h3 id="localFolderSettingsHeading">ローカルフォルダ保存</h3>
+          <div id="offlinePreparation" hidden>
+            <button id="prepareOfflineBtn" type="button">オフライン起動を準備</button>
+            <p id="offlinePreparationStatus" class="settings-note" role="status"></p>
+          </div>
           <label class="local-save-toggle"><input id="localSaveEnabled" type="checkbox"> ローカル保存を有効にする</label>
           <div class="settings-actions local-folder-actions">
             <button id="selectLocalFolderBtn" type="button">フォルダを選択</button>
@@ -1099,8 +1104,11 @@
   <script src="startup-resilience.js?v=20261129-3"></script>
   <script src="local-generation.js?v=0.5.0-1"></script>
   <script src="backup-workspace/snapshot-lock.js?v=0.5.0-1"></script>
+  <script src="memo-db-schema.js?v=0.5.0-1"></script>
+  <script src="daily-trial-context.js?v=0.5.0-1"></script>
   <script src="attachment-storage-preview.js?v=0.5.0-1"></script>
-  <script src="app.js?v=0.5.0-231"></script>
+  <script src="offline-startup.js?v=0.5.0-1"></script>
+  <script src="app.js?v=0.5.0-232"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

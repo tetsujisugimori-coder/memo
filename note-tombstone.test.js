@@ -451,8 +451,10 @@ test("DB migrationは新規・旧DBへstoreを作成し、作成失敗を握り�
     createObjectStore() { throw new Error("upgrade aborted"); }
   }), /upgrade aborted/);
   assert.match(app, /const DB_VERSION = 8;/);
-  assert.match(app, /installTombstoneStore\(database, TOMBSTONE_STORE_NAME\)/);
-  assert.match(app, /noteConflictStore\.installStore\(database\)/);
+  assert.match(app, /MemoNexusInstallDatabaseStores\(database\)/);
+  const schema = require("node:fs").readFileSync("memo-db-schema.js", "utf8");
+  assert.match(schema, /MemoNexusNoteTombstone\.installStore\(database, "note-tombstones"\)/);
+  assert.match(schema, /MemoNexusNoteConflictStore\.installStore\(database\)/);
 });
 
 test("変更したブラウザ配信JavaScriptのcache識別子を更新している", () => {

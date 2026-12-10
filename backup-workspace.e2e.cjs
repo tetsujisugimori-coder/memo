@@ -578,6 +578,39 @@ async function main() {
   run.cases.push("process restart recovered isolated data");
   run.cases.push("restart preserved duplicate, case-sensitive, Japanese, empty and Windows-reserved attachment metadata and bytes");
   await again.locator("#notes").selectOption({ label: "原稿　raw" });
+  if (process.env.MEMO_REPRODUCE_R05) {
+    await again.evaluate(() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      crypto.subtle.digest = async (...args) => {
+        crypto.subtle.digest = digest;
+        await new Promise((resolve) => { globalThis.resumeRescueDigest = resolve; });
+        return digest(...args);
+      };
+    });
+    await again.locator("#rescue").click();
+    await again.waitForFunction(() => typeof globalThis.resumeRescueDigest === "function");
+    await again.locator("#notes").selectOption({ label: "架空" });
+    await again.evaluate(() => globalThis.resumeRescueDigest());
+    await again.waitForFunction(() => !document.querySelector("#inspect").disabled);
+    if (process.env.MEMO_REPRODUCE_R05 === "baseline") {
+      const exportBefore = again.waitForEvent("download");
+      await again.locator("#checkpoint").click();
+      await exportBefore;
+      await again.locator("#confirm").click();
+      const download = again.waitForEvent("download");
+      await again.locator("#export-rescue").click();
+      const codec = await require("./research/memo-ah-complete-recovery/detached-commit.cjs").codecFrom(__dirname);
+      const exported = await codec.decode(new Blob([await fs.readFile(await (await download).path())]));
+      assert.equal(exported.state.notes.find((note) => note.rescueOrigin)?.title, "raw");
+      console.log("R05 BASELINE: switched to 架空, approved and exported raw");
+      return;
+    }
+    assert.equal(await again.locator("#checkpoint").isDisabled(), true);
+    assert.equal(await again.locator("#confirm").isDisabled(), true);
+    assert.equal(await again.locator("#export-rescue").isDisabled(), true);
+    run.cases.push("a delayed result cannot approve or export a formerly selected draft");
+    await again.locator("#notes").selectOption({ label: "原稿　raw" });
+  }
   await again.locator("#rescue").click();
   await again.waitForFunction(() => !document.querySelector("#checkpoint").disabled);
   assert.match(await again.locator("#preview").innerText(), /部分バックアップ/);

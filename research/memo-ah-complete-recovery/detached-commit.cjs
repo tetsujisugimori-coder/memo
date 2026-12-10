@@ -6,7 +6,8 @@ const { resolve, join, relative, isAbsolute } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createHash, randomUUID } = require("node:crypto");
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
-const MAX = 64*1024*1024, isHash = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+const { limit: archiveLimit, receiptLimit } = require("../../backup-workspace/archive.js");
+const isHash = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
 const windows = process.platform === "win32";
 const noFollow = windows ? 0 : F.O_NOFOLLOW;
 const readFlags = F.O_RDONLY | noFollow | (windows ? 0 : F.O_NONBLOCK);
@@ -62,7 +63,7 @@ async function syncDirectory(dir) {
   const fp=await open(dir,F.O_RDONLY|F.O_DIRECTORY|F.O_NOFOLLOW);
   try{await fp.sync();}finally{await fp.close();}
 }
-async function createOnly(dir,name,bytes,halfway) {
+async function createOnly(dir,name,bytes,max,halfway) {
   const temp=join(dir,".stage-"+randomUUID()), dest=join(dir,name);
   let fd, linked=false;
   try{
@@ -73,9 +74,9 @@ async function createOnly(dir,name,bytes,halfway) {
     await fd.writeFile(bytes.subarray(mid));
     await fd.sync();
     await fd.close(); fd=null;
-    if(!(await bytesAt(temp,MAX)).equals(bytes)) reject("STAGED_HASH");
+    if(!(await bytesAt(temp,max)).equals(bytes)) reject("STAGED_HASH");
     try{await link(temp,dest);linked=true;}catch(e){if(e.code!=="EEXIST")throw(e);}
-    if(!(await bytesAt(dest,MAX)).equals(bytes)) reject("IMMUTABLE_SLOT_CONFLICT");
+    if(!(await bytesAt(dest,max)).equals(bytes)) reject("IMMUTABLE_SLOT_CONFLICT");
     await syncDirectory(dir);
     return linked?"CREATED":"EXISTING_IDENTICAL";
   }finally{
@@ -94,12 +95,12 @@ function decodedInfo(data) {
     counts:m.counts, inventory:m.inventory, inventorySha256:sha(json(m.inventory)),
     tombstonesSha256:sha(json(state["note-tombstones"])), coverage:data.kind };
 }
-function parsedReceipt(bytes){
+function parsedReceipt(bytes, archiveLimit){
   let o;try{o=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));}catch{reject("MALFORMED_COMMIT");}
   if(!exact(o,["recordVersion","status","sequence","parentReceiptSha256","createdAt","archiveBytes","archiveSha256","bundle"])||
      o.recordVersion!==1||o.status!=="committed"||!positive(o.sequence)||
      !(o.sequence===1?o.parentReceiptSha256===null:isHash(o.parentReceiptSha256))||
-     !positive(o.archiveBytes)||o.archiveBytes>MAX||!isHash(o.archiveSha256)||
+     !positive(o.archiveBytes)||o.archiveBytes>archiveLimit||!isHash(o.archiveSha256)||
      !Number.isFinite(Date.parse(o.createdAt))) reject("INCOMPLETE_COMMIT");
   return o;
 }
@@ -107,23 +108,23 @@ async function inspect({archiveDir, ledgerDir, anchor, minimumSequence, codec}) 
   checkedAnchor(anchor);
   if(!positive(minimumSequence)||anchor.sequence<minimumSequence) reject("ROLLBACK");
   const {ar,re,deviceSeparationObserved}=await roots(archiveDir,ledgerDir);
-  const file=await bytesAt(join(re,receiptPath(anchor.sequence)),MAX);
+  const file=await bytesAt(join(re,receiptPath(anchor.sequence)),receiptLimit);
   if(sha(file)!==anchor.receiptSha256) reject("ANCHOR_MISMATCH");
-  const record=parsedReceipt(file);
+  const record=parsedReceipt(file,archiveLimit);
   if(record.sequence!==anchor.sequence) reject("SEQUENCE_MISMATCH");
   if(record.sequence>1){
-    const parent=await bytesAt(join(re,receiptPath(record.sequence-1)),MAX);
-    if(sha(parent)!==record.parentReceiptSha256||parsedReceipt(parent).sequence!==record.sequence-1) reject("PARENT_MISMATCH");
+    const parent=await bytesAt(join(re,receiptPath(record.sequence-1)),receiptLimit);
+    if(sha(parent)!==record.parentReceiptSha256||parsedReceipt(parent,archiveLimit).sequence!==record.sequence-1) reject("PARENT_MISMATCH");
   }
-  const bytes=await bytesAt(join(ar,archivePath(record.archiveSha256)),MAX);
+  const bytes=await bytesAt(join(ar,archivePath(record.archiveSha256)),archiveLimit);
   if(bytes.length!==record.archiveBytes||sha(bytes)!==record.archiveSha256) reject("ARCHIVE_MISMATCH");
   const decoded=await codec.decode(new Blob([bytes]));
   if(decoded.kind!=="complete"||!codec.same(record.bundle,decodedInfo(decoded))) reject("COVERAGE_OR_INVENTORY_MISMATCH");
   return outcome("ISOLATED_RESTORE_REVIEW_ONLY",{ record, bytes, deviceSeparationObserved, cryptographicAuthenticityEstablished:false });
 }
 async function commit({archiveDir,ledgerDir, anchor, sequence, initialize=false, bytes, codec, onPhase, now=()=>new Date()}) {
-  if(!positive(sequence)||!Buffer.isBuffer(bytes)||bytes.length>MAX) reject("INPUT_CONTRACT");
   // Copy before async operations so the caller cannot change written bytes after verification.
+  if(!positive(sequence)||!Buffer.isBuffer(bytes)||bytes.length>archiveLimit) reject("INPUT_CONTRACT");
   bytes=Buffer.from(bytes);
   let prior;
   if(initialize){if(sequence!==1||anchor!=null)reject("GENESIS_CONTRACT");}
@@ -144,11 +145,12 @@ async function commit({archiveDir,ledgerDir, anchor, sequence, initialize=false,
   }
   const record={ recordVersion:1,status:"committed",sequence,parentReceiptSha256:anchor?.receiptSha256??null,createdAt:now().toISOString(),
     archiveBytes:bytes.length,archiveSha256:sha(bytes),bundle:decodedInfo(decoded) };
-  await onPhase?.("beforeArchive");
-  await createOnly(ar,archivePath(record.archiveSha256),bytes,()=>onPhase?.("archiveHalf"));
-  await onPhase?.("beforeReceipt");
   const recordBytes=json(record);
-  await createOnly(re,receiptPath(sequence),recordBytes,()=>onPhase?.("receiptHalf"));
+  if(recordBytes.length>receiptLimit) reject("RECEIPT_TOO_LARGE");
+  await onPhase?.("beforeArchive");
+  await createOnly(ar,archivePath(record.archiveSha256),bytes,archiveLimit,()=>onPhase?.("archiveHalf"));
+  await onPhase?.("beforeReceipt");
+  await createOnly(re,receiptPath(sequence),recordBytes,receiptLimit,()=>onPhase?.("receiptHalf"));
   const made={sequence,receiptSha256:sha(recordBytes)};
   // This is a fingerprint to be retained out of band (not a trust decision from directory listing).
   await inspect({archiveDir,ledgerDir,anchor:made,minimumSequence:sequence,codec});
@@ -156,7 +158,7 @@ async function commit({archiveDir,ledgerDir, anchor, sequence, initialize=false,
     directoryMetadataSynced:!windows,cryptographicAuthenticityEstablished:false });
 }
 async function salvage({bytes,mode,codec}){
-  if(!Buffer.isBuffer(bytes)||bytes.length>MAX)return outcome("UNREADABLE_QUARANTINE");
+  if(!Buffer.isBuffer(bytes)||bytes.length>archiveLimit)return outcome("UNREADABLE_QUARANTINE");
   const provenance={sourceSha256:sha(bytes),deletionAuthority:"UNKNOWN",storageWrites:0};
   try{
     if(mode==="markdown"){

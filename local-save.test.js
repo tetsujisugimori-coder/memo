@@ -1693,8 +1693,16 @@ test("ローカル保存・復元はtags.jsonを扱い旧フォルダの欠落�
 
 test("DB v5は既存ストアを保持してtagsストアを追加する", () => {
   assert.match(app, /const DB_VERSION = 8/);
-  assert.match(app, /objectStoreNames\.contains\(LOCAL_CONFIG_STORE_NAME\)[\s\S]*createObjectStore\(LOCAL_CONFIG_STORE_NAME/);
-  assert.match(app, /objectStoreNames\.contains\(TAG_STORE_NAME\)[\s\S]*createObjectStore\(TAG_STORE_NAME, \{ keyPath: "id" \}\)/);
+  assert.match(app, /MemoNexusInstallDatabaseStores\(database\)/);
+  const created = [];
+  const scope = { MemoNexusNoteTombstone: { installStore() {} }, MemoNexusNoteConflictStore: { installStore() {} } };
+  require("node:vm").runInNewContext(require("node:fs").readFileSync("memo-db-schema.js", "utf8"), scope);
+  const existing = new Set(["notes", "collections", "attachments", "local-config"]);
+  scope.MemoNexusInstallDatabaseStores({
+    objectStoreNames: { contains: (name) => existing.has(name) },
+    createObjectStore: (name, options) => { created.push([name, options.keyPath]); return { createIndex() {} }; },
+  });
+  assert.deepEqual(created, [["tags", "id"]]);
   assert.doesNotMatch(app, /deleteObjectStore/);
 });
 

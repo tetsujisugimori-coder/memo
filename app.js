@@ -17,7 +17,7 @@ const APP_LABEL = "Bridge Update";
 const APP_BUILD = "2026-08-19";
 const UNCLASSIFIED_COLLECTION_ID = "system-unclassified";
 const MAX_COLLECTION_DEPTH = 5;
-const DRAFT_STORAGE_KEY = "memo-nexus-current-draft";
+let DRAFT_STORAGE_KEY = "memo-nexus-current-draft";
 // 派生UIは入力停止後にまとめ、200ms draft mirrorと280ms通常保存より先に最新表示へ揃えます。
 const TYPING_DERIVED_UI_DEBOUNCE_MS = 180;
 // 連続入力をまとめつつ、既存280ms通常保存より先に復元用コピーを残します。
@@ -379,7 +379,6 @@ const {
 } = window.MemoNexusCodexChatUtils;
 const {
   guardWrites: guardNoteWrites,
-  installStore: installTombstoneStore,
   putTombstones,
   transactionError: noteTransactionError,
   writeAttachments: writeAttachmentsWithTombstoneGuard
@@ -2462,10 +2461,16 @@ function focusLayoutPanel(panel) {
 // IndexedDBを開きます。初回起動時だけnotesストアと検索用indexを作ります。
 async function openDb(signal) {
   await globalThis.MemoNexusSnapshotLock?.join(signal);
+  const dailyTrial = globalThis.MemoNexusDailyTrial;
+  const name = dailyTrial?.enabled ? dailyTrial.workingName() : DB_NAME;
+  if (dailyTrial?.enabled) {
+    DRAFT_STORAGE_KEY = dailyTrial.draftKey(name);
+    document.getElementById("dailyUseTrialNotice").hidden = false;
+  }
   const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
   let confirmedVersion = null;
   if (typeof indexedDB.databases === "function") {
-    const previous = (await indexedDB.databases()).find(entry => entry.name === DB_NAME);
+    const previous = (await indexedDB.databases()).find(entry => entry.name === name);
     if (signal?.aborted) throw signal.reason;
     if (previous && previous.version < DB_VERSION) {
       if (isPopoutWindow || !window.confirm("旧版の全タブ・別窓・PWAを終了し、ブラウザーを完全に再起動しましたか。旧保存先の書込み完了とバックアップを照合してください。旧版の種類、保存結果、他の書込み元のいずれかが不明ならキャンセルしてください。確認した場合のみ保存形式を更新します。")) {
@@ -2477,7 +2482,7 @@ async function openDb(signal) {
   return openManagedDatabase({
     indexedDB,
     signal,
-    name: DB_NAME,
+    name,
     version: DB_VERSION,
     onBlocked: showDatabaseBlocked,
     onVersionChange: handleDatabaseVersionChange,
@@ -2500,29 +2505,7 @@ async function openDb(signal) {
           };
         }
       }
-      if (!database.objectStoreNames.contains(STORE_NAME)) {
-        const store = database.createObjectStore(STORE_NAME, { keyPath: "id" });
-        store.createIndex("updatedAt", "updatedAt");
-        store.createIndex("title", "title");
-      }
-      if (!database.objectStoreNames.contains(COLLECTION_STORE_NAME)) {
-        const collectionStore = database.createObjectStore(COLLECTION_STORE_NAME, { keyPath: "id" });
-        collectionStore.createIndex("parentId", "parentId");
-        collectionStore.createIndex("sortOrder", "sortOrder");
-      }
-      if (!database.objectStoreNames.contains(ATTACHMENT_STORE_NAME)) {
-        const attachmentStore = database.createObjectStore(ATTACHMENT_STORE_NAME, { keyPath: "id" });
-        attachmentStore.createIndex("memoId", "memoId");
-        attachmentStore.createIndex("createdAt", "createdAt");
-      }
-      if (!database.objectStoreNames.contains(LOCAL_CONFIG_STORE_NAME)) {
-        database.createObjectStore(LOCAL_CONFIG_STORE_NAME, { keyPath: "key" });
-      }
-      if (!database.objectStoreNames.contains(TAG_STORE_NAME)) {
-        database.createObjectStore(TAG_STORE_NAME, { keyPath: "id" });
-      }
-      installTombstoneStore(database, TOMBSTONE_STORE_NAME);
-      noteConflictStore.installStore(database);
+      globalThis.MemoNexusInstallDatabaseStores(database);
     }
   });
 }
@@ -17218,7 +17201,7 @@ async function renderStorageStatus() {
 
   const rows = [
     ["保存方式", "IndexedDB"],
-    ["DB名", DB_NAME],
+    ["DB名", db?.name || DB_NAME],
     ["ストア名", `${STORE_NAME} / ${COLLECTION_STORE_NAME} / ${ATTACHMENT_STORE_NAME}`],
     ["メモ件数", `${activeNotes().length}件`],
     ["使用容量", "取得未対応"],

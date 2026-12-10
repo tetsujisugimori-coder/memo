@@ -1,0 +1,85 @@
+name: Windows daily use candidate
+
+on:
+  pull_request:
+    branches: [integrate/complete-recovery-i-t-20261209]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-daily-use-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  node:
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MEMO_SOURCE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - name: Verify checkout, app shell and Node contracts
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir evidence
+          git log -1 --format='%H %T' | tee evidence/checkout.txt
+          node build-offline-shell.cjs --check
+          node --test --test-reporter=tap | tee evidence/node.tap
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-daily-use-node
+          path: evidence
+          retention-days: 14
+
+  browsers:
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, browser: chromium }
+          - { os: ubuntu-24.04, browser: webkit }
+          - { os: windows-latest, browser: edge }
+    env:
+      MEMO_SOURCE: ${{ github.workspace }}
+      BROWSER: ${{ matrix.browser }}
+      MEMO_REPRODUCE_R05: fixed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - if: runner.os == 'Linux'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Capture and verify browser regressions
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir evidence
+          git log -1 --format='%H %T' | tee evidence/checkout.txt
+          node backup-workspace.e2e.cjs "$BROWSER" | tee evidence/isolated-recovery.log
+          MEMO_DAILY_EVIDENCE="$PWD/evidence" node daily-use.e2e.cjs "$BROWSER" | tee evidence/daily-use.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-daily-use-${{ matrix.browser }}
+          path: evidence
+          retention-days: 14
