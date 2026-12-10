@@ -33,9 +33,10 @@
       open.onsuccess = () => {
         const db = open.result;
         try {
-          const tx = db.transaction("control", "readonly");
+          const tx = db.transaction(["control", "checkpoints"], "readonly");
           const read = tx.objectStore("control").get(stagingWitness);
-          tx.oncomplete = () => { db.close(); resolve(read.result !== undefined); };
+          const oldCheckpoints = tx.objectStore("checkpoints").count(IDBKeyRange.bound("daily-trial-", "daily-trial-\uffff"));
+          tx.oncomplete = () => { db.close(); resolve(read.result !== undefined || oldCheckpoints.result > 0); };
           tx.onabort = () => { db.close(); reject(new Error("隔離復旧の履歴を読めません。")); };
         } catch (error) {
           db.close();

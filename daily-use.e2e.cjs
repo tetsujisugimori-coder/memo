@@ -314,6 +314,19 @@ async function main() {
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
     cases.push("durable staging witness stops fallback when pointer and staged banks are missing");
+    await page.evaluate(async () => {
+      const trial = MemoNexusDailyTrial;
+      const open = indexedDB.open(trial.isolationName);
+      const db = await new Promise((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
+      try {
+        const tx = db.transaction("control", "readwrite");
+        tx.objectStore("control").delete(trial.stagingWitness);
+        await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
+      } finally { db.close(); }
+    });
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
+    cases.push("legacy trial checkpoints are recognized after combined loss even without the new witness");
     await full.close();
   }
 
