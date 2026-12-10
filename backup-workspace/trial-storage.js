@@ -16,7 +16,7 @@ const result = (request) => new Promise((resolve, reject) => {
 
 function context() {
   const trial = globalThis.MemoNexusDailyTrial;
-  if (!trial?.enabled || !navigator.locks || !indexedDB.databases)
+  if (!trial?.enabled || trial.referenceVersion !== 1 || !navigator.locks || !indexedDB.databases)
     throw new Error("専用起動手順で日常利用試験版を開いてください。");
   return trial;
 }
@@ -25,8 +25,7 @@ function exclusive(operation) {
   const trial = context();
   return globalThis.MemoNexusSnapshotLock.capture(async (locked) => {
     if (!locked) throw new Error("試験アプリの他のタブを閉じてからやり直してください。");
-    await trial.requireReference();
-    return operation(trial);
+    return operation(trial, await trial.requireReference());
   });
 }
 
@@ -137,17 +136,53 @@ async function stageBank(name, state) {
 
 const readPrior = (pointer, trial) => snapshot(pointer.bank, { absentAllowed: pointer.bank === trial.initialName, side: true });
 
+// Advance the IndexedDB record before publishing the same value to localStorage.
+// An interruption between writes leaves a detectable mismatch at both entry points.
+async function publishReference(trial, expected, next) {
+  const generation = expected.generation === null ? 0 : expected.generation + 1;
+  if (!Number.isSafeInteger(generation)) throw new Error("試験DBの切替世代が上限です。");
+  const pointer = { ...next, generation };
+  const raw = JSON.stringify(pointer);
+  const db = await openWorkspace();
+  try {
+    const tx = db.transaction("control", "readwrite", { durability: "strict" });
+    const done = finish(tx);
+    const control = tx.objectStore("control");
+    const read = control.get(trial.switchHead);
+    read.onsuccess = () => {
+      const head = read.result;
+      const unchanged = expected.generation === null ? head === undefined
+        : head?.generation === expected.generation && head?.raw === expected.raw;
+      if (unchanged && localStorage.getItem(trial.pointerKey) === expected.raw)
+        control.put({ generation, raw }, trial.switchHead);
+      else tx.abort();
+    };
+    await done;
+  } finally {
+    db.close();
+  }
+  if (localStorage.getItem(trial.pointerKey) !== expected.raw)
+    throw new Error("SAVE_UNKNOWN: 試験DBの切替記録が変わりました。");
+  localStorage.setItem(trial.pointerKey, raw);
+  return { pointer, generation, raw };
+}
+
 export function prepareTrial() {
-  return exclusive(async (trial) => {
-    const pointer = trial.pointer();
+  return exclusive(async (trial, reference) => {
+    const { pointer } = reference;
     if (pointer.pending) throw new Error("SAVE_UNKNOWN: 先の反映結果を確認してください。");
     const source = await isolationSource();
     const prior = await readPrior(pointer, trial);
     const merged = await mergeProtected(prior.state, source.state);
     const digest = await sha(await encode(merged, coverage, "daily-trial-state"));
     const id = "daily-trial-" + crypto.randomUUID();
+    // The genesis record must refer to an existing bank, even before the first editor launch.
+    if (reference.generation === null && !reference.databases.some(({ name }) => name === pointer.bank)) {
+      const initial = await openBank(pointer.bank, true);
+      initial.close();
+    }
+    const base = reference.generation === null ? await publishReference(trial, reference, pointer) : reference;
     const copy = await verifiedCheckpoint(id, prior.digest, prior.file);
-    if (localStorage.getItem(trial.pointerKey) === null) localStorage.setItem(trial.pointerKey, JSON.stringify(pointer));
     const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
     await stageBank(bank, merged);
     if ((await snapshot(bank)).digest !== digest) throw new Error("試験DBの事前読戻しが一致しません。");
@@ -158,7 +193,7 @@ export function prepareTrial() {
       addedNotes: merged.notes.filter(({ id }) => !known.has(id)).slice(0, 12).map(({ title }) => title),
       theme: merged.theme,
     });
-    plans.set(plan, { pointer, bank, digest, sourceDigest: source.digest });
+    plans.set(plan, { base, bank, digest, sourceDigest: source.digest });
     return plan;
   });
 }
@@ -167,42 +202,43 @@ export function commitTrial(plan, approved) {
   const verified = plans.get(plan);
   if (!verified || approved !== true) throw new Error("現在の計画と明示的な承認が必要です。");
   plans.delete(plan);
-  return exclusive(async (trial) => {
-    const { pointer, bank, digest, sourceDigest } = verified;
-    if (!same(trial.pointer(), pointer) || (await readPrior(pointer, trial)).digest !== plan.checkpointSha256 ||
+  return exclusive(async (trial, reference) => {
+    const { base, bank, digest, sourceDigest } = verified;
+    const { pointer } = reference;
+    if (reference.raw !== base.raw || (await readPrior(pointer, trial)).digest !== plan.checkpointSha256 ||
         (await isolationSource()).digest !== sourceDigest)
       throw new Error("復旧元または試験DBが変わりました。計画を作り直してください。");
     await verifiedCheckpoint(plan.id, plan.checkpointSha256);
     if ((await snapshot(bank)).digest !== digest) throw new Error("反映予定の試験DBが一致しません。");
     const pending = { previous: pointer.bank, previousPointer: pointer,
       checkpoint: plan.id, checkpointSha256: plan.checkpointSha256, digest };
-    localStorage.setItem(trial.pointerKey, JSON.stringify({ bank, pending }));
     try {
-      await confirmPointer(trial, { bank, pending });
+      const published = await publishReference(trial, reference, { bank, pending });
+      await confirmPointer(trial, published);
     } catch (error) {
-      throw new Error("SAVE_UNKNOWN: 読戻しを再確認するか、旧DBを確認して戻してください。", { cause: error });
+      throw new Error("SAVE_UNKNOWN: 反映画面で結果を確認してください。照合できない場合は両方のDBと退避物を保持してください。", { cause: error });
     }
   });
 }
 
-async function confirmPointer(trial, pointer) {
-  const { bank, pending } = pointer;
-  if (!same(trial.pointer(), pointer) || (await snapshot(bank)).digest !== pending.digest)
+async function confirmPointer(trial, reference) {
+  const { bank, pending } = reference.pointer;
+  if ((await snapshot(bank)).digest !== pending.digest)
     throw new Error("反映後の試験DBが一致しません。");
   await verifiedCheckpoint(pending.checkpoint, pending.checkpointSha256);
-  localStorage.setItem(trial.pointerKey, JSON.stringify({ bank, previous: pending.previous, checkpoint: pending.checkpoint }));
+  await publishReference(trial, reference, { bank, previous: pending.previous, checkpoint: pending.checkpoint });
 }
 
 export function resolveTrial(restorePrevious) {
-  return exclusive(async (trial) => {
-    const pointer = trial.pointer();
+  return exclusive(async (trial, reference) => {
+    const { pointer } = reference;
     const pending = pointer.pending;
     if (!pending) throw new Error("確認待ちの反映はありません。");
-    if (!restorePrevious) return confirmPointer(trial, pointer);
+    if (!restorePrevious) return confirmPointer(trial, reference);
     await verifiedCheckpoint(pending.checkpoint, pending.checkpointSha256);
     const previous = pending.previousPointer;
     if (previous?.bank !== pending.previous || (await readPrior(previous, trial)).digest !== pending.checkpointSha256)
       throw new Error("旧DBと退避物が一致しません。両方の試験DBを保持しました。");
-    localStorage.setItem(trial.pointerKey, JSON.stringify(previous));
+    await publishReference(trial, reference, previous);
   });
 }

@@ -7,6 +7,7 @@ const prefix = "memo-nexus-offline:" + root.pathname + ":";
 const activeName = prefix + manifest.revision;
 const files = new Map(Object.entries(manifest.files).map(([url, fingerprint]) => [new URL(url, root).href, fingerprint]));
 const main = new URL("index.html", root).href;
+const completed = new URL("__offline_release_complete__", root).href;
 
 async function matches(response, fingerprint, url) {
   if (!response?.ok || response.redirected) return false;
@@ -15,19 +16,21 @@ async function matches(response, fingerprint, url) {
   const expected = path.endsWith(".html") ? /^text\/html$/ : path.endsWith(".css") ? /^text\/css$/
     : /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)$/;
   if (!expected.test(type ?? "")) return false;
-  const content = (await response.clone().text()).replace(/\r\n/g, "\n");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
+  const digest = await crypto.subtle.digest("SHA-256", await response.clone().arrayBuffer());
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("") === fingerprint;
 }
 
 self.addEventListener("install", (event) => event.waitUntil((async () => {
   const cache = await caches.open(activeName);
-  // A failed update cannot delete or advance the preceding complete release.
+  // A reinstall can share this immutable revision with an active worker.
+  // In that case the already-verified release must remain available.
+  if (await verifyRelease()) return;
   for (const [url, fingerprint] of files) {
     const response = await fetch(url, { cache: "reload", redirect: "error", credentials: "same-origin" });
     if (!await matches(response, fingerprint, url)) throw new Error("Incomplete offline release");
     await cache.put(url, response);
   }
+  await cache.put(completed, new Response(manifest.revision));
 })()));
 
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
@@ -63,6 +66,8 @@ async function serveAsset(url) {
 
 async function verifyRelease() {
   const cache = await caches.open(activeName);
+  const marker = await cache.match(completed);
+  if (await marker?.text() !== manifest.revision) return false;
   for (const url of files.keys()) if (!await asset(cache, url)) return false;
   return true;
 }
@@ -77,8 +82,8 @@ async function serveMain() {
 self.addEventListener("message", (event) => {
   if (event.data === "verify-offline-shell" && event.ports[0]) {
     event.waitUntil(verifyRelease().then(
-      (ready) => event.ports[0].postMessage(ready),
-      () => event.ports[0].postMessage(false),
+      (ready) => event.ports[0].postMessage({ ready, revision: manifest.revision }),
+      () => event.ports[0].postMessage({ ready: false, revision: manifest.revision }),
     ));
   }
 });

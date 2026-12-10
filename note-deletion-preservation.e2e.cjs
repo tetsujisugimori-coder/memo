@@ -97,7 +97,12 @@ async function run(browser, name, origin) {
   try {
     for (const name of engines) {
       let browser;
-      try { browser = await playwright[name].launch(); report.cases.push(await run(browser, name, `http://127.0.0.1:${server.address().port}`)); }
+      try {
+        browser = name === "edge"
+          ? await playwright.chromium.launch({ channel: "msedge", chromiumSandbox: true })
+          : await playwright[name].launch();
+        report.cases.push(await run(browser, name, `http://127.0.0.1:${server.address().port}`));
+      }
       catch (error) { report.cases.push({ browser: name, status: 'NOT_TESTED', error: error.stack }); }
       finally { await browser?.close(); }
     }

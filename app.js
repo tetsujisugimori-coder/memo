@@ -2464,24 +2464,33 @@ async function openDb(signal) {
   const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
   const dailyTrial = globalThis.MemoNexusDailyTrial;
   let trialDatabases;
+  let needsExistingTrial = false;
   let name = DB_NAME;
+  if (location.protocol === "http:" && location.hostname === "127.0.0.1" &&
+      location.pathname.startsWith("/__memo_daily_trial__/") && !dailyTrial?.enabled)
+    throw migrationError("日常利用試験版の接続設定を確認できません。");
   if (dailyTrial?.enabled) {
     try {
-      trialDatabases = await dailyTrial.requireReference();
-      name = dailyTrial.workingName();
+      if (dailyTrial.referenceVersion !== 1) throw new Error("試験DBの照合機能の版が一致しません。");
+      const reference = await dailyTrial.requireReference();
+      trialDatabases = reference.databases;
+      name = dailyTrial.workingName(reference.pointer);
+      needsExistingTrial = reference.generation !== null;
     } catch (error) {
       throw migrationError(error.message);
     }
     DRAFT_STORAGE_KEY = dailyTrial.draftKey(name);
     document.getElementById("dailyUseTrialNotice").hidden = false;
   }
-  const needsExistingTrial = dailyTrial?.enabled && name !== dailyTrial.initialName;
   let confirmedVersion = null;
   if (typeof indexedDB.databases === "function") {
     const previous = (trialDatabases ?? await indexedDB.databases()).find(entry => entry.name === name);
     if (signal?.aborted) throw signal.reason;
     if (needsExistingTrial && !previous) {
       throw migrationError("確定済みの試験DBが見つかりません。退避物と保存先を確認してください。");
+    }
+    if (previous?.version > DB_VERSION) {
+      throw migrationError("この保存データには新しい版のMemo-Nexusが必要です。保存データを保持し、新しい版を開いてください。");
     }
     if (previous && previous.version < DB_VERSION) {
       if (isPopoutWindow || !window.confirm("旧版の全タブ・別窓・PWAを終了し、ブラウザーを完全に再起動しましたか。旧保存先の書込み完了とバックアップを照合してください。旧版の種類、保存結果、他の書込み元のいずれかが不明ならキャンセルしてください。確認した場合のみ保存形式を更新します。")) {

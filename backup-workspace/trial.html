@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
   <title>試験DBへの反映 | Memo-Nexus</title>
   <link rel="stylesheet" href="page.css">
-  <script defer src="../daily-trial-context.js"></script>
+  <script defer src="../daily-trial-context.js?v=0.5.0-2"></script>
   <script defer src="../markdown-fence-utils.js"></script>
   <script defer src="../export-utils.js"></script>
   <script defer src="../figure-metadata-utils.js"></script>
@@ -37,6 +37,11 @@
     </section>
     <p id="state" role="status"></p>
     <a id="open-app" href="../index.html" hidden>日常利用試験版を開く</a>
+    <details id="inventory" hidden>
+      <summary>試験DBとオフライン資源の保存状況</summary>
+      <button id="inventory-read">保存状況を読む</button>
+      <pre id="inventory-status" role="status"></pre>
+    </details>
   </main>
 </body>
 </html>

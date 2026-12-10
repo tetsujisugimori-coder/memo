@@ -4,18 +4,30 @@ const $ = (id) => document.getElementById(id);
 const trial = globalThis.MemoNexusDailyTrial;
 let plan;
 let busy = false;
+let reference;
 const labels = { notes: "メモ（ゴミ箱を含む）", collections: "コレクション", tags: "タグ", attachments: "添付",
   "note-tombstones": "完全削除履歴", "note-conflicts": "競合原稿と受領記録", drafts: "退避原稿" };
 
 function update() {
-  const pending = Boolean(trial?.pointer().pending);
-  $("prepare").disabled = !trial || busy || pending;
+  const pending = Boolean(reference?.pointer.pending);
+  $("prepare").disabled = !reference || busy || pending;
   $("pending").hidden = !pending;
-  $("open-app").hidden = !trial || pending || busy;
+  $("open-app").hidden = !reference || pending || busy;
   for (const id of ["verify", "restore"]) $(id).disabled = busy;
   $("download").disabled = !plan || busy;
   $("approve").disabled = !plan || busy;
-  $("apply").disabled = !plan || !$("approve").checked || busy;
+  $("apply").disabled = !reference || !plan || !$("approve").checked || busy;
+}
+
+async function refresh() {
+  try { reference = await trial?.requireReference(); }
+  catch (error) {
+    reference = undefined;
+    const status = $("state");
+    status.textContent = status.textContent.includes("SAVE_UNKNOWN")
+      ? status.textContent + "\n" + error.message : error.message;
+  }
+  update();
 }
 
 function action(id, operation) {
@@ -25,7 +37,7 @@ function action(id, operation) {
     update();
     try { await operation(); }
     catch (error) { $("state").textContent = error.message; }
-    finally { busy = false; update(); }
+    finally { await refresh(); busy = false; update(); }
   });
 }
 
@@ -66,4 +78,24 @@ action("restore", async () => {
   $("state").textContent = "退避と一致した旧試験DBへ戻しました。";
 });
 if (!trial) $("state").textContent = "所有者向けの専用起動CMDから開いてください。";
+if (trial?.inventory) {
+  $("inventory").hidden = false;
+  $("inventory-read").addEventListener("click", async () => {
+    const status = $("inventory-status");
+    try {
+      const report = await trial.inventory();
+      status.textContent = [
+        report.error, `切替世代 ${report.generation ?? "未確定"}`,
+        ...report.banks.map(({ name, version, state }) => `${state} | DB形式 ${version} | ${name}`),
+        `反映前退避 ${report.checkpoints ?? "未確認"} 件`,
+        `キャッシュ保存版（完全性は未照合） ${report.releases.map((revision) => revision.slice(0, 12)).join("、") || "なし"}`,
+        `保存領域の合計推定使用量 ${report.estimate?.usage ?? "未確認"} バイト`,
+        "未照合の領域は保持してください。",
+      ].filter(Boolean).join("\n");
+    } catch (error) {
+      status.textContent = "保存状況を取得できません。 " + error.message;
+    }
+  });
+}
 update();
+void refresh();

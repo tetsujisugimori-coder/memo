@@ -15,7 +15,6 @@ import { inspectRecoveryInputs } from "./recovery-check.js";
 
 const attachmentCodec = globalThis.MemoNexusAttachmentStoragePreview;
 const sourceDB = attachmentCodec?.databaseName() ?? "memo-nexus";
-const sourceName = () => globalThis.MemoNexusDailyTrial?.workingName() ?? sourceDB;
 const archiveDB = globalThis.MemoNexusDailyTrial?.isolationName ?? "memo-nexus-isolated-restore-v1";
 const restorePlans = new WeakMap();
 const captured = {
@@ -40,8 +39,8 @@ function result(request) {
     request.onerror = () => no(request.error);
   });
 }
-async function openExisting() {
-  const request = indexedDB.open(sourceName());
+async function openExisting(name) {
+  const request = indexedDB.open(name);
   request.onupgradeneeded = () => request.transaction.abort(); // Never create or migrate the normal DB.
   const db = await result(request);
   if (
@@ -89,6 +88,16 @@ function readSide(key) {
 }
 const transferPrefix = "profile-transfer-v1/";
 const requestId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function readTrialContext() {
+  const trial = globalThis.MemoNexusDailyTrial;
+  const route = globalThis.location;
+  const dedicated = route?.protocol === "http:" && route.hostname === "127.0.0.1" &&
+    route.pathname.startsWith("/__memo_daily_trial__/");
+  if (dedicated && (!trial?.enabled || trial.referenceVersion !== 1))
+    throw new Error("試験DBの照合機能の版が一致しません。");
+  return trial;
+}
+
 export async function readSource(ownerQuiescent, soleClient, transferRequest = null) {
   if (transferRequest !== null && !requestId.test(transferRequest))
     throw new Error("移行先が発行した今回の受付番号を入力してください");
@@ -97,14 +106,13 @@ export async function readSource(ownerQuiescent, soleClient, transferRequest = n
   );
 }
 async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
-  const trial = globalThis.MemoNexusDailyTrial;
-  await trial?.requireReference();
-  const workingBank = sourceName();
+  const trial = readTrialContext();
+  const workingBank = trial ? trial.workingName((await trial.requireReference()).pointer) : sourceDB;
   const draftKey = trial?.draftKey(workingBank) ?? "memo-nexus-current-draft";
   const first = await soleClient(),
     draft = readSide(draftKey),
     theme = readSide("memo-nexus-theme");
-  const db = await openExisting(),
+  const db = await openExisting(workingBank),
     state = emptyState();
   let externalSettled = false;
   try {
@@ -228,8 +236,10 @@ export function isTransfer(manifest) {
 }
 
 export async function requireFreshProfile() {
-  await globalThis.MemoNexusDailyTrial?.requireReference();
-  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === sourceName()))
+  const trial = readTrialContext();
+  const reference = await trial?.requireReference();
+  const bank = reference ? trial.workingName(reference.pointer) : sourceDB;
+  if (!indexedDB.databases || (reference?.databases ?? await indexedDB.databases()).some(row => row.name === bank))
     throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
 }
 

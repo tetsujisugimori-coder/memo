@@ -14,6 +14,10 @@ PORT = 48721
 
 
 class TrialHandler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def do_GET(self):
         parsed = urlsplit(self.path)
         if not parsed.path.startswith(PREFIX):
