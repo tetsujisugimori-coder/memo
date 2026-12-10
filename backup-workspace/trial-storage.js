@@ -51,6 +51,8 @@ async function snapshot(bank, { absentAllowed = false, side = false } = {}) {
       const meta = tx.objectStore("local-config").get(context().recoveryMetadataKey);
       const config = tx.objectStore("local-config").getAll();
       await done;
+      if (bank !== context().initialName && !meta.result)
+        throw new Error("試験DBの復旧原稿とテーマの保管記録がありません。");
       for (const [index, name] of stores.entries()) state[name] = reads[index].result;
       state.attachments = state.attachments.map(globalThis.MemoNexusAttachmentStoragePreview.asBlob);
       state.drafts = meta.result?.value.drafts ?? [];
@@ -93,9 +95,10 @@ async function checkpoint(id, file) {
   try {
     if (file) {
       const bytes = await file.arrayBuffer();
-      const tx = db.transaction("checkpoints", "readwrite");
+      const tx = db.transaction(["checkpoints", "control"], "readwrite");
       const done = finish(tx);
       tx.objectStore("checkpoints").add(bytes, id);
+      tx.objectStore("control").put(true, context().stagingWitness);
       await done;
     }
     const read = await result(db.transaction("checkpoints").objectStore("checkpoints").get(id));

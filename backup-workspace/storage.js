@@ -16,7 +16,7 @@ import { inspectRecoveryInputs } from "./recovery-check.js";
 const attachmentCodec = globalThis.MemoNexusAttachmentStoragePreview;
 const sourceDB = attachmentCodec?.databaseName() ?? "memo-nexus";
 const sourceName = () => globalThis.MemoNexusDailyTrial?.workingName() ?? sourceDB;
-const archiveDB = "memo-nexus-isolated-restore-v1";
+const archiveDB = globalThis.MemoNexusDailyTrial?.isolationName ?? "memo-nexus-isolated-restore-v1";
 const restorePlans = new WeakMap();
 const captured = {
   stores: true,
@@ -99,7 +99,8 @@ export async function readSource(ownerQuiescent, soleClient, transferRequest = n
 async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
   const trial = globalThis.MemoNexusDailyTrial;
   await trial?.requireReference();
-  const draftKey = trial?.draftKey(sourceName()) ?? "memo-nexus-current-draft";
+  const workingBank = sourceName();
+  const draftKey = trial?.draftKey(workingBank) ?? "memo-nexus-current-draft";
   const first = await soleClient(),
     draft = readSide(draftKey),
     theme = readSide("memo-nexus-theme");
@@ -158,6 +159,8 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
       throw error || err;
     }
     const current = status.result?.value;
+    if (trial && workingBank !== trial.initialName && !retained?.result)
+      throw new Error("試験DBの復旧原稿・テーマの保管記録がなく、完全バックアップを作成できません");
     if (retained?.result) {
       const checked = safeData(retained.result.value);
       if (!Array.isArray(checked?.drafts) || ![null, "light", "dark"].includes(checked.theme))

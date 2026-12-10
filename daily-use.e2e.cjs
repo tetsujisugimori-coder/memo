@@ -276,6 +276,22 @@ async function main() {
     });
     assert.deepEqual(nextBackup, { kind: "complete", draft: true });
     cases.push("next complete backup includes the retained trial manuscript");
+    const noMetadata = await page.evaluate(async () => {
+      const trial = MemoNexusDailyTrial;
+      const open = indexedDB.open(trial.workingName());
+      const db = await new Promise((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
+      try {
+        const tx = db.transaction("local-config", "readwrite");
+        tx.objectStore("local-config").delete(trial.recoveryMetadataKey);
+        await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
+      } finally { db.close(); }
+      const { readSource } = await import("./storage.js");
+      try { await readSource(true, async () => true); }
+      catch (error) { return error.message; }
+      return null;
+    });
+    assert.match(noMetadata, /保管記録がなく、完全バックアップを作成できません/);
+    cases.push("missing retained manuscript metadata prevents complete backup");
     const missing = await page.evaluate(() => {
       const trial = MemoNexusDailyTrial;
       const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
@@ -290,6 +306,14 @@ async function main() {
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
     cases.push("missing cutover record cannot silently choose the original trial database");
+    await page.addInitScript(() => {
+      const list = indexedDB.databases.bind(indexedDB);
+      indexedDB.databases = async () => (await list()).filter(({ name }) =>
+        !name?.startsWith("memo-nexus-daily-trial-") || name === "memo-nexus-daily-trial-initial");
+    });
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
+    cases.push("durable staging witness stops fallback when pointer and staged banks are missing");
     await full.close();
   }
 
