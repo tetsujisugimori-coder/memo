@@ -4,6 +4,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 import os
+import socket
+import stat
 import subprocess
 
 
@@ -35,6 +37,15 @@ class TrialHandler(SimpleHTTPRequestHandler):
         self.send_error(405)
 
 
+def check_trial_path(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"Trial directory cannot be a file, link or junction: {path.name}")
+
+
 def main():
     parser = ArgumentParser()
     parser.add_argument("--serve-only", action="store_true")
@@ -52,12 +63,18 @@ def main():
     url = "http://127.0.0.1:" + str(PORT) + PREFIX
 
     def launch():
+        for path in (profile.parent, profile, folder):
+            check_trial_path(path)
         profile.mkdir(parents=True, exist_ok=True)
         folder.mkdir(parents=True, exist_ok=True)
         subprocess.Popen([str(edge), f"--user-data-dir={profile}", "--no-first-run", "--new-window", url])
 
     if options.offline_restart:
         # The app server remains stopped so the test origin requires its prepared cache.
+        with socket.socket() as probe:
+            probe.settimeout(1)
+            if probe.connect_ex(("127.0.0.1", PORT)) == 0:
+                parser.error("Stop the trial server using this port before an offline restart.")
         launch()
         return
     handler = lambda *args: TrialHandler(*args, directory=str(APP))

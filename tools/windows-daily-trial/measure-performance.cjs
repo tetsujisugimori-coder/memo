@@ -4,11 +4,15 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
+const { setTimeout: delay } = require("node:timers/promises");
 const { chromium } = require("playwright-offline");
 const { createServer, openApp, appReady, saved } = require("../../note-conflict-test-support.cjs");
 
 const root = path.resolve(process.env.MEMO_MEASURE_SOURCE || path.join(__dirname, "../.."));
 const repetitions = 5;
+const sizes = process.env.MEMO_MEASURE_SIZES?.split(",").map(Number) ?? [100, 659, 1000, 5000, 10000];
+if (!sizes.length || sizes.some((size) => ![100, 659, 1000, 5000, 10000].includes(size)))
+  throw new Error("Use only the fixed synthetic note counts.");
 const attachmentSizes = [1024, 32768, 131072];
 const body = "Synthetic memo body for performance checks. ".repeat(32);
 const pdf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
@@ -16,7 +20,7 @@ const duration = (start) => Math.round((performance.now() - start) * 100) / 100;
 
 function stats(values) {
   const ordered = [...values].sort((a, b) => a - b);
-  return { medianMs: ordered[Math.floor(ordered.length / 2)], maxMs: ordered.at(-1), samplesMs: values };
+  return { medianMs: ordered[Math.floor(ordered.length / 2)], maxMs: ordered.at(-1), minMs: ordered[0], samplesMs: values };
 }
 
 async function main() {
@@ -27,9 +31,11 @@ async function main() {
   const results = [];
   let context;
   try {
-    for (const size of [100, 659, 1000]) {
+    for (const size of sizes) {
       const profile = path.join(scratch, String(size));
-      const launch = () => chromium.launchPersistentContext(profile, { viewport: { width: 1440, height: 960 }, headless: true });
+      const launch = () => chromium.launchPersistentContext(profile, { viewport: { width: 1440, height: 960 }, headless: true,
+        ...(process.env.MEMO_MEASURE_CHROMIUM ? { executablePath: process.env.MEMO_MEASURE_CHROMIUM } : {}),
+      });
       context = await launch();
       let page = context.pages()[0];
       const first = performance.now();
@@ -84,7 +90,7 @@ async function main() {
       const measureRender = (label, command) => record(label, async () => { await page.evaluate(command); await paint(); });
 
       for (let i = 0; i < repetitions; i++) {
-        const id = "perf-n-" + (30 + i);
+        const id = "perf-n-" + i;
         await page.evaluate(() => { selectedCollectionId = null; selectedTagFilter = null; });
         await measureRender("memoList", () => renderList());
         await record("memoSwitch", async () => {
@@ -122,9 +128,40 @@ async function main() {
           selectedTagFilter = selectedTagFilter === "perf-t-0" ? "perf-t-1" : "perf-t-0";
           renderList();
         });
-        await record("attachmentAddAndDisplay", async () => {
-          await page.locator("#attachmentInput").setInputFiles({ name: "synthetic.pdf", mimeType: "application/pdf", buffer: pdf });
-          await page.locator("#attachmentList .attachment-card").first().waitFor({ state: "attached" });
+        // Every sampled memo already has a card. Only this upload can complete this measurement.
+        const filename = `perf-new-${size}-${i}.pdf`;
+        const existing = page.locator(`#attachmentList [data-attachment-id="perf-a-${i}"]`);
+        await existing.waitFor();
+        const attachmentStart = performance.now();
+        await page.locator("#attachmentInput").setInputFiles({ name: filename, mimeType: "application/pdf", buffer: pdf });
+        let attachmentId;
+        while (performance.now() - attachmentStart < 10000) {
+          attachmentId = await page.evaluate(async ({ id, filename }) => {
+            const rows = await getAttachmentsForMemo(id);
+            return rows.find((row) => row.fileName === filename)?.id ?? null;
+          }, { id, filename });
+          if (attachmentId) break;
+          await delay(15);
+        }
+        assert.ok(attachmentId, "The new attachment must be visible in a committed read transaction.");
+        (times.attachmentPersisted ??= []).push(duration(attachmentStart));
+        await record("attachmentReadback", async () => {
+          const bytes = await page.evaluate(async ({ id, attachmentId }) => {
+            const row = (await getAttachmentsForMemo(id)).find((item) => item.id === attachmentId);
+            return row ? [...new Uint8Array(await row.blob.arrayBuffer())] : null;
+          }, { id, attachmentId });
+          assert.deepEqual(bytes, [...pdf]);
+        });
+        await page.locator(`#attachmentList [data-attachment-id="${attachmentId}"]`).waitFor({ state: "visible" });
+        await paint();
+        (times.attachmentDisplayed ??= []).push(duration(attachmentStart));
+        const explicitText = text + "\nExplicit synthetic edit.";
+        await record("explicitIndexedDbSave", async () => {
+          await page.evaluate(async (body) => {
+            editor.value = body;
+            await saveCurrentNote();
+          }, explicitText);
+          await saved(page, id, explicitText);
         });
         await record("trash", () => page.evaluate((id) => moveMemosToTrash([id]), id));
         await record("restore", () => page.evaluate((id) => restoreMemos([id]), id));
@@ -162,7 +199,7 @@ async function main() {
       });
     }
     console.log(JSON.stringify({ environment: { node: process.version, platform: process.platform,
-      release: os.release(), executable: chromium.executablePath(), playwright: require("playwright-offline/package.json").version },
+      release: os.release(), executable: process.env.MEMO_MEASURE_CHROMIUM ?? chromium.executablePath(), playwright: require("playwright-offline/package.json").version },
       repetitions, scope: "Chromium headless; browser and renderer resources only; synthetic notes", results }, null, 2));
   } finally {
     await context?.close().catch(() => {});

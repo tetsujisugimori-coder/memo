@@ -1417,6 +1417,8 @@ function captureStartupRecoverySnapshot() {
 }
 function showStartupFailure(error) {
   console.error("Memo Nexus startup failed", error?.code || error?.name || "unknown");
+  const trialRescue = $("appStartupTrialRescue");
+  if (trialRescue && globalThis.MemoNexusDailyTrial?.enabled) trialRescue.hidden = false;
   if (startupRecoverySnapshot && !dbConnectionClosedForUpgrade) {
     startupRecoveryActive = true;
     if (saveTimer) clearTimeout(saveTimer);
