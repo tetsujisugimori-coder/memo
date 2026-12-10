@@ -2461,17 +2461,28 @@ function focusLayoutPanel(panel) {
 // IndexedDBを開きます。初回起動時だけnotesストアと検索用indexを作ります。
 async function openDb(signal) {
   await globalThis.MemoNexusSnapshotLock?.join(signal);
+  const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
   const dailyTrial = globalThis.MemoNexusDailyTrial;
-  const name = dailyTrial?.enabled ? dailyTrial.workingName() : DB_NAME;
+  let trialDatabases;
+  let name = DB_NAME;
   if (dailyTrial?.enabled) {
+    try {
+      trialDatabases = await dailyTrial.requireReference();
+      name = dailyTrial.workingName();
+    } catch (error) {
+      throw migrationError(error.message);
+    }
     DRAFT_STORAGE_KEY = dailyTrial.draftKey(name);
     document.getElementById("dailyUseTrialNotice").hidden = false;
   }
-  const migrationError = message => Object.assign(new Error(message), { name: "MigrationBlockedError" });
+  const needsExistingTrial = dailyTrial?.enabled && name !== dailyTrial.initialName;
   let confirmedVersion = null;
   if (typeof indexedDB.databases === "function") {
-    const previous = (await indexedDB.databases()).find(entry => entry.name === name);
+    const previous = (trialDatabases ?? await indexedDB.databases()).find(entry => entry.name === name);
     if (signal?.aborted) throw signal.reason;
+    if (needsExistingTrial && !previous) {
+      throw migrationError("確定済みの試験DBが見つかりません。退避物と保存先を確認してください。");
+    }
     if (previous && previous.version < DB_VERSION) {
       if (isPopoutWindow || !window.confirm("旧版の全タブ・別窓・PWAを終了し、ブラウザーを完全に再起動しましたか。旧保存先の書込み完了とバックアップを照合してください。旧版の種類、保存結果、他の書込み元のいずれかが不明ならキャンセルしてください。確認した場合のみ保存形式を更新します。")) {
         throw migrationError("保存形式の更新を中止しました。旧版と保存先を確認してから再起動してください。");
@@ -2487,6 +2498,9 @@ async function openDb(signal) {
     onBlocked: showDatabaseBlocked,
     onVersionChange: handleDatabaseVersionChange,
     upgrade: (database, event, transaction, abort) => {
+      if (needsExistingTrial && event.oldVersion === 0) {
+        throw migrationError("確定済みの試験DBが開けません。退避物を保持してください。");
+      }
       if (event.oldVersion > 0) {
         if (event.oldVersion !== confirmedVersion) {
           throw migrationError("旧版の保存状態を確認できないため、更新を停止しました。");

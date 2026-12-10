@@ -8,8 +8,13 @@ const activeName = prefix + manifest.revision;
 const files = new Map(Object.entries(manifest.files).map(([url, fingerprint]) => [new URL(url, root).href, fingerprint]));
 const main = new URL("index.html", root).href;
 
-async function matches(response, fingerprint) {
+async function matches(response, fingerprint, url) {
   if (!response?.ok || response.redirected) return false;
+  const path = new URL(url).pathname;
+  const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  const expected = path.endsWith(".html") ? /^text\/html$/ : path.endsWith(".css") ? /^text\/css$/
+    : /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)$/;
+  if (!expected.test(type ?? "")) return false;
   const content = (await response.clone().text()).replace(/\r\n/g, "\n");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("") === fingerprint;
@@ -20,7 +25,7 @@ self.addEventListener("install", (event) => event.waitUntil((async () => {
   // A failed update cannot delete or advance the preceding complete release.
   for (const [url, fingerprint] of files) {
     const response = await fetch(url, { cache: "reload", redirect: "error", credentials: "same-origin" });
-    if (!await matches(response, fingerprint)) throw new Error("Incomplete offline release");
+    if (!await matches(response, fingerprint, url)) throw new Error("Incomplete offline release");
     await cache.put(url, response);
   }
 })()));
@@ -40,11 +45,11 @@ self.addEventListener("fetch", (event) => {
 
 async function asset(cache, url) {
   const response = await cache.match(url);
-  if (await matches(response, files.get(url))) return response;
+  if (await matches(response, files.get(url), url)) return response;
   // Repair only with bytes from the same version. A later release uses a new cache.
   try {
     const remote = await fetch(url, { cache: "reload", redirect: "error", credentials: "same-origin" });
-    if (await matches(remote, files.get(url))) {
+    if (await matches(remote, files.get(url), url)) {
       await cache.put(url, remote.clone());
       return remote;
     }

@@ -47,7 +47,8 @@ async function main() {
     : await createPortableControl(trialRoot);
   if (fixed) assert.equal(hash(source), sourceSha);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const root = `http://127.0.0.1:${server.address().port}`;
+  const port = server.address().port;
+  const root = `http://127.0.0.1:${port}`;
   const trial = root + "/__memo_daily_trial__/";
   const output = process.env.MEMO_DAILY_EVIDENCE;
   const cases = [];
@@ -185,7 +186,8 @@ async function main() {
     await restoreToIsolation(page);
     await prepare(page);
     const competitor = await full.newPage();
-    await openApp(competitor, trial);
+    await competitor.goto(trial + "backup-workspace/trial.html");
+    await competitor.evaluate(() => MemoNexusSnapshotLock.join());
     await apply(page, "他のタブを閉じて");
     await competitor.close();
     cases.push("other tab holding the normal editor prevents cutover");
@@ -265,6 +267,29 @@ async function main() {
     });
     assert.deepEqual(preservation, { draft: true, configCarried: false, bytes: [9, 4, 7], tombstone: "old-trial-deletion" });
     cases.push({ merged, preservation });
+    const nextBackup = await page.evaluate(async () => {
+      const { readSource } = await import("./storage.js");
+      const { decode } = await import("./archive.js");
+      const saved = await readSource(true, async () => true);
+      const { state } = await decode(saved.file);
+      return { kind: saved.kind, draft: state.drafts.some((row) => row.body === "Synthetic unsaved edit") };
+    });
+    assert.deepEqual(nextBackup, { kind: "complete", draft: true });
+    cases.push("next complete backup includes the retained trial manuscript");
+    const missing = await page.evaluate(() => {
+      const trial = MemoNexusDailyTrial;
+      const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
+      localStorage.setItem(trial.pointerKey, JSON.stringify({ bank }));
+      return bank;
+    });
+    await page.goto(trial);
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("試験DBが見つかりません"));
+    assert.equal(await page.evaluate(async (name) => (await indexedDB.databases()).some((entry) => entry.name === name), missing), false);
+    cases.push("missing committed trial database stops startup without creating an empty database");
+    await page.evaluate(() => localStorage.removeItem(MemoNexusDailyTrial.pointerKey));
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
+    cases.push("missing cutover record cannot silently choose the original trial database");
     await full.close();
   }
 
@@ -284,10 +309,26 @@ async function main() {
   await app.locator("#prepareOfflineBtn").click();
   await app.waitForFunction(() => document.querySelector("#offlinePreparationStatus").dataset.ready === "true");
   await warm.close();
+  await new Promise((resolve) => server.close(resolve));
+  const withoutServer = await launch("offline");
+  try {
+    await openApp(withoutServer.pages()[0], trial);
+    cases.push("prepared profile opened after exit while the application server was stopped");
+  } catch (error) {
+    console.log(JSON.stringify({ engine, stage: "prepared cold startup with server stopped", status: "FAIL", message: error.message, otherCases: cases }));
+    throw error;
+  } finally {
+    await withoutServer.close();
+    await new Promise((resolve) => server.listen(port, "127.0.0.1", resolve));
+  }
   const cold = await launch("offline", true);
   app = cold.pages()[0];
   const offlineStart = performance.now();
-  await openApp(app, trial);
+  try { await openApp(app, trial); }
+  catch (error) {
+    console.log(JSON.stringify({ engine, stage: "prepared cold startup with browser offline emulation", status: "FAIL", message: error.message, otherCases: cases }));
+    throw error;
+  }
   measurements.push({ phase: "prepared offline fresh process startup", ms: Math.round(performance.now() - offlineStart) });
   const noteId = await app.evaluate(() => currentId);
   await app.locator("#editor").fill("Offline edit made by the synthetic qualification");
@@ -314,6 +355,19 @@ async function main() {
   await openApp(app, trial);
   await saved(app, noteId, "Offline edit made by the synthetic qualification");
   cases.push("corrupt shell fails closed offline and exact online repair retains IndexedDB");
+  await app.evaluate(async () => {
+    const name = (await caches.keys()).find((name) => name.startsWith("memo-nexus-offline:"));
+    const cache = await caches.open(name);
+    const entry = (await cache.keys()).find(({ url }) => /\/app\.js\?/.test(url));
+    const valid = await (await cache.match(entry)).text();
+    await cache.put(entry, new Response(valid, { headers: { "Content-Type": "text/plain", "X-Content-Type-Options": "nosniff" } }));
+  });
+  await offlineAgain.setOffline(true);
+  assert.equal((await app.reload()).status(), 503);
+  await offlineAgain.setOffline(false);
+  await openApp(app, trial);
+  await saved(app, noteId, "Offline edit made by the synthetic qualification");
+  cases.push("wrong MIME with matching bytes fails closed and recovery retains saved content");
   const summary = { engine, fixture: { kind: fixed ? "fixed CG" : "generated CI control", sha256: hash(source) }, status: "PASS", cases, measurements };
   console.log(JSON.stringify(summary));
   if (output) await fs.writeFile(path.join(output, "daily-use-report.json"), JSON.stringify(summary, null, 2) + "\n", { flag: "wx" });

@@ -2,7 +2,6 @@ import { decode, emptyState, encode, same, sha, stores } from "./archive.js";
 import { exportActive, mergeProtected, openWorkspace } from "./storage.js";
 
 const plans = new WeakMap();
-const sideKey = "trial-recovery-v1";
 const allStores = [...stores, "local-config"];
 const coverage = { stores: true, soleClient: true, draftsStable: true, settingsStable: true,
   externalSettled: false, ownerQuiescent: true };
@@ -24,8 +23,9 @@ function context() {
 
 function exclusive(operation) {
   const trial = context();
-  return globalThis.MemoNexusSnapshotLock.capture((locked) => {
+  return globalThis.MemoNexusSnapshotLock.capture(async (locked) => {
     if (!locked) throw new Error("試験アプリの他のタブを閉じてからやり直してください。");
+    await trial.requireReference();
     return operation(trial);
   });
 }
@@ -48,7 +48,7 @@ async function snapshot(bank, { absentAllowed = false, side = false } = {}) {
       const tx = db.transaction(allStores, "readonly");
       const done = finish(tx);
       const reads = stores.map((name) => tx.objectStore(name).getAll());
-      const meta = tx.objectStore("local-config").get(sideKey);
+      const meta = tx.objectStore("local-config").get(context().recoveryMetadataKey);
       const config = tx.objectStore("local-config").getAll();
       await done;
       for (const [index, name] of stores.entries()) state[name] = reads[index].result;
@@ -120,7 +120,7 @@ async function stageBank(name, state) {
     const done = finish(tx);
     try {
       for (const store of stores) for (const row of state[store]) tx.objectStore(store).add(row);
-      tx.objectStore("local-config").add({ key: sideKey, value: { drafts: state.drafts, theme: state.theme } });
+      tx.objectStore("local-config").add({ key: context().recoveryMetadataKey, value: { drafts: state.drafts, theme: state.theme } });
     } catch (error) {
       tx.abort();
       await done.catch(() => {});
@@ -144,6 +144,7 @@ export function prepareTrial() {
     const digest = await sha(await encode(merged, coverage, "daily-trial-state"));
     const id = "daily-trial-" + crypto.randomUUID();
     const copy = await verifiedCheckpoint(id, prior.digest, prior.file);
+    if (localStorage.getItem(trial.pointerKey) === null) localStorage.setItem(trial.pointerKey, JSON.stringify(pointer));
     const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
     await stageBank(bank, merged);
     if ((await snapshot(bank)).digest !== digest) throw new Error("試験DBの事前読戻しが一致しません。");

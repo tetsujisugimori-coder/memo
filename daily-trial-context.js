@@ -13,11 +13,21 @@
       throw new Error("試験DBの接続先を確認できません。");
     return value;
   }
+  async function requireReference() {
+    if (!indexedDB.databases) throw new Error("試験DBの状態を確認できません。");
+    const databases = await indexedDB.databases();
+    if (localStorage.getItem(pointerKey) === null &&
+        databases.some(({ name }) => validBank(name) && name !== initialName)) {
+      throw new Error("試験DBの切替記録が見つかりません。両方のDBと退避物を保持してください。");
+    }
+    return databases;
+  }
   function workingName() {
     const current = pointer();
     if (current.pending) throw new Error("SAVE_UNKNOWN: 試験DB反映画面から読戻しを再確認してください。");
     return current.bank;
   }
   const draftKey = (bank) => "memo-nexus-current-draft:" + bank;
-  scope.MemoNexusDailyTrial = Object.freeze({ enabled, initialName, pointer, workingName, validBank, pointerKey, draftKey });
+  const recoveryMetadataKey = "trial-recovery-v1";
+  scope.MemoNexusDailyTrial = Object.freeze({ enabled, initialName, pointer, workingName, validBank, pointerKey, draftKey, recoveryMetadataKey, requireReference });
 })(globalThis);

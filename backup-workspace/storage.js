@@ -97,7 +97,9 @@ export async function readSource(ownerQuiescent, soleClient, transferRequest = n
   );
 }
 async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
-  const draftKey = globalThis.MemoNexusDailyTrial?.draftKey(sourceName()) ?? "memo-nexus-current-draft";
+  const trial = globalThis.MemoNexusDailyTrial;
+  await trial?.requireReference();
+  const draftKey = trial?.draftKey(sourceName()) ?? "memo-nexus-current-draft";
   const first = await soleClient(),
     draft = readSide(draftKey),
     theme = readSide("memo-nexus-theme");
@@ -112,6 +114,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
       status = config.get("state");
     const history = globalThis.MemoNexusNoteTombstone;
     const ledger = transferRequest && config.get(history.RESTORE_HISTORY_KEY);
+    const retained = trial && config.get(trial.recoveryMetadataKey);
     let generationsSettled = true;
     const tracker = config.openCursor(
       IDBKeyRange.bound("portableGeneration:", "portableGeneration:\uffff"),
@@ -155,6 +158,13 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
       throw error || err;
     }
     const current = status.result?.value;
+    if (retained?.result) {
+      const checked = safeData(retained.result.value);
+      if (!Array.isArray(checked?.drafts) || ![null, "light", "dark"].includes(checked.theme))
+        throw new Error("試験DBに保持した復旧原稿とテーマを確認できません");
+      state.drafts = checked.drafts;
+      state.theme = checked.theme;
+    }
     if (ledger) {
       const witness = ledger.result?.value;
       const actual = history.deletionEvidence(state["note-tombstones"]);
@@ -183,7 +193,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
         typeof row.title !== "string"
       )
         throw Error();
-      state.drafts = [row];
+      if (!state.drafts.some((candidate) => same(candidate, row))) state.drafts.push(row);
     } catch {
       draftOK = false;
     }
@@ -193,7 +203,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
     endTheme.ok &&
     theme.value === endTheme.value &&
     [null, "light", "dark"].includes(theme.value);
-  state.theme = themeOK ? theme.value : null;
+  if (themeOK && theme.value !== null) state.theme = theme.value;
   const coverage = {
     stores: true,
     soleClient: (await soleClient()) && first && lock,
@@ -215,6 +225,7 @@ export function isTransfer(manifest) {
 }
 
 export async function requireFreshProfile() {
+  await globalThis.MemoNexusDailyTrial?.requireReference();
   if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === sourceName()))
     throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
 }
