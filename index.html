@@ -13,12 +13,13 @@
   <link id="reportPrintStyles" rel="stylesheet" href="report-print.css?v=0.5.0-3" media="print">
 </head>
 <body class="app-starting">
-  <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <a href="backup-workspace/trial.html">試験DBへ反映</a></aside>
+  <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <a href="backup-workspace/trial.html">試験DBへ反映</a> <a href="backup-workspace/trial-rescue.html">緊急救済と保存状況</a></aside>
   <section id="appStartupGuard" class="app-startup-guard" role="status" aria-live="polite" aria-busy="true">
     <div class="app-startup-card">
       <h1 id="appStartupTitle">メモを読み込んでいます</h1>
       <p id="appStartupMessage">ブラウザ内の保存データを安全に確認しています。</p>
       <p id="appStartupSafety" class="app-startup-safety" hidden>サイトデータを削除しないでください。保存済みデータが残っている可能性があります。</p>
+      <p id="appStartupTrialRescue" hidden><a href="backup-workspace/trial-rescue.html">試験DBの緊急救済を開く</a></p>
       <button id="appStartupReloadBtn" type="button" hidden>ページを再読み込み</button>
     </div>
   </section>

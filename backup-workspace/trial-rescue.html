@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>緊急救済と保存状況 | Memo-Nexus 試験版</title>
+  <link rel="stylesheet" href="page.css">
+  <script defer src="../daily-trial-context.js?v=0.5.0-2"></script>
+  <script defer src="../offline-shell-manifest.js"></script>
+  <script defer src="../markdown-fence-utils.js"></script>
+  <script defer src="../export-utils.js"></script>
+  <script defer src="../figure-metadata-utils.js"></script>
+  <script defer src="../attachment-utils.js"></script>
+  <script defer src="../backup-bundle-utils.js"></script>
+  <script defer src="../note-tombstone.js"></script>
+  <script defer src="../note-conflict-store.js"></script>
+  <script defer src="snapshot-lock.js"></script>
+  <script type="module" src="trial-rescue-page.js"></script>
+</head>
+<body>
+  <main>
+    <h1>緊急救済と保存状況</h1>
+    <p>Memo-Nexus 日常利用試験版（合成データ専用）。試験アプリの編集タブを閉じてから確認してください。接続先の採用・修復や復元には別の操作が必要です。</p>
+    <p><a href="trial.html">試験DBの反映画面へ</a></p>
+    <section aria-labelledby="inventory-title">
+      <h2 id="inventory-title">保存領域の目録</h2>
+      <button id="scan" disabled>保存領域を読む</button>
+      <pre id="inventory-result" role="status"></pre>
+      <label>調べる試験DB <select id="bank" disabled></select></label>
+      <button id="inspect" disabled>DBを読み取る</button>
+      <label>比較する試験DB <select id="other" disabled></select></label>
+      <button id="compare" disabled>選択済みDBと比較</button>
+      <pre id="comparison"></pre>
+      <label>隔離復旧の退避記録 <select id="checkpoint" disabled></select></label>
+      <button id="read-checkpoint" disabled>退避を照合</button>
+      <button id="save-checkpoint" disabled>退避の原バイトを保存</button>
+      <p id="checkpoint-result" role="status"></p>
+    </section>
+    <section aria-labelledby="rescue-title">
+      <h2 id="rescue-title">データの確認と救済</h2>
+      <p>救済資料は調査・取り出し用です。完全削除の記録やゴミ箱状態を確認し、旧候補の本文を元のIDへ戻さないでください。</p>
+      <pre id="bank-result" role="status"></pre>
+      <label>表示する項目 <select id="store" disabled></select></label>
+      <label>項目内の記録 <select id="record" disabled></select></label>
+      <pre id="record-result"></pre>
+      <button id="save-note" disabled>選択メモの救済資料を保存</button>
+      <button id="save-bank" disabled>このDBの救済資料を保存</button>
+    </section>
+    <section aria-labelledby="anchor-title">
+      <h2 id="anchor-title">外部最新世代記録の試作</h2>
+      <p>外部記録は照合用の受領票です。救済資料とは別のファイルです。ブラウザーのプロファイル外へ明示保存し、同時に巻き戻りにくい場所で管理してください。</p>
+      <label>保存環境ID <input id="environment" maxlength="80" autocomplete="off"></label>
+      <label>データ集合ID <input id="dataset" maxlength="80" autocomplete="off"></label>
+      <button id="save-anchor" disabled>対応する救済資料と外部記録を作る</button>
+      <button id="save-anchor-extract" disabled>対応する救済資料を保存</button>
+      <button id="save-anchor-receipt" disabled>外部記録を保存</button>
+      <p>移行前に外部記録と対応する救済資料を選んで、取得できる証拠を照合できます。</p>
+      <label>外部記録 <input id="anchor-input" type="file" accept=".json"></label>
+      <label>対応する救済資料（任意） <input id="extract-input" type="file" accept=".json"></label>
+      <button id="check-anchor" disabled>外部記録を照合</button>
+      <p id="anchor-result" role="status"></p>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>

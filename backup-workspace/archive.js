@@ -66,7 +66,7 @@ export function safeData(value, depth = 0) {
 const jsonBytes = (obj) => encoder.encode(JSON.stringify(safeData(obj)));
 export const same = (a, b) =>
   JSON.stringify(safeData(a)) === JSON.stringify(safeData(b));
-function draftAssetsAvailable(state) {
+export function draftAssetsAvailable(state) {
   const assets = new Map(state.attachments.map((row) => [row.id, row.memoId]));
   const matches = (id, text) =>
     [

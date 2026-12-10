@@ -14,6 +14,30 @@ const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sourceSha = "cff5082e58e86d724f5afdd4a0c19acc9cb65d482902d332dea649b9a0f28a9c";
 const server = createServer(__dirname, { dailyTrial: true });
 const contexts = [];
+const faultStages = [
+  ["before-plan", "const source = await isolationSource();", "prepare", "ready"],
+  ["after-plan", "return plan;", "prepare", "ready"],
+  ["before-checkpoint", "const copy = await verifiedCheckpoint(id,", "prepare", "ready"],
+  ["after-checkpoint", 'const bank = "memo-nexus-daily-trial-"', "prepare", "ready"],
+  ["before-new-db", "const db = await openBank(name, true);", "prepare", "ready"],
+  ["during-new-db-write", "tx.objectStore(store).add(row);", "prepare", "ready", "after-write"],
+  ["after-preflight-read", "const known = new Set(prior.state.notes", "prepare", "ready"],
+  ["before-idb-commit", 'control.put({ generation, raw }, trial.switchHead);', "commit", "ready", "abort"],
+  ["after-idb-commit", "if (localStorage.getItem(trial.pointerKey) !== expected.raw)", "commit", "held"],
+  ["before-local-publish", "localStorage.setItem(trial.pointerKey, raw);", "commit", "held"],
+  ["after-local-publish", "return { pointer, generation, raw };", "commit", "pending"],
+  ["before-confirm-read", "if ((await snapshot(bank)).digest !== pending.digest)", "commit", "pending"],
+  ["before-final-commit", "await publishReference(trial, reference, { bank, previous: pending.previous,", "commit", "pending"],
+  ["after-final-commit", "await confirmPointer(trial, published);", "commit", "ready", "after"],
+];
+function withFault(source, [id, target, , , placement]) {
+  assert.equal(source.split(target).length, 2, "Exact single injection point: " + id);
+  const mark = "globalThis.trialFault(" + JSON.stringify(id) + ");";
+  if (placement === "abort") return source.replace(target, "{ " + mark + " tx.abort(); }");
+  if (placement === "after-write") return source.replace(target, "{ " + target + " " + mark + " }");
+  if (placement === "after") return source.replace(target, target + mark);
+  return source.replace(target, mark + target);
+}
 
 async function createPortableControl(root) {
   const codec = await codecFrom(__dirname);
@@ -179,6 +203,68 @@ async function main() {
     assert.equal(await page.locator("#appStartupGuard").isVisible(), true);
     assert.equal(await page.evaluate(() => Boolean(db)), false);
     cases.push("a previously committed pointer with both banks present stops ordinary editor startup");
+    const rescueLink = page.locator("#appStartupTrialRescue a");
+    assert.equal(await rescueLink.isVisible(), true);
+    const before = await page.evaluate(async () => ({
+      dbs: (await indexedDB.databases()).map(({ name, version }) => [name, version]).sort(),
+      local: { ...localStorage }, caches: (await caches.keys()).sort(),
+    }));
+    await restarted.addInitScript(() => {
+      if (!location.pathname.endsWith("/trial-rescue.html")) return;
+      globalThis.rescueForbiddenAttempts = [];
+      const forbid = (owner, name) => {
+        owner[name] = function () {
+          rescueForbiddenAttempts.push(name);
+          throw new Error("Rescue attempted " + name);
+        };
+      };
+      forbid(IDBFactory.prototype, "deleteDatabase");
+      for (const name of ["setItem", "removeItem", "clear"]) forbid(Storage.prototype, name);
+      forbid(CacheStorage.prototype, "open");
+      forbid(CacheStorage.prototype, "delete");
+      const transact = IDBDatabase.prototype.transaction;
+      IDBDatabase.prototype.transaction = function (stores, mode, options) {
+        if (mode !== "readonly") {
+          rescueForbiddenAttempts.push("transaction:" + mode);
+          throw new Error("Rescue requires an explicit readonly transaction");
+        }
+        return transact.call(this, stores, mode, options);
+      };
+    });
+    await rescueLink.click();
+    await page.locator("#scan").click();
+    await page.waitForFunction(() => document.querySelector("#inventory-result").textContent.includes("正本は未確定"));
+    const expectedBank = JSON.parse(original).bank;
+    await page.locator("#bank").selectOption(expectedBank);
+    await page.locator("#inspect").click();
+    await page.waitForFunction(() => document.querySelector("#bank-result").textContent.includes("添付 77 件"));
+    const [download] = await Promise.all([page.waitForEvent("download"), page.locator("#save-bank").click()]);
+    const extracted = JSON.parse(await fs.readFile(await download.path(), "utf8"));
+    assert.equal(extracted.format, "memo-nexus-emergency-extract-v1");
+    assert.equal(extracted.restoreAllowed, false);
+    assert.equal(extracted.sourceReference, null);
+    assert.ok(extracted.records.notes.length >= 659);
+    assert.equal(extracted.records.attachments.length, 77);
+    for (const row of extracted.records.attachments) {
+      const bytes = Buffer.from(row.data, "base64");
+      assert.equal(bytes.length, row.size);
+      assert.equal(hash(bytes), row.sha256);
+    }
+    assert.ok(extracted.records["note-tombstones"].length);
+    assert.equal(await page.locator("#save-anchor").isDisabled(), true);
+    assert.deepEqual(await page.evaluate(async () => ({
+      dbs: (await indexedDB.databases()).map(({ name, version }) => [name, version]).sort(),
+      local: { ...localStorage }, caches: (await caches.keys()).sort(),
+    })), before);
+    assert.deepEqual(await page.evaluate(() => rescueForbiddenAttempts), []);
+    if (output) {
+      await page.screenshot({ path: path.join(output, "rescue-desktop.png"), fullPage: true, animations: "disabled" });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.screenshot({ path: path.join(output, "rescue-mobile-width.png"), fullPage: true, animations: "disabled" });
+      await page.setViewportSize({ width: 1280, height: 720 });
+    }
+    cases.push("blocked startup opened independent rescue; original banks, storage, caches and attachment bytes unchanged");
+
     await page.goto(trial + "backup-workspace/trial.html");
     await page.waitForFunction(() => document.querySelector("#state").textContent.includes("隔離履歴と一致しません"));
     assert.equal(await page.locator("#prepare").isDisabled(), true);
@@ -464,6 +550,70 @@ async function main() {
   assert.equal(await inspectedPage.evaluate(async () => (await indexedDB.databases()).filter(({ name }) => MemoNexusDailyTrial.validBank(name)).length), 2);
   cases.push("injected pointer storage quota after durable history: restart held and both banks retained");
   await inspected.close();
+
+  if (process.env.MEMO_DAILY_FAULT_MATRIX === "1") {
+    const originalStorage = await fs.readFile(path.join(__dirname, "backup-workspace/trial-storage.js"), "utf8");
+    for (const entry of faultStages) {
+      const [name, , phase, expected, placement] = entry;
+      const context = await launch("stage-" + name);
+      const page = context.pages()[0];
+      try {
+        await restoreToIsolation(page);
+        await prepare(page);
+        await apply(page, "反映と読戻しが完了");
+        const prior = await page.evaluate(async () => {
+          const { pointer } = await MemoNexusDailyTrial.requireReference();
+          const { inspectBank } = await import("./trial-rescue.js");
+          const snapshot = await inspectBank(pointer.bank);
+          return { pointer, contentSha256: snapshot.contentSha256 };
+        });
+        assert.ok(prior.contentSha256, name);
+        await page.route("**/backup-workspace/trial-storage.js", async (route) =>
+          route.fulfill({ contentType: "application/javascript", body: withFault(originalStorage, entry) }));
+        await page.reload();
+        await page.evaluate(() => { globalThis.trialFault = () => {}; });
+        if (phase === "commit") await prepare(page);
+        await page.evaluate(({ placement }) => {
+          globalThis.trialFault = () => {
+            globalThis.trialFaultHit = true;
+            if (placement === "abort") return;
+            throw new Error("Injected JS fault");
+          };
+        }, { placement });
+        if (phase === "commit") await apply(page, "SAVE_UNKNOWN");
+        else {
+          await page.locator("#prepare").click();
+          await page.waitForFunction(() => document.querySelector("#state").textContent.includes("Injected JS fault"));
+        }
+        assert.equal(await page.evaluate(() => globalThis.trialFaultHit), true);
+        await page.unroute("**/backup-workspace/trial-storage.js");
+        await page.goto(trial + "backup-workspace/trial-rescue.html");
+        const observed = await page.evaluate(async (oldName) => {
+          const { inspectBank, inventory } = await import("./trial-rescue.js");
+          const priorState = await inspectBank(oldName);
+          const scan = await inventory();
+          let outcome = "held";
+          try {
+            const ref = await MemoNexusDailyTrial.requireReference();
+            outcome = ref.pointer.pending ? "pending" : "ready";
+          } catch {}
+          return { outcome, oldContentSha256: priorState.contentSha256,
+            oldNotes: priorState.state.notes.length, oldAttachments: priorState.state.attachments.length,
+            oldTombstones: priorState.state["note-tombstones"].length, checkpoints: scan.checkpoints?.length };
+        }, prior.pointer.bank);
+        assert.equal(observed.outcome, expected, name);
+        assert.equal(observed.oldContentSha256, prior.contentSha256, name);
+        assert.ok(observed.oldNotes >= 659 && observed.oldAttachments === 77 && observed.oldTombstones >= 1, name);
+        assert.ok(observed.checkpoints >= 1, name);
+        cases.push({ injection: name, fault: placement === "abort" ? "IDB transaction abort" : "JavaScript exception", ...observed });
+      } catch (error) {
+        console.error(JSON.stringify({ stage: name, error: error.message, recorded: cases }));
+        throw error;
+      } finally {
+        await context.close();
+      }
+    }
+  }
 
   const firstOffline = await launch("offline-unprepared", true);
   const unprepared = firstOffline.pages()[0];
