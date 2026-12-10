@@ -269,7 +269,11 @@ async function main() {
   }
 
   const firstOffline = await launch("offline-unprepared", true);
-  await assert.rejects(firstOffline.pages()[0].goto(trial), /INTERNET_DISCONNECTED|network|offline|load request/i);
+  const unprepared = firstOffline.pages()[0];
+  await assert.rejects(unprepared.goto(trial), engine === "webkit"
+    ? /network|offline|load request|WebKit encountered an internal error/i
+    : /INTERNET_DISCONNECTED|network|offline/i);
+  assert.equal(await unprepared.locator("#editor").count(), 0);
   await firstOffline.close();
   cases.push("initial offline visit without cached assets does not open the app");
 
