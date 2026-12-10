@@ -15,7 +15,8 @@ import { inspectRecoveryInputs } from "./recovery-check.js";
 
 const attachmentCodec = globalThis.MemoNexusAttachmentStoragePreview;
 const sourceDB = attachmentCodec?.databaseName() ?? "memo-nexus";
-const archiveDB = "memo-nexus-isolated-restore-v1";
+const sourceName = () => globalThis.MemoNexusDailyTrial?.workingName() ?? sourceDB;
+const archiveDB = globalThis.MemoNexusDailyTrial?.isolationName ?? "memo-nexus-isolated-restore-v1";
 const restorePlans = new WeakMap();
 const captured = {
   stores: true,
@@ -40,7 +41,7 @@ function result(request) {
   });
 }
 async function openExisting() {
-  const request = indexedDB.open(sourceDB);
+  const request = indexedDB.open(sourceName());
   request.onupgradeneeded = () => request.transaction.abort(); // Never create or migrate the normal DB.
   const db = await result(request);
   if (
@@ -96,8 +97,12 @@ export async function readSource(ownerQuiescent, soleClient, transferRequest = n
   );
 }
 async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
+  const trial = globalThis.MemoNexusDailyTrial;
+  await trial?.requireReference();
+  const workingBank = sourceName();
+  const draftKey = trial?.draftKey(workingBank) ?? "memo-nexus-current-draft";
   const first = await soleClient(),
-    draft = readSide("memo-nexus-current-draft"),
+    draft = readSide(draftKey),
     theme = readSide("memo-nexus-theme");
   const db = await openExisting(),
     state = emptyState();
@@ -110,6 +115,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
       status = config.get("state");
     const history = globalThis.MemoNexusNoteTombstone;
     const ledger = transferRequest && config.get(history.RESTORE_HISTORY_KEY);
+    const retained = trial && config.get(trial.recoveryMetadataKey);
     let generationsSettled = true;
     const tracker = config.openCursor(
       IDBKeyRange.bound("portableGeneration:", "portableGeneration:\uffff"),
@@ -153,6 +159,15 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
       throw error || err;
     }
     const current = status.result?.value;
+    if (trial && workingBank !== trial.initialName && !retained?.result)
+      throw new Error("試験DBの復旧原稿・テーマの保管記録がなく、完全バックアップを作成できません");
+    if (retained?.result) {
+      const checked = safeData(retained.result.value);
+      if (!Array.isArray(checked?.drafts) || ![null, "light", "dark"].includes(checked.theme))
+        throw new Error("試験DBに保持した復旧原稿とテーマを確認できません");
+      state.drafts = checked.drafts;
+      state.theme = checked.theme;
+    }
     if (ledger) {
       const witness = ledger.result?.value;
       const actual = history.deletionEvidence(state["note-tombstones"]);
@@ -169,7 +184,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
   } finally {
     db.close();
   }
-  const endDraft = readSide("memo-nexus-current-draft"),
+  const endDraft = readSide(draftKey),
     endTheme = readSide("memo-nexus-theme");
   let draftOK = draft.ok && endDraft.ok && draft.value === endDraft.value;
   if (draft.value !== null) {
@@ -181,7 +196,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
         typeof row.title !== "string"
       )
         throw Error();
-      state.drafts = [row];
+      if (!state.drafts.some((candidate) => same(candidate, row))) state.drafts.push(row);
     } catch {
       draftOK = false;
     }
@@ -191,7 +206,7 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
     endTheme.ok &&
     theme.value === endTheme.value &&
     [null, "light", "dark"].includes(theme.value);
-  state.theme = themeOK ? theme.value : null;
+  if (themeOK && theme.value !== null) state.theme = theme.value;
   const coverage = {
     stores: true,
     soleClient: (await soleClient()) && first && lock,
@@ -213,7 +228,8 @@ export function isTransfer(manifest) {
 }
 
 export async function requireFreshProfile() {
-  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === sourceDB))
+  await globalThis.MemoNexusDailyTrial?.requireReference();
+  if (!indexedDB.databases || (await indexedDB.databases()).some(row => row.name === sourceName()))
     throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
 }
 
@@ -526,18 +542,19 @@ async function readStagedGeneration(db, id, digest) {
   return staged;
 }
 
-export async function checkpoint(db, plan) {
+export async function checkpoint(db, plan, selectionIsCurrent = () => true) {
   const approvedPlan = requiredPlan(db, plan);
   if (approvedPlan.staged) throw new Error("この計画は退避済みです");
   approvedPlan.committing = true;
   try {
-    return await checkpointAndStage(db, plan, approvedPlan);
+    return await checkpointAndStage(db, plan, approvedPlan, selectionIsCurrent);
   } finally {
     approvedPlan.committing = false;
   }
 }
 
-async function checkpointAndStage(db, plan, approvedPlan) {
+async function checkpointAndStage(db, plan, approvedPlan, selectionIsCurrent) {
+  if (!selectionIsCurrent()) throw new Error("選んだ原稿が変更されました");
   const { base } = approvedPlan;
   await checkDestination(db, base);
   const id = crypto.randomUUID(),
@@ -547,30 +564,33 @@ async function checkpointAndStage(db, plan, approvedPlan) {
       base.id || "empty",
     );
   const digest = await sha(file);
+  if (!selectionIsCurrent()) throw new Error("選んだ原稿が変更されました");
   await add(db, "checkpoints", id, await file.arrayBuffer());
   const readback = new Blob([await get(db, "checkpoints", id)]);
   if ((await sha(readback)) !== digest)
     throw new Error("退避物を確認できません");
   await decode(readback);
   approvedPlan.staged = await stageGeneration(db, approvedPlan);
+  if (!selectionIsCurrent()) throw new Error("選んだ原稿が変更されました");
   approvedPlan.checkpoint = { id, digest };
   plan.checkpoint = id;
   plan.checkpointDigest = digest;
   return readback;
 }
-export async function commit(db, plan, approved, inputs) {
+export async function commit(db, plan, approved, inputs, selectionIsCurrent = () => true) {
   const approvedPlan = requiredPlan(db, plan);
   if (approved !== true || !approvedPlan.checkpoint || !approvedPlan.staged)
     throw new Error("退避と承認が必要です");
   approvedPlan.committing = true;
   try {
-    return await activatePlan(db, approvedPlan, inputs);
+    return await activatePlan(db, approvedPlan, inputs, selectionIsCurrent);
   } finally {
     restorePlans.delete(plan);
   }
 }
 
-async function activatePlan(db, plan, inputs) {
+async function activatePlan(db, plan, inputs, selectionIsCurrent) {
+  if (!selectionIsCurrent()) throw new Error("選んだ原稿が変更されました");
   const { checkpoint, staged, recovery } = plan;
   const base = await checkDestination(db, plan.base);
   if (plan.transfer) await requireFreshProfile();
@@ -596,7 +616,7 @@ async function activatePlan(db, plan, inputs) {
     active = control.get("active");
   active.onsuccess = () => {
     if (
-      (active.result ?? null) !== base.id ||
+      !selectionIsCurrent() || (active.result ?? null) !== base.id ||
       pending.result ||
       !equalCheckpoint(saved.result, check) ||
       !equalGeneration(stagedReadback.result, verified)
@@ -612,6 +632,7 @@ async function activatePlan(db, plan, inputs) {
         checkpoint: checkpoint.id,
         id,
         digest,
+        sourceRecovery: recovery ?? null,
       },
       "receipt:" + id,
     );
@@ -685,11 +706,13 @@ export async function inspectAndConfirm(db) {
   await done;
   return actual;
 }
-export async function exportActive(db) {
+export async function exportActive(db, requireRecovery = false) {
   const active = await currentWorkspace(db);
   if (!active.id) throw new Error("隔離復元領域は空です");
   if ((await get(db, "control", "verified:" + active.id))?.status !== "COMMITTED")
     throw new Error("SAVE_UNKNOWN: 保存済みの世代を開いて読戻しを完了してください");
+  if (requireRecovery && !(await get(db, "control", "receipt:" + active.id))?.sourceRecovery)
+    throw new Error("確定記録を使って照合した完全隔離復旧を先に確定してください。");
   return encode(active.state, active.coverage, active.id);
 }
 export async function readCheckpoint(db, id) {

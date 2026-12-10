@@ -8,6 +8,7 @@ export const stores = [
   "note-conflicts",
 ];
 export const limit = 64 * 1024 * 1024;
+export const receiptLimit = 4 * 1024 * 1024;
 const maxRows = 20000;
 const encoder = new TextEncoder(),
   decoder = new TextDecoder("utf-8", { fatal: true });

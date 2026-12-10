@@ -1,15 +1,13 @@
-import { decode, same, sha } from "./archive.js";
+import { decode, limit as archiveLimit, receiptLimit, same, sha } from "./archive.js";
 
 const REQUIRED = ["recordVersion","status","sequence","parentReceiptSha256","createdAt",
   "archiveBytes","archiveSha256","bundle"];
-const recordLimit = 4 * 1024 * 1024;
-const archiveLimit = 64 * 1024 * 1024;
 const hash = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const generation = (n) => Number.isSafeInteger(n) && n > 0;
 const rawJSON = (value) => new TextEncoder().encode(JSON.stringify(value));
 const bytes = async (file) => {
-  if (!(file instanceof Blob) || file.size < 1 || file.size > recordLimit)
-    throw new Error("確定記録の大きさが不正です（上限 4 MiB）。");
+  if (!(file instanceof Blob) || file.size < 1 || file.size > receiptLimit)
+    throw new Error(`確定記録の大きさが不正です（上限 ${receiptLimit / 1024 ** 2} MiB）。`);
   return file.arrayBuffer();
 };
 const parse = (data) => {

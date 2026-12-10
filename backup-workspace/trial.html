@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>試験DBへの反映 | Memo-Nexus</title>
+  <link rel="stylesheet" href="page.css">
+  <script defer src="../daily-trial-context.js"></script>
+  <script defer src="../markdown-fence-utils.js"></script>
+  <script defer src="../export-utils.js"></script>
+  <script defer src="../figure-metadata-utils.js"></script>
+  <script defer src="../attachment-utils.js"></script>
+  <script defer src="../backup-bundle-utils.js"></script>
+  <script defer src="../note-tombstone.js"></script>
+  <script defer src="../note-conflict-store.js"></script>
+  <script defer src="../memo-db-schema.js"></script>
+  <script defer src="snapshot-lock.js"></script>
+  <script type="module" src="trial-page.js"></script>
+</head>
+<body>
+  <main>
+    <h1>試験DBへの反映</h1>
+    <p>合成データ専用。<a href="index.html">隔離復元画面</a>で確定記録を照合し、隔離復元を完了してください。編集中の試験アプリと別タブを閉じてから進んでください。</p>
+    <p>フォルダー接続・権限・同期設定は新しい試験DBで再設定します。編集中原稿とテーマは復旧資料に保持します。</p>
+    <section>
+      <button id="prepare" disabled>退避して反映前の差分を確認</button>
+      <pre id="difference"></pre>
+      <button id="download" disabled>試験DBの退避をダウンロード</button>
+      <label><input id="approve" type="checkbox" disabled>差分と退避SHA-256を確認し、試験DBの切替を承認する</label>
+      <button id="apply" disabled>承認して試験DBに反映</button>
+    </section>
+    <section id="pending" hidden>
+      <h2>試験DBの確認待ち</h2>
+      <button id="verify">反映後の読戻しを確認</button>
+      <button id="restore">退避を照合して旧DBへ戻す</button>
+    </section>
+    <p id="state" role="status"></p>
+    <a id="open-app" href="../index.html" hidden>日常利用試験版を開く</a>
+  </main>
+</body>
+</html>

@@ -41,6 +41,44 @@ test("separate read operation: original name, bytes, membership, history and cut
  assert.equal(state.notes.find(n=>n.id==="in-trash").deletedAt,now().toISOString());
  assert.equal(state.theme,"dark");
 });
+test("Node and browser recovery accept 4 MiB receipts inclusively and reject the next byte", async t => {
+ const x = await setup(t);
+ const { receiptLimit } = await import("../../backup-workspace/archive.js");
+ const { inspectRecoveryInputs } = await import("../../backup-workspace/recovery-check.js");
+ const pathname = path.join(x.ledgerDir, "commit-0000000000000001.json");
+ const original = await F.readFile(pathname);
+ const archive = new Blob([(await inspect({...x, anchor:x.first.anchorCandidate, minimumSequence:1})).bytes]);
+ for (const offset of [-1, 0, 1]) {
+  const bytes = Buffer.alloc(receiptLimit + offset, 32);
+  original.copy(bytes);
+  await F.writeFile(pathname, bytes);
+  const receiptSha256 = sha(bytes);
+  const native = inspect({...x, anchor:{sequence:1, receiptSha256}, minimumSequence:1});
+  const browser = inspectRecoveryInputs({archive, receiptFile:new Blob([bytes]), minimum:1, expectedHash:receiptSha256});
+  if (offset > 0) {
+   await Promise.all([assert.rejects(native, {code:"FILE_CONTRACT"}), assert.rejects(browser, /上限 4 MiB/)]);
+  } else {
+   const [fromDisk, fromBlob] = await Promise.all([native, browser]);
+   assert.equal(fromDisk.record.sequence, 1);
+   assert.equal(fromBlob.state, "matches");
+  }
+ }
+});
+test("a generated oversize receipt fails before publishing archive or receipt", async t => {
+ const x = await setup(t);
+ const { receiptLimit } = await import("../../backup-workspace/archive.js");
+ const archiveDir = path.join(x.root, "overflow-archive");
+ const ledgerDir = path.join(x.root, "overflow-ledger");
+ await F.mkdir(archiveDir);
+ await F.mkdir(ledgerDir);
+ const bytes = await encode(x.codec, "large-receipt");
+ const decoded = await x.codec.decode(new Blob([bytes]));
+ decoded.manifest.inventory = ["x".repeat(receiptLimit)];
+ await assert.rejects(commit({archiveDir, ledgerDir, sequence:1, initialize:true, bytes, now,
+  codec:{decode:async () => decoded}}), {code:"RECEIPT_TOO_LARGE"});
+ assert.deepEqual(await F.readdir(archiveDir), []);
+ assert.deepEqual(await F.readdir(ledgerDir), []);
+});
 test("no anchor and stale anchor are refused; parent chain must resolve",async t=>{
  const x=await setup(t);
  await assert.rejects(inspect({...x,minimumSequence:1}),{code:"NO_INDEPENDENT_ANCHOR"});
