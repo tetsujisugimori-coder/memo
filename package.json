@@ -38,7 +38,8 @@
     "test:e2e:palette": "node feature-palette.e2e.js"
   },
   "devDependencies": {
-    "playwright": "1.62.1"
+    "playwright": "1.62.1",
+    "playwright-offline": "npm:playwright@1.64.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",

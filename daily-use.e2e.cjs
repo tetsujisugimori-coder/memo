@@ -5,8 +5,8 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
-const { chromium, webkit } = require("playwright");
-const { createServer, openApp, saved } = require("./note-conflict-test-support.cjs");
+const { chromium, webkit } = require("playwright-offline");
+const { createServer, openApp, appReady, saved } = require("./note-conflict-test-support.cjs");
 const { codecFrom, commit } = require("./research/memo-ah-complete-recovery/detached-commit.cjs");
 
 const engine = process.argv[2] || "edge";
@@ -69,8 +69,9 @@ async function main() {
       const trial = globalThis.MemoNexusDailyTrial;
       const codec = await import("./archive.js");
       const reference = await codec.decode(new Blob([new Uint8Array(bytes)]));
+      const { pointer } = await trial.requireReference();
       const database = await new Promise((resolve, reject) => {
-        const request = indexedDB.open(trial.workingName());
+        const request = indexedDB.open(trial.workingName(pointer));
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
       });
@@ -137,6 +138,15 @@ async function main() {
     await page.waitForFunction((message) => document.querySelector("#state").textContent.includes(message), message);
   }
 
+  async function crashBrowser(browser, page) {
+    const session = await browser.newCDPSession(page);
+    const stopped = browser.waitForEvent("close", { timeout: 15000 });
+    const requested = session.send("Browser.crash").catch((error) => {
+      if (!/closed|crash/i.test(error.message)) throw error;
+    });
+    await Promise.race([stopped, requested.then(() => stopped)]);
+  }
+
   if (source) {
     const empty = await launch("empty");
     let page = empty.pages()[0];
@@ -158,6 +168,36 @@ async function main() {
     page = restarted.pages()[0];
     await page.goto(trial + "backup-workspace/trial.html");
     cases.push({ restart: await compare(page) });
+    const older = await page.evaluate(() => localStorage.getItem(MemoNexusDailyTrial.pointerKey));
+    await prepare(page);
+    await apply(page, "反映と読戻しが完了");
+    const original = await page.evaluate(() => localStorage.getItem(MemoNexusDailyTrial.pointerKey));
+    assert.ok(JSON.parse(original).generation > JSON.parse(older).generation);
+    await page.evaluate((raw) => localStorage.setItem(MemoNexusDailyTrial.pointerKey, raw), older);
+    await page.goto(trial);
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("隔離履歴と一致しません"));
+    assert.equal(await page.locator("#appStartupGuard").isVisible(), true);
+    assert.equal(await page.evaluate(() => Boolean(db)), false);
+    cases.push("a previously committed pointer with both banks present stops ordinary editor startup");
+    await page.goto(trial + "backup-workspace/trial.html");
+    await page.waitForFunction(() => document.querySelector("#state").textContent.includes("隔離履歴と一致しません"));
+    assert.equal(await page.locator("#prepare").isDisabled(), true);
+    await assert.rejects(page.evaluate(async () => {
+      const { readSource } = await import("./storage.js");
+      return readSource(true, async () => true);
+    }), /隔離履歴と一致しません/);
+    cases.push("stale pointer also blocks recovery preparation and ordinary full backup");
+    await page.evaluate(() => {
+      const { pointerKey, initialName } = MemoNexusDailyTrial;
+      localStorage.setItem(pointerKey, JSON.stringify({ bank: initialName }));
+    });
+    await assert.rejects(page.evaluate(() => MemoNexusDailyTrial.requireReference()), /切替記録/);
+    await page.evaluate((raw) => localStorage.setItem(MemoNexusDailyTrial.pointerKey, raw), original);
+    cases.push("syntactically valid rollback to the original bank was refused");
+    await page.evaluate(() => localStorage.setItem(MemoNexusDailyTrial.pointerKey, "{"));
+    await assert.rejects(page.evaluate(() => MemoNexusDailyTrial.requireReference()), /切替記録を読めません/);
+    await page.evaluate((raw) => localStorage.setItem(MemoNexusDailyTrial.pointerKey, raw), original);
+    cases.push("malformed pointer is refused without modifying the validated head");
     await openApp(page, trial);
     assert.equal(await page.locator("#dailyUseTrialNotice").isVisible(), true);
     await restarted.close();
@@ -203,9 +243,10 @@ async function main() {
     await apply(page, "変わりました");
     assert.equal(await page.locator("#apply").isDisabled(), true);
     cases.push("stale settings checkpoint and duplicate approval refused");
-    await page.evaluate(() => {
+    await page.evaluate(async () => {
       const trial = MemoNexusDailyTrial;
-      localStorage.setItem(trial.draftKey(trial.workingName()), JSON.stringify({
+      const { pointer } = await trial.requireReference();
+      localStorage.setItem(trial.draftKey(trial.workingName(pointer)), JSON.stringify({
         id: "old-editor-synthetic", title: "Old trial note", body: "Synthetic unsaved edit",
       }));
     });
@@ -251,7 +292,8 @@ async function main() {
     await apply(page, "反映と読戻しが完了");
     const merged = await compare(page, existing);
     const preservation = await page.evaluate(async () => {
-      const request = indexedDB.open(MemoNexusDailyTrial.workingName());
+      const trial = MemoNexusDailyTrial;
+      const request = indexedDB.open(trial.workingName((await trial.requireReference()).pointer));
       const db = await new Promise((ok, no) => { request.onsuccess = () => ok(request.result); request.onerror = () => no(request.error); });
       try {
         const tx = db.transaction(["local-config", "attachments", "note-tombstones"]);
@@ -278,7 +320,7 @@ async function main() {
     cases.push("next complete backup includes the retained trial manuscript");
     const noMetadata = await page.evaluate(async () => {
       const trial = MemoNexusDailyTrial;
-      const open = indexedDB.open(trial.workingName());
+      const open = indexedDB.open(trial.workingName((await trial.requireReference()).pointer));
       const db = await new Promise((resolve, reject) => { open.onsuccess = () => resolve(open.result); open.onerror = () => reject(open.error); });
       try {
         const tx = db.transaction("local-config", "readwrite");
@@ -292,11 +334,17 @@ async function main() {
     });
     assert.match(noMetadata, /保管記録がなく、完全バックアップを作成できません/);
     cases.push("missing retained manuscript metadata prevents complete backup");
-    const missing = await page.evaluate(() => {
+    const missing = await page.evaluate(async () => {
       const trial = MemoNexusDailyTrial;
-      const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
-      localStorage.setItem(trial.pointerKey, JSON.stringify({ bank }));
-      return bank;
+      const { pointer } = await trial.requireReference();
+      if (pointer.bank === trial.initialName) throw new Error("Expected an isolated staged bank");
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(pointer.bank);
+        request.onsuccess = resolve;
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error("Synthetic bank is in use"));
+      });
+      return pointer.bank;
     });
     await page.goto(trial);
     await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("試験DBが見つかりません"));
@@ -306,14 +354,22 @@ async function main() {
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
     cases.push("missing cutover record cannot silently choose the original trial database");
-    await page.addInitScript(() => {
-      const list = indexedDB.databases.bind(indexedDB);
-      indexedDB.databases = async () => (await list()).filter(({ name }) =>
-        !name?.startsWith("memo-nexus-daily-trial-") || name === "memo-nexus-daily-trial-initial");
+
+    await page.evaluate(async () => {
+      const trial = MemoNexusDailyTrial;
+      for (const { name } of await indexedDB.databases()) {
+        if (!trial.validBank(name) || name === trial.initialName) continue;
+        await new Promise((resolve, reject) => {
+          const request = indexedDB.deleteDatabase(name);
+          request.onsuccess = resolve;
+          request.onerror = () => reject(request.error);
+          request.onblocked = () => reject(new Error("Synthetic staged bank is in use"));
+        });
+      }
     });
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
-    cases.push("durable staging witness stops fallback when pointer and staged banks are missing");
+    cases.push("durable switch record stops fallback when pointer and staged banks are missing");
     await page.evaluate(async () => {
       const trial = MemoNexusDailyTrial;
       const open = indexedDB.open(trial.isolationName);
@@ -321,14 +377,93 @@ async function main() {
       try {
         const tx = db.transaction("control", "readwrite");
         tx.objectStore("control").delete(trial.stagingWitness);
+        tx.objectStore("control").delete(trial.switchHead);
         await new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error); });
       } finally { db.close(); }
     });
     await page.reload();
-    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("切替記録が見つかりません"));
-    cases.push("legacy trial checkpoints are recognized after combined loss even without the new witness");
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("最新の試験DBの切替記録を確認できません"));
+    cases.push("legacy trial checkpoints are recognized after combined loss even without witnesses");
     await full.close();
   }
+
+  if (engine === "chromium" || engine === "edge") {
+    console.log("Forced exit control: prepare isolated cutover");
+    let isolated = await launch("forced-cutover-exit");
+    let page = isolated.pages()[0];
+    await restoreToIsolation(page);
+    await prepare(page);
+    await page.evaluate(() => {
+      const write = Storage.prototype.setItem;
+      const { pointerKey } = MemoNexusDailyTrial;
+      Storage.prototype.setItem = function (key, raw) {
+        write.call(this, key, raw);
+        const next = key === pointerKey && JSON.parse(raw);
+        if (!next?.pending) return;
+        const open = indexedDB.open.bind(indexedDB);
+        // Stop before the first readback. The confirmed history and pointer writes are real.
+        indexedDB.open = (name, ...args) => {
+          if (name !== next.bank) return open(name, ...args);
+          console.info("memo-control: pending pointer committed, readback paused");
+          return {};
+        };
+      };
+    });
+    const paused = page.waitForEvent("console", {
+      predicate: (event) => event.text().includes("readback paused"), timeout: 15000,
+    });
+    await page.locator("#approve").check();
+    await page.locator("#apply").click();
+    await paused;
+    console.log("Forced exit control: pending record is published");
+    await crashBrowser(isolated, page);
+    console.log("Forced exit control: dedicated browser exited");
+    isolated = await launch("forced-cutover-exit");
+    page = isolated.pages()[0];
+    await page.goto(trial);
+    const message = await page.waitForFunction(() => {
+      const status = document.querySelector("#appStartupMessage").textContent;
+      return /SAVE_UNKNOWN|隔離履歴と一致しません|切替記録が見つかりません/.test(status) && status;
+    });
+    console.log("Forced exit control: restart held the working DB");
+    assert.equal(await page.evaluate(() => Boolean(db)), false);
+    if ((await message.jsonValue()).includes("SAVE_UNKNOWN")) {
+      await page.goto(trial + "backup-workspace/trial.html");
+      await page.locator("#verify").click();
+      await page.waitForFunction(() => document.querySelector("#state").textContent.includes("読み戻して確定しました"));
+      await compare(page);
+      cases.push("actual isolated browser crash after pending cutover: startup held, explicit readback verified all recovered bytes");
+    } else {
+      const bankCount = await page.evaluate(async () => (await indexedDB.databases()).filter(({ name }) => MemoNexusDailyTrial.validBank(name)).length);
+      assert.equal(bankCount, 2);
+      cases.push("actual isolated browser crash after pending cutover: startup held with unmatched records and both banks retained");
+    }
+    await isolated.close();
+  }
+
+  const interrupted = await launch("pointer-quota-control");
+  const interruptedPage = interrupted.pages()[0];
+  await restoreToIsolation(interruptedPage);
+  await prepare(interruptedPage);
+  await interruptedPage.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, raw) {
+      if (key === MemoNexusDailyTrial.pointerKey && JSON.parse(raw).pending) {
+        throw new DOMException("Synthetic pointer storage quota", "QuotaExceededError");
+      }
+      write.call(this, key, raw);
+    };
+  });
+  await apply(interruptedPage, "SAVE_UNKNOWN");
+  await interrupted.close();
+  const inspected = await launch("pointer-quota-control");
+  const inspectedPage = inspected.pages()[0];
+  await inspectedPage.goto(trial);
+  await inspectedPage.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("隔離履歴と一致しません"));
+  assert.equal(await inspectedPage.evaluate(() => Boolean(db)), false);
+  assert.equal(await inspectedPage.evaluate(async () => (await indexedDB.databases()).filter(({ name }) => MemoNexusDailyTrial.validBank(name)).length), 2);
+  cases.push("injected pointer storage quota after durable history: restart held and both banks retained");
+  await inspected.close();
 
   const firstOffline = await launch("offline-unprepared", true);
   const unprepared = firstOffline.pages()[0];
@@ -377,6 +512,7 @@ async function main() {
   assert.equal(await app.locator("#editor").inputValue(), "Offline edit made by the synthetic qualification");
   await offlineAgain.setOffline(false);
   await app.reload();
+  await appReady(app);
   await saved(app, noteId, "Offline edit made by the synthetic qualification");
   cases.push("prepared offline cold launch, ordinary editor autosave, offline restart, reconnection retained bytes");
   await app.evaluate(async () => {
@@ -410,7 +546,10 @@ async function main() {
   if (output) await fs.writeFile(path.join(output, "daily-use-report.json"), JSON.stringify(summary, null, 2) + "\n", { flag: "wx" });
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; }).finally(async () => {
-  for (const context of contexts.reverse()) await context.close().catch(() => {});
-  server.close();
-});
+if (require.main === module) {
+  main().catch((error) => { console.error(error); process.exitCode = 1; }).finally(async () => {
+    for (const context of contexts.reverse()) await context.close().catch(() => {});
+    server.close();
+  });
+}
+module.exports = { createPortableControl };

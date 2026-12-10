@@ -2,7 +2,7 @@ name: Windows daily use candidate
 
 on:
   pull_request:
-    branches: [integrate/complete-recovery-i-t-20261209]
+    branches: [integrate/complete-recovery-i-t-20261209, integrate/windows-daily-use-u-af-20261210]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   node:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -44,7 +44,7 @@ jobs:
           retention-days: 14
 
   browsers:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -68,7 +68,9 @@ jobs:
           node-version: '24'
       - run: npm ci
       - if: runner.os == 'Linux'
-        run: npx playwright install --with-deps ${{ matrix.browser }}
+        run: |
+          node node_modules/playwright/cli.js install --with-deps ${{ matrix.browser }}
+          node node_modules/playwright-offline/cli.js install --with-deps ${{ matrix.browser }}
       - name: Capture and verify browser regressions
         shell: bash
         run: |
@@ -76,7 +78,22 @@ jobs:
           mkdir evidence
           git log -1 --format='%H %T' | tee evidence/checkout.txt
           node backup-workspace.e2e.cjs "$BROWSER" | tee evidence/isolated-recovery.log
-          MEMO_DAILY_EVIDENCE="$PWD/evidence" node daily-use.e2e.cjs "$BROWSER" | tee evidence/daily-use.log
+      - name: Daily use and cutover
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: MEMO_DAILY_EVIDENCE="$PWD/evidence" node daily-use.e2e.cjs "$BROWSER" | tee evidence/daily-use.log
+      - name: Offline updates
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: MEMO_DAILY_EVIDENCE="$PWD/evidence" node offline-update.e2e.cjs "$BROWSER" | tee evidence/offline-update.log
+      - name: Production CAS and permanent deletion
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          outcome=0
+          MEMO_SAVE_BROWSERS="$BROWSER" MEMO_SAVE_ARTIFACTS="$PWD/evidence" node note-conflict-postmerge.e2e.cjs | tee evidence/save-cas.log || outcome=1
+          MEMO_SAVE_BROWSERS="$BROWSER" MEMO_SAVE_ARTIFACTS="$PWD/evidence" node note-deletion-preservation.e2e.cjs | tee evidence/deletion.log || outcome=1
+          exit "$outcome"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

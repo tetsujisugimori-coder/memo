@@ -133,7 +133,9 @@ async function runCase(browser, browserName, origin, kind, conflict) {
   try {
     for (const name of engines) {
       let browser;
-      try { if (name !== "webkit") browser = await playwright[name].launch();
+      try {
+        if (name === "edge") browser = await playwright.chromium.launch({ channel: "msedge", chromiumSandbox: true });
+        else if (name !== "webkit") browser = await playwright[name].launch();
         for (const kind of ["collection", "webclip"]) for (const conflict of [true, false]) {
           const result = await runCase(browser, name, origin, kind, conflict); report.cases.push(result);
         }
