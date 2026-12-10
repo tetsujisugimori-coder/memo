@@ -11,10 +11,12 @@ import {
   decode,
   sha,
 } from "./archive.js";
+import { inspectRecoveryInputs } from "./recovery-check.js";
 
 const attachmentCodec = globalThis.MemoNexusAttachmentStoragePreview;
 const sourceDB = attachmentCodec?.databaseName() ?? "memo-nexus";
 const archiveDB = "memo-nexus-isolated-restore-v1";
+const restorePlans = new WeakMap();
 const captured = {
   stores: true,
   soleClient: true,
@@ -224,7 +226,7 @@ export async function previewTransfer(db, file, request, digest) {
   if (incoming.kind !== "complete" || prefix + "/" !== transferPrefix ||
       intended !== request || !requestId.test(capture) || extra.length || await sha(file) !== digest)
     throw new Error("今回の受付番号・完全取得・移行元のSHA-256を照合できません");
-  const plan = await preview(db, file, incoming);
+  const plan = await makePlan(db, incoming, { transfer: true });
   if (plan.base.id !== null) throw new Error("移行先の隔離領域は既に使用されています");
   return plan;
 }
@@ -351,14 +353,110 @@ function combineCoverage(a, b) {
     Object.keys(captured).map((key) => [key, a[key] && b[key]]),
   );
 }
-export async function preview(db, file, checked) {
+export async function previewRescue(db, { row, sourceState, origin }) {
+  if (!row || !sourceState || !origin)
+    throw new Error("資料の一括復元はできません。救済する原稿を選んでください");
+  row = structuredClone(row);
+  origin = structuredClone(origin);
+  const upstreamId = row.note.rescueOrigin?.originalNoteId ?? row.note.rescueOrigin?.noteId ?? row.note.id;
+  const sourceIds = new Set([row.note.id, upstreamId]);
+  if (origin.format === "isolated-draft") {
+    const current = await currentWorkspace(db);
+    if (!row.draft || origin.generation !== current.id)
+      throw new Error("現在の隔離世代で退避原稿を確認できません");
+    sourceState = current.state;
+  } else if (sourceState["note-tombstones"].some(({ noteId }) => sourceIds.has(noteId))) {
+    throw new Error("出典で完全削除済みの原稿は選べません");
+  }
+  if (!memberRescueRows(sourceState, row.draft).some((source) => same(source, row.note)))
+    throw new Error("選んだ原稿と出典が一致しません");
+  const now = Date.now(),
+    state = emptyState(),
+    id = crypto.randomUUID(),
+    note = row.note;
+  const groups = new Map(sourceState.collections.map(group => [group.id, group]));
+  let collection = groups.get(note.collectionId);
+  if (!collection && note.collectionId && note.collectionId !== "system-unclassified")
+    throw new Error("原稿の所属先を確認できません");
+  // Older ZIPs can omit the system collection. Give that selection its own
+  // group rather than inventing metadata for the reserved system ID.
+  collection ??= groups.get("system-unclassified") || {
+    id: crypto.randomUUID(), name: "救済（所属なし）", parentId: null,
+  };
+  const seen = new Set();
+  for (let group = collection; group; group = groups.get(group.parentId)) {
+    if (seen.has(group.id) || (group.parentId && !groups.has(group.parentId))) throw new Error("所属先の階層を確認できません");
+    seen.add(group.id);
+    state.collections.push(group);
+  }
+  const tags = note.tags || [];
+  state.tags = sourceState.tags.filter(tag => tags.includes(tag.id));
+  const attachmentUtils = globalThis.MemoNexusAttachmentUtils,
+    replacements = [];
+  const owned = new Map(sourceState.attachments.filter(a => a.memoId === note.id).map(a => [a.id, a]));
+  const wanted = new Set(attachmentUtils.extractAttachmentReferenceIds(note.body));
+  if (!row.draft) for (const assetId of owned.keys()) wanted.add(assetId);
+  for (const priorId of wanted) {
+    const source = owned.get(priorId);
+    if (!source)
+      throw new Error("原稿の添付本体を確認できません。原稿を保持しました");
+    const newId = crypto.randomUUID();
+    replacements.push({ sourceId: priorId, id: newId });
+    state.attachments.push({ ...source, id: newId, memoId: id });
+  }
+  if (tags.some((tag) => !state.tags.some((row) => row.id === tag)))
+    throw new Error("原稿のタグ定義が不足しています");
+  state.notes = [
+    {
+      id,
+      title: note.title,
+      body: attachmentUtils.remapImportedAttachmentReferences(
+        note.body,
+        replacements,
+      ),
+      revision: 0,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+      collectionId: collection.id,
+      tags,
+      rescueOrigin: { ...origin, noteId: note.id, originalNoteId: upstreamId },
+    },
+  ];
+  const file = await encode(state, {
+    stores: false, soleClient: false, draftsStable: false, settingsStable: false,
+    externalSettled: false, ownerQuiescent: false,
+  }, id);
+  const incoming = await decode(file);
+  const plan = await makePlan(db, incoming, { rescueSource: row.note });
+  return { plan, file };
+}
+
+function memberRescueRows(state, draft) {
+  if (!draft) return state.notes;
+  return [
+    ...state.drafts,
+    ...state["note-conflicts"].filter((row) => row.kind === "memo-conflict-draft").map((row) => row.snapshot),
+  ];
+}
+
+export async function previewVerifiedRecovery(db, inputs) {
+  const checked = await inspectRecoveryInputs(inputs);
+  if (checked.state !== "matches" || isTransfer(checked.decoded.manifest))
+    throw new Error("完全復旧には照合済みの確定記録が必要です");
+  const { decoded, archiveSha256, receiptSha256, sequence } = checked;
+  return makePlan(db, decoded, { recovery: { archiveSha256, receiptSha256, sequence } });
+}
+
+async function makePlan(db, incoming, authority = {}) {
   if (await get(db, "control", "pendingReadback"))
     throw new Error("SAVE_UNKNOWN: 先の世代を開いて読戻しを完了してください");
-  const incoming = checked ?? (await decode(file)),
-    base = await currentWorkspace(db);
+  const base = await currentWorkspace(db);
+  if (authority.rescueSource)
+    checkRescueDestination(base, incoming.state.notes[0], authority.rescueSource);
   const state = await mergeProtected(base.state, incoming.state);
   const coverage = combineCoverage(base.coverage, incoming.manifest.coverage);
-  return {
+  const plan = {
     base,
     incoming,
     state,
@@ -367,13 +465,86 @@ export async function preview(db, file, checked) {
     checkpoint: null,
     checkpointDigest: null,
   };
+  restorePlans.set(plan, {
+    db, ...authority, base: structuredClone(base), state: structuredClone(state),
+    coverage: { ...coverage }, checkpoint: null, staged: null, committing: false,
+  });
+  return plan;
 }
+
+function checkRescueDestination(base, note, source) {
+  const { format, generation, noteId, originalNoteId } = note.rescueOrigin;
+  const deleted = new Set(base.state["note-tombstones"].map((row) => row.noteId));
+  if (deleted.has(note.id) || base.state.notes.some((row) => row.id === note.id))
+    throw new Error("新しい救済IDが復元先で使われています");
+  if (format === "isolated-draft") {
+    const hasDraft = memberRescueRows(base.state, true).some((row) => same(row, source));
+    if (generation !== base.id || !hasDraft)
+      throw new Error("現在の隔離世代で退避原稿を確認できません");
+    return;
+  }
+  const sourceIds = new Set([noteId, originalNoteId]);
+  if (!["portable-zip", "mnbackup-v1"].includes(format) || source.deletedAt != null ||
+      [...sourceIds].some((id) => deleted.has(id)) ||
+      base.state.notes.some((row) => sourceIds.has(row.id) && row.deletedAt != null))
+    throw new Error("復元先の履歴からこの原稿の救済を停止しました");
+}
+
+function requiredPlan(db, plan) {
+  const approvedPlan = restorePlans.get(plan);
+  if (approvedPlan?.db !== db || approvedPlan.committing)
+    throw new Error("この復元先で作成した有効な復元計画が必要です");
+  return approvedPlan;
+}
+
+async function checkDestination(db, expected) {
+  if (await get(db, "control", "pendingReadback"))
+    throw new Error("SAVE_UNKNOWN: 先の世代を開いて読戻しを完了してください");
+  const active = await currentWorkspace(db);
+  if (active.id !== expected.id)
+    throw new Error("プレビュー後に復元先が変更されました");
+  return active;
+}
+
+async function stageGeneration(db, { state, coverage }) {
+  const id = crypto.randomUUID();
+  const record = {
+    data: await materialize(state),
+    coverage,
+    digest: await sha(await encode(state, coverage, id)),
+  };
+  await add(db, "generations", id, record);
+  await readStagedGeneration(db, id, record.digest);
+  return { id, digest: record.digest };
+}
+
+async function readStagedGeneration(db, id, digest) {
+  const staged = await get(db, "generations", id);
+  if (staged?.digest !== digest)
+    throw new Error("ステージング結果が一致しません");
+  await verifyGeneration(id, staged, hydrate(staged.data));
+  return staged;
+}
+
 export async function checkpoint(db, plan) {
+  const approvedPlan = requiredPlan(db, plan);
+  if (approvedPlan.staged) throw new Error("この計画は退避済みです");
+  approvedPlan.committing = true;
+  try {
+    return await checkpointAndStage(db, plan, approvedPlan);
+  } finally {
+    approvedPlan.committing = false;
+  }
+}
+
+async function checkpointAndStage(db, plan, approvedPlan) {
+  const { base } = approvedPlan;
+  await checkDestination(db, base);
   const id = crypto.randomUUID(),
     file = await encode(
-      plan.base.state,
-      plan.base.coverage,
-      plan.base.id || "empty",
+      base.state,
+      base.coverage,
+      base.id || "empty",
     );
   const digest = await sha(file);
   await add(db, "checkpoints", id, await file.arrayBuffer());
@@ -381,42 +552,54 @@ export async function checkpoint(db, plan) {
   if ((await sha(readback)) !== digest)
     throw new Error("退避物を確認できません");
   await decode(readback);
+  approvedPlan.staged = await stageGeneration(db, approvedPlan);
+  approvedPlan.checkpoint = { id, digest };
   plan.checkpoint = id;
   plan.checkpointDigest = digest;
   return readback;
 }
-export async function commit(db, plan, approved) {
-  if (approved !== true || !plan.checkpoint)
+export async function commit(db, plan, approved, inputs) {
+  const approvedPlan = requiredPlan(db, plan);
+  if (approved !== true || !approvedPlan.checkpoint || !approvedPlan.staged)
     throw new Error("退避と承認が必要です");
-  const base = await currentWorkspace(db);
-  if (base.id !== plan.base.id)
-    throw new Error("プレビュー後に復元先が変更されました");
-  const check = await get(db, "checkpoints", plan.checkpoint);
-  if (!check || (await sha(check)) !== plan.checkpointDigest)
+  approvedPlan.committing = true;
+  try {
+    return await activatePlan(db, approvedPlan, inputs);
+  } finally {
+    restorePlans.delete(plan);
+  }
+}
+
+async function activatePlan(db, plan, inputs) {
+  const { checkpoint, staged, recovery } = plan;
+  const base = await checkDestination(db, plan.base);
+  if (plan.transfer) await requireFreshProfile();
+  if (recovery) {
+    if (!inputs) throw new Error("承認時に完全バックアップと確定記録を再照合してください");
+    const checked = await inspectRecoveryInputs(inputs);
+    const { archiveSha256, receiptSha256, sequence } = checked;
+    if (checked.state !== "matches" || !same(recovery, { archiveSha256, receiptSha256, sequence }))
+      throw new Error("計画作成後に完全バックアップまたは確定記録が変更されました");
+  }
+  const check = await get(db, "checkpoints", checkpoint.id);
+  if (!check || (await sha(check)) !== checkpoint.digest)
     throw new Error("退避物の照合に失敗しました");
-  const id = crypto.randomUUID();
-  const record = {
-    data: await materialize(plan.state),
-    coverage: plan.coverage,
-    digest: await sha(await encode(plan.state, plan.coverage, id)),
-  };
-  await add(db, "generations", id, record);
-  const staged = await get(db, "generations", id);
-  if (staged?.digest !== record.digest)
-    throw new Error("ステージング結果が一致しません");
-  await verifyGeneration(id, staged, hydrate(staged.data));
-  const tx = db.transaction(["control", "checkpoints"], "readwrite"),
+  const { id, digest } = staged;
+  const verified = await readStagedGeneration(db, id, digest);
+  const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite"),
     done = finished(tx),
     control = tx.objectStore("control");
   let changed = false;
-  const saved = tx.objectStore("checkpoints").count(plan.checkpoint),
+  const saved = tx.objectStore("checkpoints").get(checkpoint.id),
+    stagedReadback = tx.objectStore("generations").get(id),
     pending = control.get("pendingReadback"),
     active = control.get("active");
   active.onsuccess = () => {
     if (
       (active.result ?? null) !== base.id ||
       pending.result ||
-      saved.result !== 1
+      !equalCheckpoint(saved.result, check) ||
+      !equalGeneration(stagedReadback.result, verified)
     ) {
       changed = true;
       tx.abort();
@@ -426,9 +609,9 @@ export async function commit(db, plan, approved) {
     control.add(
       {
         previous: base.id,
-        checkpoint: plan.checkpoint,
+        checkpoint: checkpoint.id,
         id,
-        digest: record.digest,
+        digest,
       },
       "receipt:" + id,
     );
@@ -443,12 +626,30 @@ export async function commit(db, plan, approved) {
   try {
     const actual = await inspectAndConfirm(db);
     if (actual.id !== id) throw new Error();
-    return { id, status: "COMMITTED", checkpoint: plan.checkpoint };
+    return { id, status: "COMMITTED", checkpoint: checkpoint.id };
   } catch {
     throw new Error(
       "SAVE_UNKNOWN: 確定後の読戻し結果を確認できません。自動再試行を停止しました",
     );
   }
+}
+
+function equalGeneration(actual, expected) {
+  if (!actual || actual.digest !== expected.digest || !actual.data) return false;
+  const { attachments, ...rows } = actual.data;
+  const { attachments: originals, ...originalRows } = expected.data;
+  if (!Array.isArray(attachments) || attachments.length !== originals.length ||
+      !same(rows, originalRows) || !same(actual.coverage, expected.coverage)) return false;
+  return originals.every(({ bytes, ...meta }, index) => {
+    const { bytes: savedBytes, ...savedMeta } = attachments[index];
+    return same(meta, savedMeta) && equalCheckpoint(savedBytes, bytes);
+  });
+}
+
+function equalCheckpoint(actual, expected) {
+  if (!(actual instanceof ArrayBuffer) || actual.byteLength !== expected.byteLength) return false;
+  const bytes = new Uint8Array(expected);
+  return new Uint8Array(actual).every((byte, index) => byte === bytes[index]);
 }
 export async function inspectAndConfirm(db) {
   const actual = await currentWorkspace(db);
@@ -487,6 +688,8 @@ export async function inspectAndConfirm(db) {
 export async function exportActive(db) {
   const active = await currentWorkspace(db);
   if (!active.id) throw new Error("隔離復元領域は空です");
+  if ((await get(db, "control", "verified:" + active.id))?.status !== "COMMITTED")
+    throw new Error("SAVE_UNKNOWN: 保存済みの世代を開いて読戻しを完了してください");
   return encode(active.state, active.coverage, active.id);
 }
 export async function readCheckpoint(db, id) {

@@ -32,6 +32,7 @@ async function setup(t) {
 test("separate read operation: original name, bytes, membership, history and cutoff",async t=>{
  const x=await setup(t), read=await inspect({...x,anchor:x.first.anchorCandidate,minimumSequence:1});
  assert.equal(read.cryptographicAuthenticityEstablished,false);assert.equal(read.deviceSeparationObserved,false);assert.equal(read.automaticPromotion,false);
+ assert.equal(x.first.directoryMetadataSynced,process.platform!=="win32");
  const {state}=await x.codec.decode(new Blob([read.bytes]));
  assert.equal(state.attachments[0].fileName,"日本語.bin");
  assert.equal(state.attachments[0].memoId,"note-live");
@@ -93,9 +94,12 @@ test("independent competing writers: one immutable sequence receipt, loser canno
 test("a killed subprocess leaves only a stage artifact; previous committed bytes survive",async t=>{
  const x=await setup(t), old=await snapshot(x.ledgerDir);
  const fixture=path.join(x.root,"fixture");await F.writeFile(fixture,await encode(x.codec,"G2"));
- const code=`const p=JSON.parse(process.argv[1]);const m=require(p.impl);(async()=>m.commit({...p,codec:await m.codecFrom(p.source),bytes:require('node:fs').readFileSync(p.fixture),onPhase:s=>{if(s==='receiptHalf')process.kill(process.pid,'SIGKILL')}}))().catch(e=>{console.error(e);process.exit(4)});`;
+ const code=`const p=JSON.parse(process.argv[1]);const m=require(p.impl);const fs=require('node:fs');(async()=>m.commit({...p,codec:await m.codecFrom(p.source),bytes:fs.readFileSync(p.fixture),onPhase:s=>{if(s==='receiptHalf'){fs.writeSync(1,s);process.kill(process.pid,'SIGKILL')}}}))().catch(e=>{console.error(e);process.exit(4)});`;
  const child=spawnSync(process.execPath,["-e",code,JSON.stringify({impl:path.join(__dirname,"detached-commit.cjs"),source:process.env.MEMO_SOURCE??path.join(__dirname,"repo"),fixture,archiveDir:x.archiveDir,ledgerDir:x.ledgerDir,sequence:2,anchor:x.first.anchorCandidate})],{timeout:5000});
- assert.equal(child.signal,"SIGKILL",String(child.stderr));
+ assert.ifError(child.error);
+ assert.equal(String(child.stdout),"receiptHalf");
+ if(process.platform==="win32") assert.equal(child.status,1,String(child.stderr));
+ else assert.equal(child.signal,"SIGKILL",String(child.stderr));
  const after=await snapshot(x.ledgerDir);assert.equal(after["commit-0000000000000001.json"],old["commit-0000000000000001.json"]);assert.equal(after["commit-0000000000000002.json"],undefined);
  assert.equal(Object.keys(after).filter(x=>x.startsWith(".stage-")).length,1);
  assert.equal((await inspect({...x,anchor:x.first.anchorCandidate,minimumSequence:1})).record.sequence,1);
@@ -114,7 +118,9 @@ test("same directory and symlink archive are refused",async t=>{
  const x=await setup(t), a=x.first.anchorCandidate;
  await assert.rejects(inspect({...x,ledgerDir:x.archiveDir,anchor:a,minimumSequence:1}),{code:"LEDGER_NOT_SEPARATE"});
  const file=path.join(x.archiveDir,"archive-"+x.first.record.archiveSha256+".mnback");
- await F.rename(file,file+".hold");await F.symlink(file+".hold",file);
+ await F.rename(file,file+".hold");
+ if(process.platform==="win32") await F.symlink(x.ledgerDir,file,"junction");
+ else await F.symlink(file+".hold",file);
  await assert.rejects(inspect({...x,anchor:a,minimumSequence:1}),{code:"ELOOP"});
 });
 test("fresh process reacquires OS files using independently passed fingerprint",async t=>{

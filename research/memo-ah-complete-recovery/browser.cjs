@@ -5,20 +5,11 @@ const dir=process.env.PROOF_DIR;
 const file=process.env.SYNTHETIC_FIXTURE, record=process.env.TEST_RECEIPT;
 if(!dir||!file||!record) throw Error('Only use explicitly selected synthetic PROOF_DIR, SYNTHETIC_FIXTURE, TEST_RECEIPT');
 const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
-const compare=async (page, payload, restore)=>{
- return page.evaluate(async ({payload,restore})=>{
+const compare=async (page, payload)=>{
+ return page.evaluate(async payload=>{
   const S=await import('/backup-workspace/storage.js'), C=await import('/backup-workspace/archive.js');
   const raw=new Blob([new Uint8Array(payload)]), good=await C.decode(raw);
   const db=await S.openWorkspace();
-  const before=await S.currentWorkspace(db);
-  const first=performance.now();
-  if(restore){
-    if(before.id!==null || before.state.notes.length!==0)throw Error('NOT_EMPTY');
-    await S.requireFreshProfile();
-    const p=await S.preview(db,raw,good);
-    await S.checkpoint(db,p); await S.commit(db,p,true);
-  }
-  const wrote=performance.now();
   const v=await S.inspectAndConfirm(db);
   const roles=[...C.stores.filter(k=>k!=='attachments'),'drafts'];
   const order=(rows,key)=>[...rows].sort((a,b)=>a[key]<b[key]?-1:a[key]>b[key]?1:0);
@@ -39,8 +30,8 @@ const compare=async (page, payload, restore)=>{
   db.close();
   return {id:v.id,notes:v.state.notes.length,trashed:v.state.notes.filter(x=>x.deletedAt!=null).length,
     attachments:a.length,collections:v.state.collections.length,tags:v.state.tags.length,tombstones:tombstones.size,theme:v.state.theme,
-    restoreMs:Math.round(wrote-first), negative:'same-size tail change rejected, committed destination unchanged'};
- },{payload,restore});
+    negative:'same-size tail change rejected, committed destination unchanged'};
+ },payload);
 };
 (async()=>{
  await fs.mkdir(dir+'/stage',{recursive:true});
@@ -49,9 +40,12 @@ const compare=async (page, payload, restore)=>{
  const n=raw.readUInt32LE(8), m=JSON.parse(raw.subarray(76,76+n));
  let at=76+n;for(const f of m.inventory){assert.equal(digest(raw.subarray(at,at+=f.size)),f.sha256)}assert.equal(at,raw.length);
  const payload=[...raw];
- for(const [name,engine,executablePath] of [['chromium',chromium,process.env.ISOLATED_CHROMIUM],['wpe',webkit,process.env.ISOLATED_WPE]]){
+ const engines=[['chromium',chromium,process.env.ISOLATED_CHROMIUM],['wpe',webkit,process.env.ISOLATED_WPE]];
+ if(process.platform==='win32') engines.push(['edge',chromium,undefined]);
+ for(const [name,engine,executablePath] of engines){
   if(process.env.TEST_ENGINE&&process.env.TEST_ENGINE!==name)continue;
-  const options={headless:true,executablePath,args:name==='chromium'?['--no-sandbox']:[]};
+  const options={headless:true,executablePath,args:name==='chromium'?['--no-sandbox']:[],
+    ...(name==='edge'?{channel:'msedge',chromiumSandbox:true}:{})};
   const profile=await fs.mkdtemp(dir+'/profile-'+name+'-');
   const c=await engine.launchPersistentContext(profile,options);
   try{
@@ -77,10 +71,40 @@ const compare=async (page, payload, restore)=>{
    }
    if(process.env.UI_ONLY) continue;
    const pg=await c.newPage(); await pg.goto(target);
-   const before=await compare(pg,payload,true);console.log(JSON.stringify({engine:name,D:'RESTORE',...before,members:m.inventory.length}));
+   assert((await pg.evaluate(()=>indexedDB.databases())).length===0);
+   await pg.locator('#recovery-check-bundle').setInputFiles(file);
+   await pg.locator('#recovery-check-receipt').setInputFiles(record);
+   await pg.locator('#recovery-check-hash').fill(known);
+   await pg.locator('#recovery-check-minimum').fill('1');
+   const start=performance.now();
+   await pg.locator('#recovery-check-run').click();
+   await pg.locator('#prepare-recovery').click();
+   const checkpoint=pg.waitForEvent('download');
+   await pg.locator('#checkpoint').click();
+   await checkpoint;
+   await pg.locator('#confirm').click();
+   await pg.waitForFunction(()=>document.querySelector('#status').textContent.includes('復元完了'));
+   const restoreMs=Math.round(performance.now()-start);
+   const before=await compare(pg,payload);console.log(JSON.stringify({engine:name,D:'RESTORE',...before,restoreMs,members:m.inventory.length}));
+   assert.deepEqual([before.notes,before.attachments,before.trashed,before.collections,before.tags,before.tombstones],
+     [659,77,67,32,11,1]);
+   const exportStart=performance.now();
+   const downloaded=pg.waitForEvent('download');
+   await pg.locator('#export').click();
+   const exported=await fs.readFile(await (await downloaded).path());
+   const backupMs=Math.round(performance.now()-exportStart);
+   const exportedManifestBytes=exported.readUInt32LE(8);
+   const exportedManifest=JSON.parse(exported.subarray(76,76+exportedManifestBytes));
+   assert.deepEqual(exportedManifest.inventory,m.inventory);
+   await fs.writeFile(dir+'/stage/'+name+'-recovered.mnbackup',exported,{flag:'wx'});
+   console.log(JSON.stringify({engine:name,D:'BACKUP',backupMs,size:exported.length,sha256:digest(exported),
+     sourceGeneration:m.generation,restoredGeneration:exportedManifest.generation}));
+   const sibling=await c.newPage();await sibling.goto(target);
+   assert.equal((await compare(sibling,payload)).id,before.id);
+   await sibling.close();
    await c.close();
    const again=await engine.launchPersistentContext(profile,options);
-   try{const pg=await again.newPage();await pg.goto(target);const after=await compare(pg,payload,false);assert.equal(after.id,before.id);console.log(JSON.stringify({engine:name,D:'PROCESS_RESTART',...after}));}
+   try{const pg=await again.newPage();await pg.goto(target);const after=await compare(pg,payload);assert.equal(after.id,before.id);console.log(JSON.stringify({engine:name,D:'PROCESS_RESTART',...after}));}
    finally {await again.close()}
   }finally{await c.close().catch(()=>{})}
  }

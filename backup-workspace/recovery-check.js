@@ -59,17 +59,26 @@ export async function inspectRecoveryInputs({archive, receiptFile, parentFile, e
   if (decoded.kind !== "complete" || !same(record.bundle, expectedBundle))
     throw new Error("持ち出し範囲、目録、または完全削除履歴が一致しません。");
   return { state: "matches", sequence: record.sequence, generation: m.generation,
-    notes: m.counts.notes, attachments: m.counts.attachments, tombstones: m.counts["note-tombstones"] };
+    archiveSha256: record.archiveSha256, receiptSha256: expectedHash,
+    notes: m.counts.notes, attachments: m.counts.attachments, tombstones: m.counts["note-tombstones"],
+    decoded };
 }
 
-const scope = document.querySelector("#recovery-check");
-if (scope) {
+export function bindRecoveryCheck(scope, onChange, onResult) {
   const $ = (id) => scope.querySelector("#" + id);
   const out = $("recovery-check-result"), button = $("recovery-check-run");
+  const inputs = () => ({
+    archive: $("recovery-check-bundle").files[0],
+    receiptFile: $("recovery-check-receipt").files[0],
+    parentFile: $("recovery-check-parent").files[0],
+    expectedHash: $("recovery-check-hash").value.trim().toLowerCase(),
+    minimum: Number($("recovery-check-minimum").value)
+  });
   let revision = 0, busy = false;
   for (const field of scope.querySelectorAll("input")) {
     field.addEventListener("input", () => {
       revision += 1;
+      onChange();
       out.dataset.state = "idle";
       out.textContent = "入力が変わりました。まだ照合していません。";
     });
@@ -82,13 +91,7 @@ if (scope) {
     out.dataset.state = "checking";
     out.textContent = "別に保持した記録と、バックアップの中身を照合中…";
     try {
-      const r = await inspectRecoveryInputs({
-        archive: $("recovery-check-bundle").files[0],
-        receiptFile: $("recovery-check-receipt").files[0],
-        parentFile: $("recovery-check-parent").files[0],
-        expectedHash: $("recovery-check-hash").value.trim().toLowerCase(),
-        minimum: Number($("recovery-check-minimum").value)
-      });
+      const r = await inspectRecoveryInputs(inputs());
       if (checking !== revision) return;
       out.dataset.state = r.state;
       out.textContent = r.state === "matches"
@@ -102,6 +105,8 @@ if (scope) {
     } finally {
       busy = false;
       button.disabled = false;
+      onResult();
     }
   });
+  return { inputs, matches: () => out.dataset.state === "matches" };
 }

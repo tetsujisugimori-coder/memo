@@ -1,12 +1,15 @@
 "use strict";
-// Experimental POSIX filesystem adapter. No browser, live data, restoration or network APIs.
-const { open, link, unlink, realpath, stat } = require("node:fs/promises");
+// Isolated filesystem adapter. No browser, live data, restoration or network APIs.
+const { open, link, unlink, realpath, lstat } = require("node:fs/promises");
 const { constants: F } = require("node:fs");
 const { resolve, join, relative, isAbsolute } = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { createHash, randomUUID } = require("node:crypto");
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const MAX = 64*1024*1024, isHash = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+const windows = process.platform === "win32";
+const noFollow = windows ? 0 : F.O_NOFOLLOW;
+const readFlags = F.O_RDONLY | noFollow | (windows ? 0 : F.O_NONBLOCK);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const json = o => Buffer.from(JSON.stringify(o));
 const reject = id => { let e = Error(id); e.code = id; throw e; };
@@ -25,26 +28,37 @@ async function codecFrom(fixedCheckout) {
   return import(pathToFileURL(join(base,"backup-workspace/archive.js")).href);
 }
 async function roots(archive, ledger) {
-  if(process.platform === "win32" || F.O_NOFOLLOW === undefined) reject("FILESYSTEM_NOT_VALIDATED");
+  if(!windows && noFollow === undefined) reject("FILESYSTEM_NOT_VALIDATED");
+  if((await lstat(archive)).isSymbolicLink() || (await lstat(ledger)).isSymbolicLink()) reject("ELOOP");
   const ar=await realpath(archive), re=await realpath(ledger);
-  const inside=(a,b)=>{const d=relative(a,b);return d===""||(!isAbsolute(d)&&d!==".."&&!d.startsWith("../"))};
-  const a=await stat(ar), b=await stat(re);
+  const inside=(a,b)=>{const d=relative(a,b);return d===""||(!isAbsolute(d)&&d.split(/[\\/]/,1)[0]!=="..")};
+  const a=await lstat(ar,{bigint:true}), b=await lstat(re,{bigint:true});
   if(inside(ar,re)||inside(re,ar)||!a.isDirectory()||!b.isDirectory()||(a.dev===b.dev&&a.ino===b.ino)) reject("LEDGER_NOT_SEPARATE");
   return { ar,re,deviceSeparationObserved:a.dev!==b.dev };
 }
+const sameFile = (a,b) => a.dev === b.dev && a.ino === b.ino;
 async function bytesAt(path,max) {
-  const fd=await open(path,F.O_RDONLY|F.O_NOFOLLOW|F.O_NONBLOCK);
+  const before=await lstat(path,{bigint:true});
+  if(before.isSymbolicLink()) reject("ELOOP");
+  if(!before.isFile()) reject("FILE_CONTRACT");
+  const fd=await open(path,readFlags);
   try {
-    const s=await fd.stat();
-    if(!s.isFile()||s.size<1||s.size>max) reject("FILE_CONTRACT");
+    const s=await fd.stat({bigint:true});
+    if(!s.isFile()||!sameFile(before,s)||s.size<1n||s.size>BigInt(max)) reject("FILE_CONTRACT");
     // Prevent concurrent growth beyond the captured bound.
-    const out=Buffer.alloc(s.size); let at=0;
+    const out=Buffer.alloc(Number(s.size)); let at=0;
     while(at<out.length){const r=await fd.read(out,at,out.length-at,at);if(!r.bytesRead) reject("FILE_SHRANK");at+=r.bytesRead;}
-    if((await fd.stat()).size!==s.size) reject("FILE_CHANGED");
+    const after=await lstat(path,{bigint:true});
+    // Removing the staging hard link changes inode metadata while another
+    // writer can already read the final name. Content checks use mtime and bytes.
+    if(!after.isFile()||!sameFile(s,after)||after.size!==s.size||
+       after.mtimeNs!==s.mtimeNs) reject("FILE_CHANGED");
     return out;
   } finally{await fd.close();}
 }
 async function syncDirectory(dir) {
+  // Node's Windows file API cannot open a directory handle for fsync.
+  if(windows) return;
   const fp=await open(dir,F.O_RDONLY|F.O_DIRECTORY|F.O_NOFOLLOW);
   try{await fp.sync();}finally{await fp.close();}
 }
@@ -52,7 +66,7 @@ async function createOnly(dir,name,bytes,halfway) {
   const temp=join(dir,".stage-"+randomUUID()), dest=join(dir,name);
   let fd, linked=false;
   try{
-    fd=await open(temp,F.O_CREAT|F.O_EXCL|F.O_WRONLY|F.O_NOFOLLOW,0o600);
+    fd=await open(temp,F.O_CREAT|F.O_EXCL|F.O_WRONLY|noFollow,0o600);
     const mid=Math.ceil(bytes.length/2);
     await fd.writeFile(bytes.subarray(0,mid));
     await halfway?.();
@@ -138,7 +152,8 @@ async function commit({archiveDir,ledgerDir, anchor, sequence, initialize=false,
   const made={sequence,receiptSha256:sha(recordBytes)};
   // This is a fingerprint to be retained out of band (not a trust decision from directory listing).
   await inspect({archiveDir,ledgerDir,anchor:made,minimumSequence:sequence,codec});
-  return outcome("ROUNDTRIP_COMMIT",{ anchorCandidate:made, record,deviceSeparationObserved,cryptographicAuthenticityEstablished:false });
+  return outcome("ROUNDTRIP_COMMIT",{ anchorCandidate:made, record,deviceSeparationObserved,
+    directoryMetadataSynced:!windows,cryptographicAuthenticityEstablished:false });
 }
 async function salvage({bytes,mode,codec}){
   if(!Buffer.isBuffer(bytes)||bytes.length>MAX)return outcome("UNREADABLE_QUARANTINE");

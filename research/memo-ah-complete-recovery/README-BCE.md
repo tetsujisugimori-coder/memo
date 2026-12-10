@@ -22,4 +22,4 @@
 ```sh
 MEMO_SOURCE=/path/to/fixed-checkout node --test detached-commit.test.cjs
 ```
-テストで作成するのは合成作業ディレクトリだけ。通常データの読取り・書込みを行わない。Linux専用試作のためWindowsでは先行して動かさない。
+テストは一時ディレクトリに合成データを作成する。WindowsではNTFSの試験領域を使う。Windows経路は一時ファイルをflushしてからハードリンクで公開し、既存の名前は全バイトを再読して比較する。確定名のディレクトリメタデータのflushは確認できないため `directoryMetadataSynced: false` を返す。電源断時の耐久性、全種類の再解析ポイント、権限の異なる第三者とディレクトリを共有する運用、物理別媒体、真正性と最新性は別途検証する。

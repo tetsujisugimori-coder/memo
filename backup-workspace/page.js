@@ -1,4 +1,5 @@
-import { emptyState, encode, decode, coverageOf, sha } from "./archive.js";
+import { emptyState, decode, coverageOf, sha } from "./archive.js";
+import { bindRecoveryCheck } from "./recovery-check.js";
 import {
   readSource,
   isTransfer,
@@ -7,7 +8,8 @@ import {
   openWorkspace,
   currentWorkspace,
   inspectAndConfirm,
-  preview,
+  previewRescue,
+  previewVerifiedRecovery,
   checkpoint,
   commit,
   exportActive,
@@ -22,6 +24,13 @@ let db,
   busy = false;
 let rescueSource = null;
 let targetRequest = null;
+let completePlan = false;
+let rescuePackage = null;
+let rescueExport = null;
+const recovery = bindRecoveryCheck($("recovery-check"), () => {
+  if (completePlan) invalidatePlan();
+  buttons();
+}, buttons);
 async function workspace() {
   return db || (db = await openWorkspace());
 }
@@ -75,6 +84,8 @@ function fill(select, choices) {
 function buttons() {
   $("checkpoint").disabled = !plan || busy;
   $("confirm").disabled = !plan?.checkpoint || busy;
+  $("prepare-recovery").disabled = busy || !recovery.matches();
+  for (const field of $("recovery-check").querySelectorAll("input")) field.disabled = busy;
   $("export").disabled = !view?.id || busy;
   const row = rows[Number($("notes").value)];
   $("view").disabled = !row || busy;
@@ -83,7 +94,8 @@ function buttons() {
   $("download-checkpoint").disabled = !$("history").options.length || busy;
   $("rescue-source").disabled = !rescueSource || busy;
   $("prepare-rescue").disabled = !$("rescue-source").value || busy;
-  for (const id of ["file", "rescue-file", "capture", "inspect", "quiet",
+  $("export-rescue").disabled = !rescueExport || busy;
+  for (const id of ["rescue-file", "capture", "inspect", "quiet",
     "start-transfer", "source-request", "transfer-freeze", "issue-transfer", "transfer-file",
     "transfer-digest", "preview-transfer"])
     $(id).disabled = busy;
@@ -104,23 +116,14 @@ function action(id, event, fn) {
   });
 }
 const label = (kind) => (kind === "complete" ? "完全" : "部分");
-async function showPlan(file) {
-  plan = null;
-  $("preview").textContent = "検証中";
-  const checked = await decode(file);
-  if (isTransfer(checked.manifest))
-    throw new Error("移行ファイルは「移行先で照合して内容を確認」から開いてください");
-  displayPlan(await preview(await workspace(), file, checked));
-}
 function displayPlan(p) {
   plan = p;
   const s = p.state,
     old = p.base.state;
   $("preview").textContent = [
-    label(p.incoming.kind) +
-      "バックアップ　世代 " +
+    (isTransfer(p.incoming.manifest) ? "移行用ファイル　世代 " : label(p.incoming.kind) + "バックアップ　世代 ") +
       p.incoming.manifest.generation,
-    "復元先の退避前 → 確定予定",
+    "復元先の退避前 → 承認後の予定",
     ...Object.entries({
       メモ: "notes",
       コレクション: "collections",
@@ -170,7 +173,9 @@ action("capture", "click", async () => {
 });
 function invalidatePlan() {
   plan = null;
-  $("preview").textContent = "ファイルと移行元のSHA-256を照合してください。";
+  completePlan = false;
+  rescuePackage = null;
+  $("preview").textContent = "入力が変更されました。復元計画を作り直してください。";
   buttons();
 }
 $("transfer-file").addEventListener("change", invalidatePlan);
@@ -200,33 +205,39 @@ action("issue-transfer", "click", async () => {
 action("preview-transfer", "click", async () => {
   invalidatePlan();
   clearRescueSource();
-  $("file").value = $("rescue-file").value = "";
+  $("rescue-file").value = "";
   const p = await previewTransfer(await workspace(), $("transfer-file").files[0],
     targetRequest, $("transfer-digest").value.trim());
   displayPlan(p);
 });
-action("file", "change", async () => {
+action("prepare-recovery", "click", async () => {
+  invalidatePlan();
   clearRescueSource();
   $("rescue-file").value = "";
-  plan = null;
-  const file = $("file").files[0];
-  if (file) await showPlan(file);
+  if (!recovery.matches()) throw new Error("バックアップと確定記録を照合してください");
+  const p = await previewVerifiedRecovery(await workspace(), recovery.inputs());
+  completePlan = true;
+  displayPlan(p);
 });
 action("checkpoint", "click", async () => {
   const f = await checkpoint(db, plan);
   save(f, "memo-before-" + plan.checkpoint + ".mnbackup");
-  $("status").textContent = "退避物の読戻しとSHA-256照合が完了しました。";
+  $("status").textContent = "退避と隔離世代の読戻しが完了しました。内容を確認して承認してください。";
 });
 action("confirm", "click", async () => {
   const p = plan;
+  const inputs = completePlan ? recovery.inputs() : undefined;
   plan = null;
+  completePlan = false;
   if (isTransfer(p.incoming.manifest)) {
     await requireFreshProfile();
     targetRequest = null;
     $("target-request").textContent = "";
   }
-  const receipt = await commit(db, p, true);
+  const receipt = await commit(db, p, true, inputs);
   await inspect();
+  if (rescuePackage?.plan === p) rescueExport = rescuePackage.file;
+  rescuePackage = null;
   $("status").textContent = "復元完了・読戻し一致　" + receipt.id;
 });
 action("inspect", "click", inspect);
@@ -239,7 +250,11 @@ action("export", "click", async () =>
 action("view", "click", () => {
   $("body").textContent = rows[Number($("notes").value)].note.body;
 });
-$("notes").addEventListener("change", buttons);
+$("notes").addEventListener("change", () => {
+  rescueExport = null;
+  if (plan && plan === rescuePackage?.plan) invalidatePlan();
+  buttons();
+});
 action("asset", "click", () => {
   const r = view.state.attachments[Number($("assets").value)];
   save(r.blob, r.fileName);
@@ -251,10 +266,11 @@ action("download-checkpoint", "click", async () =>
   ),
 );
 action("rescue", "click", async () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const row = rows[Number($("notes").value)];
   if (!row?.draft) return;
-  await planRescue(row, view.state, view.coverage, {
+  await planRescue(row, view.state, {
     format: "isolated-draft",
     generation: view.id,
   });
@@ -262,18 +278,23 @@ action("rescue", "click", async () => {
 
 function clearRescueSource() {
   rescueSource = null;
+  rescueExport = null;
   $("rescue-source").replaceChildren();
   $("rescue-text").textContent = "";
 }
 
+function eligibleRescueRows(state, rows) {
+  const tombstones = new Set(state["note-tombstones"].map((row) => row.noteId));
+  return rows.filter(({ note }) => note.deletedAt == null && !tombstones.has(note.id));
+}
+
 action("rescue-file", "change", async () => {
   clearRescueSource();
-  $("file").value = "";
-  plan = null;
+  invalidatePlan();
   $("preview").textContent = "原稿を選んでください。";
   const file = $("rescue-file").files[0];
   if (!file) return;
-  let state, choices;
+  let state, choices, sourceGeneration;
   if (/\.zip$/i.test(file.name)) {
     const zip = globalThis.MemoNexusMarkdownBundleUtils;
     const api = globalThis.MemoNexusBackupBundleUtils;
@@ -296,8 +317,11 @@ action("rescue-file", "change", async () => {
       }
       return {note, missing:missingAttachmentPaths?.length > 0};
     });
+    state.notes = choices.map(({ note }) => note);
   } else {
-    ({state} = await decode(file));
+    const decoded = await decode(file);
+    state = decoded.state;
+    sourceGeneration = decoded.manifest.generation;
     choices = [
       ...state.notes.map(note => ({note})),
       ...state.drafts.map(note => ({note, draft:true})),
@@ -306,8 +330,11 @@ action("rescue-file", "change", async () => {
   }
   const origin = {
     format: /\.zip$/i.test(file.name) ? "portable-zip" : "mnbackup-v1",
+    generation: sourceGeneration ?? null,
     sha256: await sha(file),
+    deletionStatus: "unknown",
   };
+  choices = eligibleRescueRows(state, choices);
   rescueSource = {state, choices, origin};
   $("rescue-source").replaceChildren(new Option("原稿を選択", ""), ...choices.map((row, i) =>
     new Option((row.draft ? "原稿　" : "") + row.note.title, String(i))));
@@ -315,77 +342,47 @@ action("rescue-file", "change", async () => {
 });
 
 $("rescue-source").addEventListener("change", () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const value = $("rescue-source").value;
-  $("rescue-text").textContent = value ? rescueSource.choices[Number(value)].note.body : "";
+  const row = value ? rescueSource?.choices[Number(value)] : null;
+  if (row) {
+    const { state, origin } = rescueSource;
+    const owned = state.attachments.filter(({ memoId }) => memoId === row.note.id);
+    const refs = globalThis.MemoNexusAttachmentUtils.extractAttachmentReferenceIds(row.note.body);
+    const missing = row.missing || Array.from(refs).some((id) => !owned.some((file) => file.id === id));
+    $("rescue-text").textContent = [
+      row.note.body,
+      "",
+      "出典形式 " + origin.format,
+      "出典世代 " + (origin.generation ?? "不明"),
+      "出典SHA-256 " + origin.sha256,
+      "最終的な削除状態は不明です。選んだ原稿は別IDの隔離候補です。",
+      missing ? "回収できない添付があります。" : "この資料で確認できた添付 " + owned.length + " 件",
+      ...owned.map(({ fileName, size }) => fileName + "（" + size + " bytes）"),
+    ].join("\n");
+  } else {
+    $("rescue-text").textContent = "";
+  }
   $("preview").textContent = "選んだ原稿の救済内容を確認してください。";
   buttons();
 });
 
 action("prepare-rescue", "click", async () => {
-  plan = null;
+  invalidatePlan();
+  rescueExport = null;
   const value = $("rescue-source").value;
   if (!value || !rescueSource) return;
   const row = rescueSource.choices[Number(value)];
   if (row.missing) throw new Error("選んだ原稿の添付を確認できません。元のファイルを保持してください。");
-  await planRescue(row, rescueSource.state, {
-    stores:false, soleClient:false, draftsStable:false, settingsStable:false, externalSettled:false, ownerQuiescent:false
-  }, rescueSource.origin);
+  await planRescue(row, rescueSource.state, rescueSource.origin);
+});
+action("export-rescue", "click", () => {
+  if (rescueExport) save(rescueExport, "memo-isolated-rescue.mnbackup");
 });
 
-async function planRescue(row, sourceState, coverage, origin) {
-  const now = Date.now(),
-    state = emptyState(),
-    id = crypto.randomUUID(),
-    note = row.note;
-  const groups = new Map(sourceState.collections.map(group => [group.id, group]));
-  let collection = groups.get(note.collectionId);
-  if (!collection && note.collectionId && note.collectionId !== "system-unclassified")
-    throw new Error("原稿の所属先を確認できません");
-  // Older ZIPs can omit the system collection. Give that selection its own
-  // group rather than inventing metadata for the reserved system ID.
-  collection ??= groups.get("system-unclassified") || {
-    id: crypto.randomUUID(), name: "救済（所属なし）", parentId: null,
-  };
-  const seen = new Set();
-  for (let group = collection; group; group = groups.get(group.parentId)) {
-    if (seen.has(group.id) || (group.parentId && !groups.has(group.parentId))) throw new Error("所属先の階層を確認できません");
-    seen.add(group.id);
-    state.collections.push(group);
-  }
-  const tags = note.tags || [];
-  state.tags = sourceState.tags.filter(tag => tags.includes(tag.id));
-  const attachmentUtils = globalThis.MemoNexusAttachmentUtils,
-    replacements = [];
-  const owned = new Map(sourceState.attachments.filter(a => a.memoId === note.id).map(a => [a.id, a]));
-  const wanted = new Set(attachmentUtils.extractAttachmentReferenceIds(note.body));
-  if (!row.draft) for (const assetId of owned.keys()) wanted.add(assetId);
-  for (const priorId of wanted) {
-    const source = owned.get(priorId);
-    if (!source)
-      throw new Error("原稿の添付本体を確認できません。原稿を保持しました");
-    const newId = crypto.randomUUID();
-    replacements.push({ sourceId: priorId, id: newId });
-    state.attachments.push({ ...source, id: newId, memoId: id });
-  }
-  if (tags.some((tag) => !state.tags.some((row) => row.id === tag)))
-    throw new Error("原稿のタグ定義が不足しています");
-  state.notes = [
-    {
-      id,
-      title: note.title,
-      body: attachmentUtils.remapImportedAttachmentReferences(
-        note.body,
-        replacements,
-      ),
-      revision: 0,
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-      collectionId: collection.id,
-      tags,
-      rescueOrigin: { ...origin, noteId: note.id },
-    },
-  ];
-  await showPlan(await encode(state, coverage, id));
+async function planRescue(row, sourceState, origin) {
+  const result = await previewRescue(await workspace(), { row, sourceState, origin });
+  displayPlan(result.plan);
+  rescuePackage = result;
 }
