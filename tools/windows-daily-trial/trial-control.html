@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memo-Nexus Windows試験台</title>
+<style>
+:root { color-scheme: light dark; font: 100%/1.6 system-ui, sans-serif; }
+body { max-width: 58rem; padding: 1rem; margin: auto; }
+nav, .actions { display: flex; flex-wrap: wrap; gap: .7rem; }
+button, select, textarea { font: inherit; }
+button { min-height: 2.5rem; }
+code { overflow-wrap: anywhere; }
+table { text-align: left; border-collapse: collapse; width: 100%; }
+th, td { padding: .5rem; vertical-align: top; border-bottom: 1px solid #8a8a8a; }
+textarea { display: block; width: 100%; box-sizing: border-box; }
+</style>
+<h1>Memo-Nexus Windows試験台</h1>
+<p>合成データ専用。Edgeのフォルダー選択では、このキットの <code>trial-runtime/ntfs-test-folder</code> を選びます。</p>
+<dl><dt>固定版</dt><dd><code id="identity">照合中</code></dd></dl>
+<nav aria-label="試験画面">
+  <a href="./index.html" target="_blank" rel="noopener">メモ・保存状態を開く</a>
+  <a href="./backup-workspace/index.html" target="_blank" rel="noopener">合成データを隔離復元する</a>
+  <a href="./backup-workspace/trial-rescue.html" target="_blank" rel="noopener">読取り専用救済を開く</a>
+</nav>
+<h2>通常Edge・実NTFSの原票</h2>
+<table><thead><tr><th>観測点</th><th>直前に行う操作</th><th>採取</th></tr></thead><tbody id="stages"></tbody></table>
+<button type="button" id="compare">T0〜T5を比較</button>
+<p role="status" id="status">採取ファイルは trial-evidence に追加されます。</p>
+<h2>共通試験の所見</h2>
+<label>試験
+<select id="scenario">
+<option>複数タブの同一メモ</option><option>複数タブの別メモ</option><option>別タブの削除と原稿救済</option>
+<option>再接続と読戻し</option><option>異常終了後の原稿</option><option>旧版を別領域から救済</option>
+<option>外部媒体・故障対照</option><option>完全削除の復活防止</option>
+</select></label>
+<label>観測判定 <select id="outcome"><option>NOT_TESTED</option><option>PASS</option><option>PARTIAL</option><option>FAIL</option><option>BLOCKED</option><option>UNKNOWN</option></select></label>
+<label>時刻、実際の操作、表示・ファイルの観測、原票名
+<textarea id="observations" rows="4"></textarea></label>
+<div class="actions">
+<button type="button" id="record">所見を追加</button>
+<button type="button" id="export">所見・診断JSONを出力</button>
+</div>
+<p id="saved" aria-live="polite"></p>
+<script>
+"use strict";
+const at = id => document.getElementById(id);
+const stages = {
+  T0: "専用フォルダーの読書き許可後、合成メモと添付を明示保存し、Explorerで読戻す。",
+  T1: "試験アプリを終了する直前に採取する。",
+  T2: "試験Edgeを開き直し、接続ボタンを押す前に採取する。",
+  T3: "専用保存先に再接続し、権限確認直後に採取する。",
+  T4: "表示が安定してから60秒以上待機し、保存せず採取する。待機時間を記録する。",
+  T5: "指定の1メモを変更して明示保存し、Explorerで本文と既存添付を読戻して採取する。"
+};
+let fixed = null;
+const observations = [];
+async function observe(action) {
+  at("status").textContent = action + " を採取しています。";
+  try {
+    const response = await fetch("observations/" + action, { method: "POST", headers: {"X-Memo-Nexus-Trial": "observe"} });
+    const result = await response.json();
+    at("status").textContent = result.ok ? action + " を記録しました。" : result.message;
+  } catch (error) {
+    at("status").textContent = "原票の生成を確認できません。 " + error.message;
+  }
+}
+for (const [stage, detail] of Object.entries(stages)) {
+  const row = at("stages").insertRow();
+  row.insertCell().textContent = stage;
+  row.insertCell().textContent = detail;
+  const button = document.createElement("button");
+  button.textContent = stage + " を採取";
+  button.addEventListener("click", () => observe(stage));
+  row.insertCell().append(button);
+}
+at("compare").addEventListener("click", () => observe("compare"));
+at("record").addEventListener("click", () => {
+  const note = at("observations").value.trim();
+  if (!note) { at("saved").textContent = "観測内容を入力してください。"; return; }
+  observations.push({ case: at("scenario").value, status: at("outcome").value, note, recordedAt: new Date().toISOString() });
+  at("observations").value = "";
+  at("saved").textContent = observations.length + " 件。画面を閉じる前にJSONを出力してください。";
+});
+at("export").addEventListener("click", () => {
+  const data = { kind: "operator-report", fixed, capturedAt: new Date().toISOString(), browser: navigator.userAgent,
+    origin: location.origin, observedByOperator: observations, stageDefinitions: stages };
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+  link.download = "memo-nexus-bo-bz-observations.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+});
+fetch("kit-version.json", { cache: "no-store" }).then(response => {
+  if (!response.ok) throw Error();
+  return response.json();
+}).then(data => {
+  fixed = data;
+  at("identity").textContent = data.head + " / " + data.tree;
+}).catch(() => { at("identity").textContent = "固定版を確認できません。"; });
+</script>
+</html>

@@ -292,7 +292,7 @@ test("failed force flush can retry the same revision later", () => {
   assert.equal(harness.writes[0].draft.body, "retry same revision");
 });
 
-test("app wiring fixes noteId and flushes switch and lifecycle paths without direct input writes", () => {
+test("app wiring protects raw input synchronously and flushes normalized drafts on lifecycle changes", () => {
   const app = fs.readFileSync("app.js", "utf8");
   const html = fs.readFileSync("index.html", "utf8");
   const schedule = app.slice(app.indexOf("function scheduleSave"), app.indexOf("function renderTypingDerivedUi"));
@@ -305,16 +305,16 @@ test("app wiring fixes noteId and flushes switch and lifecycle paths without dir
   assert.match(app, /const DRAFT_MIRROR_DEBOUNCE_MS = 200;/);
   assert.match(app, /createDraftMirrorScheduler\([\s\S]*?getCurrentNoteId: \(\) => currentId[\s\S]*?onFlush: saveCurrentDraftMirror/);
   assert.match(schedule, /scheduleDraftMirror\(note\)/);
-  assert.doesNotMatch(schedule, /saveCurrentDraftMirror\(/);
+  assert.match(schedule, /saveCurrentDraftMirror\(note\.id, \{ normalize: false \}\)/);
   assert.match(openNote, /hasPendingDraftMirror[\s\S]*?draftChanged = applyCurrentEditorDraft\(currentNote\(\)\)/);
   assert.match(openNote, /if \(hasPendingDraftMirror\) flushDraftMirror\(previousId\);\s*else if \(draftChanged\) forceFlushDraftMirror\(previousId\)/);
   assert.match(mirror, /noteId !== currentId/);
   assert.match(mirror, /note\.id !== noteId/);
-  assert.match(mirror, /localStorage\.setItem\(DRAFT_STORAGE_KEY, JSON\.stringify\(draft\)\)/);
+  assert.match(mirror, /localStorage\.setItem\(tabDraftMirrorKey\(noteId\), JSON\.stringify\(draft\)\)/);
   assert.match(lifecycle, /pagehide[\s\S]*?applyCurrentEditorDraft\(currentNote\(\)\)[\s\S]*?forceFlushDraftMirror\(\)/);
   assert.match(lifecycle, /visibilitychange[\s\S]*?visibilityState === "hidden"[\s\S]*?applyCurrentEditorDraft\(currentNote\(\)\)[\s\S]*?forceFlushDraftMirror\(\)/);
   assert.ok(pagehide.indexOf("forceFlushDraftMirror()") < pagehide.indexOf("if (saveTimer)"));
   assert.ok(visibility.indexOf("forceFlushDraftMirror()") < visibility.indexOf("if (saveTimer)"));
   assert.match(app, /function handleDatabaseVersionChange\(\)[\s\S]*?applyCurrentEditorDraft\(currentNote\(\)\)[\s\S]*?forceFlushDraftMirror\(\)[\s\S]*?dbConnectionClosedForUpgrade = true/);
-  assert.ok(html.indexOf('draft-mirror-scheduler.js?v=0.5.0-2') < html.indexOf('app.js?v='));
+  assert.ok(html.indexOf('draft-mirror-scheduler.js?v=0.5.0-3') < html.indexOf('app.js?v='));
 });

@@ -642,7 +642,7 @@ test("最後に書いたハッシュと異なる外部変更を自動上書き�
 });
 
 test("管理対象Markdownはsync-stateのnote IDとfileNameで特定する", () => {
-  assert.match(html, /local-save-state\.js\?v=0\.5\.0-7/);
+  assert.match(html, /local-save-state\.js\?v=0\.5\.0-8/);
   assert.match(html, /local-save-queue\.js\?v=0\.5\.0-4/);
   assert.match(html, /attachment-utils\.js\?v=0\.5\.0-18/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-15/);
@@ -1292,7 +1292,7 @@ test("IndexedDB側の編集ではローカルを書かず、明示保存だけ�
   assert.equal(editedNote.localCreatedAt, originalNote.localCreatedAt);
 });
 
-test("外部編集の再スキャンは即時に確認が必要となり、元へ戻すと保存済みへ戻る", async () => {
+test("外部編集の競合が消えても再スキャンでは保存先全体を照合済みとしない", async () => {
   const selected = new MockDirectoryHandle("保存先");
   const layout = await localFs.ensureWorkspaceLayout(selected);
   const note = {
@@ -1325,7 +1325,7 @@ test("外部編集の再スキャンは即時に確認が必要となり、元�
   const resolvedCandidates = await scanMockWorkspace(selected, syncState, [note]);
   assert.deepEqual(resolvedCandidates, []);
   state = applyScanState(state, resolvedCandidates, 3);
-  assert.equal(state.status, "saved");
+  assert.equal(state.status, "connected-unverified");
   assert.equal(state.lastSuccessAt, syncState.savedAt);
   assert.equal(state.errorCode, "");
   assert.equal(state.requiresUserAction, false);
@@ -1426,7 +1426,7 @@ test("最後の復元候補を除外すると確認状態を解除するが自�
   candidates = await scanMockWorkspace(selected, syncState, []);
   assert.deepEqual(candidates, []);
   state = applyScanState(state, candidates, 3);
-  assert.equal(state.status, "saved");
+  assert.equal(state.status, "connected-unverified");
   assert.equal(state.lastSuccessAt, fixedSavedAt);
   assert.equal(state.requiresUserAction, false);
   assert.equal(shouldResumeLocalSaveAfterScan({ enabled: true, hasDirectory: true, state, candidates }), false);

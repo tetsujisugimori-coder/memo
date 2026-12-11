@@ -1,4 +1,5 @@
 import "../attachment-storage-preview.js";
+import "../draft-mirror-scheduler.js";
 import {
   stores,
   emptyState,
@@ -105,12 +106,20 @@ export async function readSource(ownerQuiescent, soleClient, transferRequest = n
     captureSource(ownerQuiescent, soleClient, lock, transferRequest),
   );
 }
+function readDraftSide(key) {
+  try {
+    return { ok: true, entries: globalThis.MemoNexusDraftMirror.readDraftMirrors(localStorage, key) };
+  } catch {
+    return { ok: false, entries: [] };
+  }
+}
+
 async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) {
   const trial = readTrialContext();
   const workingBank = trial ? trial.workingName((await trial.requireReference()).pointer) : sourceDB;
   const draftKey = trial?.draftKey(workingBank) ?? "memo-nexus-current-draft";
   const first = await soleClient(),
-    draft = readSide(draftKey),
+    draft = readDraftSide(draftKey),
     theme = readSide("memo-nexus-theme");
   const db = await openExisting(workingBank),
     state = emptyState();
@@ -192,12 +201,12 @@ async function captureSource(ownerQuiescent, soleClient, lock, transferRequest) 
   } finally {
     db.close();
   }
-  const endDraft = readSide(draftKey),
+  const endDraft = readDraftSide(draftKey),
     endTheme = readSide("memo-nexus-theme");
-  let draftOK = draft.ok && endDraft.ok && draft.value === endDraft.value;
-  if (draft.value !== null) {
+  let draftOK = draft.ok && endDraft.ok && JSON.stringify(draft.entries) === JSON.stringify(endDraft.entries);
+  for (const [, raw] of draft.entries) {
     try {
-      const row = safeData(JSON.parse(draft.value));
+      const row = safeData(JSON.parse(raw));
       if (
         !row?.id ||
         typeof row.body !== "string" ||

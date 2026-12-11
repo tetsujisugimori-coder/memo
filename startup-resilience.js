@@ -112,7 +112,7 @@
     seen.delete(value);
     return out;
   }
-  async function collectEmergencyBackup({ db, notes = [], collections = [], getDraft, perStoreMs = 10000 }) {
+  async function collectEmergencyBackup({ db, notes = [], collections = [], getDraft, getDraftMirrors, perStoreMs = 10000 }) {
     const result = {
       format: "memo-nexus-emergency-readonly",
       version: 1,
@@ -159,6 +159,7 @@
     }
     try {
       result.draftRaw = typeof getDraft === "function" ? getDraft() : null;
+      if (getDraftMirrors) result.draftMirrors = getDraftMirrors();
       result.statuses.draft = "collected";
     } catch {
       result.statuses.draft = "failed";
@@ -167,7 +168,7 @@
       && result.statuses.draft === "collected";
     return result;
   }
-  function openRecoveryScreen({ document: doc, guard, notes = [], collections = [], db, getDraft, journal, reason }) {
+  function openRecoveryScreen({ document: doc, guard, notes = [], collections = [], db, getDraft, getDraftMirrors, journal, reason }) {
     if (!guard || !doc) return false;
     let container = doc.getElementById("memoStartupRecovery");
     if (!container) {
@@ -230,7 +231,7 @@
       exportButton.disabled = true;
       status.textContent = "保存データを読み取り専用で収集中。取得できない項目は未取得として記録します。";
       try {
-        const backup = await collectEmergencyBackup({ db, notes: safeNotes, collections: safeCollections, getDraft });
+        const backup = await collectEmergencyBackup({ db, notes: safeNotes, collections: safeCollections, getDraft, getDraftMirrors });
         const url = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" }));
         const link = doc.createElement("a");
         link.href = url;
