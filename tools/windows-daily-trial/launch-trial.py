@@ -119,7 +119,9 @@ class TrialHandler(SimpleHTTPRequestHandler):
             self.json_reply(200, {"stopping": True})
             self.server.shutdown()
             return
-        if (self.headers.get("Origin") != ORIGIN or self.headers.get("X-Memo-Nexus-Trial") != "observe"
+        origin = self.headers.get("Origin")
+        same_origin = origin == ORIGIN or (origin is None and self.headers.get("Sec-Fetch-Site") == "same-origin")
+        if (not same_origin or self.headers.get("X-Memo-Nexus-Trial") != "observe"
                 or not self.path.startswith(PREFIX + "observations/")):
             self.send_error(403)
             return

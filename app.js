@@ -1526,7 +1526,13 @@ async function init() {
   renderAll();
   const returnedNote = pendingFontSelection?.memoId && notes.find((note) => note.id === pendingFontSelection.memoId);
   const restoredNote = notes.find((note) => note.id === (recoveredDraftId || restoredDraftId));
-  openNote(returnedNote?.id || restoredNote?.id || getTodayNote().id);
+  let lastViewedId;
+  try {
+    const viewKey = DRAFT_STORAGE_KEY + ":last-viewed";
+    lastViewedId = sessionStorage.getItem(viewKey) || localStorage.getItem(viewKey);
+  } catch { /* Optional view preference. */ }
+  const lastViewedNote = notes.find((note) => note.id === lastViewedId && !note.deletedAt);
+  openNote(returnedNote?.id || restoredNote?.id || lastViewedNote?.id || getTodayNote().id);
   // File System Access is optional. It must never gate readable IndexedDB data.
   startLocalFolderInitialization();
   if (restoredNote && !returnedNote) {
@@ -7930,6 +7936,11 @@ function openNote(id) {
     setRelatedDrawerOpen(false, { restoreFocus: false });
   }
   currentId = note.id;
+  try {
+    const viewKey = DRAFT_STORAGE_KEY + ":last-viewed";
+    sessionStorage.setItem(viewKey, note.id);
+    localStorage.setItem(viewKey, note.id);
+  } catch { /* Optional view preference. */ }
   // メモ切替では旧メモの予約を破棄したあと、同期描画が共有する派生索引を無効化します。
   invalidateTermRelationIndex();
   syncLegacyDirtyState(note.id);
