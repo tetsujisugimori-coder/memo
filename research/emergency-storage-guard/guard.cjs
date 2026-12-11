@@ -21,14 +21,17 @@ async function guardedCommit({ clientVersion, requiredVersion, expected, payload
   try { observed = await ledger.readFresh(); } catch { return { ok: false, reason: 'UNKNOWN_LEDGER' }; }
   if (!observed || observed.fresh !== true || !validHead(observed.head)) return { ok: false, reason: 'UNKNOWN_LEDGER' };
   if (!sameHead(expected, observed.head)) return { ok: false, reason: 'LEDGER_MISMATCH' };
-  const current = await data.read();
+  let current;
+  try { current = await data.read(); } catch { return { ok: false, reason: 'UNKNOWN_DATA', preserveDraft: true }; }
   if (!current || !sameHead(expected, current.head) || hash(current.payload) !== current.head.hash) {
     return { ok: false, reason: 'DATA_MISMATCH' };
   }
   const next = { generation: expected.generation + 1, parentCommitId: expected.commitId, commitId: randomUUID(), hash: hash(payload) };
   // This model demands CAS *inside* the data store. A read-then-write adapter is unsafe.
   // It intentionally does not publish a ledger update or claim a distributed transaction.
-  const result = await data.compareAndSet(expected, { head: next, payload });
+  let result;
+  try { result = await data.compareAndSet(expected, { head: next, payload }); }
+  catch { return { ok: false, reason: 'COMMIT_UNKNOWN', candidate: next, preserveDraft: true, recheckRequired: true }; }
   return result ? { ok: true, head: next, state: 'COMMITTED_LEDGER_NOT_UPDATED' } : { ok: false, reason: 'CONFLICT' };
 }
 
