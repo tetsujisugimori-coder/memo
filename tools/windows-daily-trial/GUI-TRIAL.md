@@ -1,6 +1,10 @@
 # Memo-Nexus 日常利用試験版
 
-Python 3.10 以降と Microsoft Edge を使います。ZIP 全体を新規のローカルフォルダーに展開して `START-MEMO-DAILY-TRIAL.cmd` を開きます。画面に「日常利用試験版（合成データ専用）」と表示されることを確認してください。起動URLは `http://127.0.0.1:48721/__memo_daily_trial__/` です。ここで使うプロファイルと保存先は、展開フォルダー内の `trial-runtime` にあります。
+Python 3.11 以降と Microsoft Edge を使います。ZIP 全体を新規のローカルフォルダーに展開して `START-MEMO-DAILY-TRIAL.cmd` を開きます。起動画面に「日常利用試験版（合成データ専用）」、起動用のウィンドウに「BC-BN synthetic trial」と固定HEAD・treeが表示されることを確認してください。起動URLは `http://127.0.0.1:48722/__memo_daily_trial__/`、Edgeプロファイルは `trial-runtime/edge-profile-bc-bn` です。保存先は同じ展開フォルダー内の `trial-runtime/ntfs-test-folder` を選びます。工程AQ〜BBのZIPは別フォルダーで開き、ブラウザーのプロファイルや保存フォルダーをコピーして使い回さないでください。
+
+起動が停止した場合は画面の「緊急救済」を開きます。通常画面が表示されない場合は、専用サーバーを起動中なら同じ専用Edgeで試験URLの `backup-workspace/trial-rescue.html` を開きます。サーバー停止中なら `START-MEMO-DAILY-TRIAL.cmd --rescue` で配信と救済画面だけを開けます。
+
+救済JSONを専用保存先の外へダウンロードしたら、展開フォルダーで `py -3 trial-inventory.py verify-rescue "救済JSONへのパス"` を実行できます。結果は `trial-evidence` に新規作成されます。照合する範囲はJSONの読込みと、収録済み添付のバイト数・SHA-256です。原本側の完全性と最新性は画面の未取得表示と保存先で別に確認してください。
 
 ## 隔離復旧と試験DBへの反映
 

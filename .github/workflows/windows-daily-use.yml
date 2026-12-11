@@ -2,7 +2,7 @@ name: Windows daily use candidate
 
 on:
   pull_request:
-    branches: [integrate/complete-recovery-i-t-20261209, integrate/windows-daily-use-u-af-20261210]
+    branches: [integrate/complete-recovery-i-t-20261209, integrate/windows-daily-use-u-af-20261210, integrate/windows-daily-use-aq-bb-20261211]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   node:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -44,7 +44,7 @@ jobs:
           retention-days: 14
 
   browsers:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -81,6 +81,8 @@ jobs:
       - name: Daily use and cutover
         if: ${{ !cancelled() }}
         shell: bash
+        env:
+          MEMO_DAILY_FAULT_MATRIX: ${{ github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211' && matrix.browser == 'chromium' && '1' || '0' }}
         run: MEMO_DAILY_EVIDENCE="$PWD/evidence" node daily-use.e2e.cjs "$BROWSER" | tee evidence/daily-use.log
       - name: Offline updates
         if: ${{ !cancelled() }}
