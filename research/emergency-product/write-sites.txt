@@ -1,0 +1,33 @@
+1548:    localStorage.setItem(key, "1");
+1611:    localStorage.setItem(THEME_STORAGE_KEY, nextTheme);
+1637:    localStorage.setItem(IMAGE_BLOCK_SIZE_STORAGE_KEY, imageBlockSize);
+1666:    localStorage.setItem(COLLECTION_SORT_STORAGE_KEY, collectionSortOrder);
+1698:    localStorage.setItem(LAYOUT_RESIZE_STORAGE_KEY, JSON.stringify(layoutResizeWidths));
+1947:    if (storedSetting === "daily") localStorage.setItem(LOGO_ANIMATION_STORAGE_KEY, savedSetting);
+2023:    localStorage.setItem(LOGO_ANIMATION_STORAGE_KEY, nextSetting);
+2078:    localStorage.setItem(EDITOR_CARET_ANIMATION_STORAGE_KEY, JSON.stringify(editorCaretAnimationSettings));
+2457:    indexedDB,
+2662:    const transaction = db.transaction([STORE_NAME, TOMBSTONE_STORE_NAME, ...(receivedReceipt ? [LOCAL_CONFIG_STORE_NAME, COLLECTION_STORE_NAME] : [])], "readwrite");
+2703:    const transaction = db.transaction([STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+2772:    const transaction = db.transaction([STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+2840:    const transaction = db.transaction(ATTACHMENT_STORE_NAME, "readwrite");
+2855:    const transaction = db.transaction(ATTACHMENT_STORE_NAME, "readwrite");
+2881:    const transaction = db.transaction(COLLECTION_STORE_NAME, "readwrite");
+2894:    const transaction = db.transaction(COLLECTION_STORE_NAME, "readwrite");
+3847:    const transaction = db.transaction([LOCAL_CONFIG_STORE_NAME, ...stores], "readwrite");
+4310:    const transaction = db.transaction(stores, "readwrite");
+4407:    const transaction = db.transaction(STORE_NAME, "readwrite");
+4443:    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+4995:    const transaction = db.transaction([STORE_NAME, COLLECTION_STORE_NAME, ATTACHMENT_STORE_NAME, TAG_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+5734:        const tx = db.transaction(LOCAL_CONFIG_STORE_NAME, "readwrite"); tx.objectStore(LOCAL_CONFIG_STORE_NAME).add(receipt);
+5818:    localStorage.setItem(WEB_CLIPPER_RECEIPT_STORAGE_KEY, JSON.stringify(receipt));
+6317:        const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+6871:    const transaction = db.transaction(TAG_STORE_NAME, "readwrite");
+8223:    localStorage.setItem(POPOUT_WINDOW_STORAGE_KEY, JSON.stringify({
+14921:    localStorage.setItem(AI_SETTINGS_STORAGE_KEY, JSON.stringify(aiSettings));
+16501:  localStorage.setItem(FONT_SETTINGS_STORAGE_KEY, JSON.stringify(globalFontSettings));
+17080:    const transaction = db.transaction(COLLECTION_STORE_NAME, "readwrite");
+17163:      const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+17201:    const transaction = db.transaction([STORE_NAME, COLLECTION_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
+18877:window.addEventListener("pagehide", () => {
+18891:document.addEventListener("visibilitychange", () => {
