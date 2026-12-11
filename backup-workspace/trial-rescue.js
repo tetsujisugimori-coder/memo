@@ -1,4 +1,5 @@
 import "../attachment-storage-preview.js";
+import "../draft-mirror-scheduler.js";
 import { decode, draftAssetsAvailable, limit, safeData, sha, stores, validate } from "./archive.js";
 
 export const rescueStores = [...stores, "drafts"];
@@ -60,6 +61,14 @@ function readSide(key) {
     return { ok: true, value: localStorage.getItem(key) };
   } catch {
     return { ok: false, value: null };
+  }
+}
+
+function readDraftMirrors(key) {
+  try {
+    return { ok: true, entries: globalThis.MemoNexusDraftMirror.readDraftMirrors(localStorage, key) };
+  } catch {
+    return { ok: false, entries: [] };
   }
 }
 
@@ -202,7 +211,7 @@ export async function inspectBank(name) {
     const entry = (await indexedDB.databases()).find((item) => item.name === name);
     if (!entry) throw new Error("選択したDBが見つかりません。");
     const before = await inventory();
-    const draftBefore = readSide(trial.draftKey(name));
+    const draftBefore = readDraftMirrors(trial.draftKey(name));
     const state = Object.fromEntries(rescueStores.map((value) => [value, []]));
     const issues = [];
     if (!locked) issues.push("試験版の他のタブを閉じた状態を確認できません。");
@@ -234,13 +243,13 @@ export async function inspectBank(name) {
     };
     if (Array.isArray(retained?.drafts)) retained.drafts.forEach(addDraft);
     else if (name !== trial.initialName || retained !== undefined) issues.push("DB内の退避原稿を確認できません。");
-    if (draftBefore.value !== null) {
-      try { addDraft(JSON.parse(draftBefore.value)); }
+    for (const [, value] of draftBefore.entries) {
+      try { addDraft(JSON.parse(value)); }
       catch { issues.push("未保存原稿の形式を確認できません。"); }
     }
-    const draftAfter = readSide(trial.draftKey(name));
+    const draftAfter = readDraftMirrors(trial.draftKey(name));
     if (!draftBefore.ok || !draftAfter.ok) issues.push("ブラウザーの未保存原稿の領域を読み取れません。");
-    else if (draftBefore.value !== draftAfter.value)
+    else if (JSON.stringify(draftBefore.entries) !== JSON.stringify(draftAfter.entries))
       issues.push("照合中に未保存原稿が更新されました。");
     try {
       validate({ ...state, theme });

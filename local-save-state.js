@@ -90,7 +90,7 @@
     }
 
     if (current?.status !== "conflict") return null;
-    const status = current.pendingChanges || !current.lastSuccessAt ? "pending" : "saved";
+    const status = current.pendingChanges || !current.lastSuccessAt ? "pending" : "connected-unverified";
     return {
       status,
       patch: {

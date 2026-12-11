@@ -59,7 +59,7 @@ test("下部保存チップは実際のブラウザ状態と未設定ローカ�
 test("ブラウザ保存状態の遷移とローカル未設定状態を実際の状態モデルで表示する", () => {
   const browserSaveStatusModel = extractFunction(app, "browserSaveStatusModel");
   const localSaveStatusModel = extractFunction(app, "localSaveStatusModel");
-  const modelFor = new Function("saveStatusState", "saveStatusTime", "saveStatusNotice", `${browserSaveStatusModel}\nreturn browserSaveStatusModel();`);
+  const modelFor = new Function("saveStatusState", "saveStatusTime", "saveStatusNotice", "failedDraftMirrors = new Set()", `${browserSaveStatusModel}\nreturn browserSaveStatusModel();`);
   assert.deepEqual(modelFor("saving", null, ""), { state: "saving", label: "保存中", savedAt: null, notice: "" });
   assert.deepEqual(modelFor("saved", "2026-08-14T12:34:56.000Z", ""), { state: "saved", label: "保存済み", savedAt: "2026-08-14T12:34:56.000Z", notice: "" });
   assert.deepEqual(modelFor("error", null, "保存できません"), { state: "error", label: "保存失敗", savedAt: null, notice: "保存できません" });

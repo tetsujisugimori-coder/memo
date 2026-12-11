@@ -275,6 +275,7 @@ function createHarness({
     storedNotesById.set(saved.id, saved);
     return structuredClone(saved);
   };
+  const defaultOutput = new Map();
   const defaultLocalFsDriver = {
     name: "mock-local-folder",
     async queryPermission() { return "granted"; },
@@ -282,8 +283,9 @@ function createHarness({
     async ensureWorkspaceLayout(root) { return { root }; },
     async readJson(_root, _path, fallback) { return structuredClone(fallback); },
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
-    async writeFile() {},
-    async writeJson() {},
+    async readFile(_root, name) { return new Blob([defaultOutput.get(name)]); },
+    async writeFile(_root, name, content) { defaultOutput.set(name, content); },
+    async writeJson(root, name, value) { await this.writeFile(root, name, `${JSON.stringify(value, null, 2)}\n`); },
     async claimWriteIntent() { return true; },
     async completeWriteIntent() { return true; },
     async putConfig() {},
@@ -468,6 +470,7 @@ function createHarness({
     const syncLegacyDirtyStateOriginal = noop;
     const renderMemoSyncNotice = noop;
     const removeDraftMirrorForNote = (noteId) => { draftMirrorScheduler.cancelNote(noteId); };
+    const clearSavedTabDraft = () => {};
     const renderNoteFlagButton = noop;
     const renderNoteTags = (note) => { tagRenderIds.push(note?.id || null); };
     const setNoteTagStatus = noop;
@@ -594,10 +597,11 @@ function createHarness({
       localSaveState = transitionLocalSaveState(localSaveState, status, patch);
       localSaveStatusHistory.push(status);
     }
-    function saveCurrentDraftMirror(noteId = currentId) {
+    function saveCurrentDraftMirror(noteId = currentId, { normalize = true } = {}) {
       if (!noteId || noteId !== currentId) return false;
       const note = currentNote();
       if (!note || note.id !== noteId) return false;
+      if (!normalize) return true; // Synchronous raw checkpoint; this harness observes normalized scheduler writes.
       normalizeEditorFigureIdsBeforeSave(noteId);
       draftMirrorWrites.push({
         id: note.id,

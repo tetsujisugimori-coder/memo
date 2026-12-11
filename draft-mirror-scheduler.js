@@ -105,5 +105,10 @@
     };
   }
 
-  return { createDraftMirrorScheduler };
+  function readDraftMirrors(storage, key) {
+    const scoped = Object.keys(storage).filter((name) => name.startsWith(key + ":tab:")).sort();
+    return [key, ...scoped].map((name) => [name, storage.getItem(name)]).filter(([, raw]) => raw !== null);
+  }
+
+  return { createDraftMirrorScheduler, readDraftMirrors };
 });

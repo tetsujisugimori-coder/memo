@@ -147,9 +147,8 @@
     });
   }
 
-  // Tombstones forbid notes-store writes, but must not destroy an unsaved manuscript.
-  // This independent transaction resolves only at its durable completion boundary.
-  function preserveDeletedDraft({ database, note, base, requestId, ownerId }) {
+  // Recovered manuscripts go to the recovery store without changing the notes store.
+  function preserveRecoveredDraft({ database, note, base, requestId, ownerId }) {
     const records = conflictRecords(note, base, null, requestId, ownerId);
     return new Promise((resolve, reject) => {
       let transaction, failure;
@@ -192,7 +191,8 @@
     });
   }
 
-  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery, writeNote, preserveDeletedDraft, readDrafts, readRecovery };
+  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery, writeNote,
+    preserveDeletedDraft: preserveRecoveredDraft, preserveRecoveredDraft, readDrafts, readRecovery };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (globalScope) globalScope.MemoNexusNoteConflictStore = api;
 })(typeof window !== "undefined" ? window : globalThis);

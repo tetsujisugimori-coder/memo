@@ -370,9 +370,11 @@ test("startup keeps the save state, settings and exclusions from one target gene
   assert.equal((await readConfig(startup)).epoch, "after-peer-switch");
   assert.deepEqual(await startup.evaluate(() => ({
     epoch: localSaveTargetBinding.epoch, directory: localDirectoryHandle.name,
-    status: localSaveState.status, pending: [...localPendingExclusions]
+    status: localSaveState.status, lastSuccessAt: localSaveState.lastSuccessAt, pending: [...localPendingExclusions]
   })), {
-    epoch: "before-peer-switch", directory: "legacy", status: "saved", pending: ["notes/legacy.md"]
+    // The transaction preserves the historical receipt, but startup has only checked permission.
+    epoch: "before-peer-switch", directory: "legacy", status: "connected-unverified",
+    lastSuccessAt: 1700000000000, pending: ["notes/legacy.md"]
   });
 });
 
@@ -600,4 +602,89 @@ test("a partial output failure keeps the write intent and blocks retries after r
   assert.equal(await page.evaluate(() => saveLocalWorkspaceNow("manual")), false);
   assert.equal((await readConfig(page)).intent, interrupted.intent);
   assert.deepEqual(await externalSnapshot(page), before);
+});
+
+test("completed writes stay saving during readback and a byte mismatch preserves the write intent", async t => {
+  const { page } = await fixture(t, "none");
+  await waitStatus(page, "pending");
+  await openSettings(page);
+  await page.evaluate(() => {
+    const writeJson = localFs.writeJson;
+    localFs.writeJson = async (root, name, value, guard) => {
+      await writeJson(root, name, value, guard);
+      if (name !== "sync-state.json") return;
+      await new Promise(resolve => { fixture.releaseReadback = resolve; });
+      await localFs.writeFile(root, "manifest.json", "external change after successful write");
+    };
+  });
+  await page.locator("#saveLocalNowBtn").click();
+  await page.waitForFunction(() => fixture.releaseReadback);
+  await waitStatus(page, "saving");
+  await page.evaluate(() => fixture.releaseReadback());
+  await waitStatus(page, "save-unknown");
+  assert.ok((await readConfig(page)).intent);
+  assert.equal(await page.evaluate(() => localSaveState.lastSuccessAt), seededState.lastSuccessAt);
+});
+
+test("two uncommitted same-note drafts survive a reload and stay out of the saved note", async t => {
+  const { page, context } = await fixture(t, "none");
+  const peer = await context.newPage();
+  await addFaultControl(peer, "none");
+  await boot(peer);
+  const noteId = "issue460-fixture";
+  const bodies = ["合成原稿 A", "合成原稿 B"];
+  for (const [tab, body] of [[page, bodies[0]], [peer, bodies[1]]]) {
+    await tab.evaluate(({ noteId, body }) => {
+      openNote(noteId);
+      editor.value = body;
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+      clearScheduledNoteSave(noteId);
+    }, { noteId, body });
+  }
+  const mirrors = await page.evaluate(() => MemoNexusDraftMirror.readDraftMirrors(localStorage, DRAFT_STORAGE_KEY)
+    .map(([, raw]) => JSON.parse(raw).body));
+  assert.deepEqual(mirrors.sort(), bodies);
+  await page.reload();
+  await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+  const recovered = await page.evaluate(async id => ({
+    bodies: (await noteConflictStore.readDrafts(db, id)).map(row => row.body).sort(),
+    stored: (await getStoredNoteSnapshots([id])).get(id).body,
+  }), noteId);
+  assert.deepEqual(recovered.bodies, bodies);
+  assert.ok(!bodies.includes(recovered.stored));
+});
+
+test("a failed draft checkpoint stays visible until the note commits", async t => {
+  const { page } = await fixture(t, "none");
+  await assertReadable(page);
+  await page.evaluate(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith(DRAFT_STORAGE_KEY + ":tab:")) throw new DOMException("Synthetic quota", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    };
+    editor.value = "合成・退避失敗";
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+    clearScheduledNoteSave(currentId);
+  });
+  await page.waitForFunction(() => browserSaveStatusModel().state === "preservation-error");
+  assert.match(await page.locator("#browserSaveStatusBtn").textContent(), /一時退避に失敗/);
+  await page.evaluate(() => saveCurrentNote());
+  await page.waitForFunction(() => browserSaveStatusModel().state === "saved");
+});
+
+test("an external delete start freezes input even if completion is delayed", async t => {
+  const { page, context } = await fixture(t, "none");
+  await assertReadable(page);
+  const peer = await context.newPage();
+  await addFaultControl(peer, "none");
+  await boot(peer);
+  const noteId = "issue460-fixture";
+  const notify = async type => peer.evaluate(({ type, noteId }) => memoSyncChannel.postMessage({
+    type: `memo-permanent-delete-${type}`, memoIds: [noteId], deletionId: "synthetic-observation", deletedAt: Date.now()
+  }), { type, noteId });
+  await notify("started");
+  await page.waitForFunction(id => noteSaveFoundation.isTerminal(id) && editor.readOnly && titleInput.readOnly, noteId);
+  await notify("aborted");
+  await page.waitForFunction(id => !noteSaveFoundation.isTerminal(id) && !editor.readOnly && !titleInput.readOnly, noteId);
 });

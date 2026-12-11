@@ -66,8 +66,8 @@ async function snapshot(bank, { absentAllowed = false, side = false } = {}) {
     }
   } else if (!absentAllowed) throw new Error("試験DBが見つかりません。");
   if (side) {
-    const raw = localStorage.getItem(context().draftKey(bank));
-    if (raw !== null) {
+    const mirrors = globalThis.MemoNexusDraftMirror.readDraftMirrors(localStorage, context().draftKey(bank));
+    for (const [, raw] of mirrors) {
       const draft = JSON.parse(raw);
       if (!state.drafts.some((entry) => same(entry, draft))) state.drafts.push(draft);
     }

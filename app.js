@@ -18,9 +18,13 @@ const APP_BUILD = "2026-08-19";
 const UNCLASSIFIED_COLLECTION_ID = "system-unclassified";
 const MAX_COLLECTION_DEPTH = 5;
 let DRAFT_STORAGE_KEY = "memo-nexus-current-draft";
-// 派生UIは入力停止後にまとめ、200ms draft mirrorと280ms通常保存より先に最新表示へ揃えます。
+const draftMirrorOwner = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  (byte) => byte.toString(16).padStart(2, "0")).join("");
+let draftMirrorSequence = 0;
+const failedDraftMirrors = new Set();
+// 退避は即時に行い、派生UIとIndexedDBへの保存は入力が落ち着いてから行います。
 const TYPING_DERIVED_UI_DEBOUNCE_MS = 180;
-// 連続入力をまとめつつ、既存280ms通常保存より先に復元用コピーを残します。
+// 入力直後の原稿を、通常保存前にも正規化して退避します。
 const DRAFT_MIRROR_DEBOUNCE_MS = 200;
 const POPOUT_WINDOW_STORAGE_KEY = "memo-nexus-popout-window";
 const POPOUT_SYNC_CHANNEL = "memo-nexus-sync";
@@ -1437,6 +1441,7 @@ function showStartupFailure(error) {
       document, guard: appStartupGuard, notes: startupRecoverySnapshot.notes,
       collections: startupRecoverySnapshot.collections, db,
       getDraft: () => localStorage.getItem(DRAFT_STORAGE_KEY),
+      getDraftMirrors: () => MemoNexusDraftMirror.readDraftMirrors(localStorage, DRAFT_STORAGE_KEY),
       journal: startupJournal, reason: error?.stage || error?.code || error?.name || "UNKNOWN"
     });
     return;
@@ -1510,6 +1515,7 @@ async function init() {
   console.log("IndexedDB notes count:", notes.length);
   warnIfStorageRisky(localStorageAvailable, notes.length);
   const restoredDraftId = await startupStage("restoreCurrentDraftMirror", restoreCurrentDraftMirror, startupResilience.LIMITS.write);
+  const recoveredDraftId = await startupStage("recoverTabDraftMirrors", recoverTabDraftMirrors, startupResilience.LIMITS.write);
   if (restoredDraftId) {
     notes = await startupStage("getAllNotesAfterDraft", () => getAllNotes());
   }
@@ -1519,12 +1525,18 @@ async function init() {
   validatePendingFontSelectionMemo();
   renderAll();
   const returnedNote = pendingFontSelection?.memoId && notes.find((note) => note.id === pendingFontSelection.memoId);
-  const restoredNote = restoredDraftId && notes.find((note) => note.id === restoredDraftId);
-  openNote(returnedNote?.id || restoredNote?.id || getTodayNote().id);
+  const restoredNote = notes.find((note) => note.id === (recoveredDraftId || restoredDraftId));
+  let lastViewedId;
+  try {
+    const viewKey = DRAFT_STORAGE_KEY + ":last-viewed";
+    lastViewedId = sessionStorage.getItem(viewKey) || localStorage.getItem(viewKey);
+  } catch { /* Optional view preference. */ }
+  const lastViewedNote = notes.find((note) => note.id === lastViewedId && !note.deletedAt);
+  openNote(returnedNote?.id || restoredNote?.id || lastViewedNote?.id || getTodayNote().id);
   // File System Access is optional. It must never gate readable IndexedDB data.
   startLocalFolderInitialization();
   if (restoredNote && !returnedNote) {
-    setSaveStatusNotice("前回の編集中メモを復元しました");
+    setSaveStatusNotice(recoveredDraftId ? "未保存原稿を保護しました。競合の回復画面で確認できます。" : "前回の編集中メモを復元しました");
   }
   if (pendingFontSelection || fontSelectionMessage) {
     await openSettingsDialog();
@@ -2711,8 +2723,8 @@ async function renderNoteConflictUi() {
   }
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
   const state = noteConflictStates.get(noteId);
-  editor.readOnly = Boolean(state);
-  titleInput.readOnly = Boolean(state);
+  editor.readOnly = Boolean(state) || noteSaveFoundation.isTerminal(noteId);
+  titleInput.readOnly = editor.readOnly;
   if (state) {
     featurePalette?.close({ restoreFocus: false });
     if (isMobileWritingMode()) setMobileWritingMode(false);
@@ -3346,6 +3358,32 @@ async function preflightLocalOutput({ root, storedSync, nextSync, backupFiles, m
   return { metadataHashes, unchanged };
 }
 
+async function verifyLocalSavedOutput(root, files, assertCurrent) {
+  for (const { name, content } of files) {
+    assertCurrent();
+    const expected = await localOutputHash(content);
+    const actual = await startupResilience.withDeadline(async () =>
+      localOutputHash(await localFs.readFile(root, name)), 30000, "localSaveReadback");
+    if (actual !== expected) throw new Error(`保存後の読戻しが一致しません: ${name}`);
+  }
+  assertCurrent();
+}
+
+async function verifyPackagedTrialFolder(handle) {
+  if (!globalThis.MemoNexusDailyTrial?.enabled || location.port !== "48723") return;
+  const message = "試験キットの trial-runtime/ntfs-test-folder を選び、試験サーバーを起動してください。";
+  try {
+    if (handle?.name !== "ntfs-test-folder") throw new Error();
+    const response = await fetch("/__memo_daily_trial__/kit-folder.json", { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const { token } = await response.json();
+    const file = await (await handle.getFileHandle("MEMO-NEXUS-BO-BZ-TRIAL.txt")).getFile();
+    if (!/^[0-9a-f]{64}$/.test(token) || file.size !== 64 || await file.text() !== token) throw new Error();
+  } catch {
+    throw Object.assign(new Error(message), { code: "trial-folder-mismatch" });
+  }
+}
+
 function buildLocalSaveLiveNoteIndex(onVisit = null) {
   // Values are live references for this metadata batch, not local-file snapshots.
   const liveNotesById = new Map();
@@ -3475,6 +3513,14 @@ async function performLocalWorkspaceSave(reason = "change", request = createLoca
       pendingChanges: true, errorCode: "permission", errorMessage: "保存先への読み書き権限を再接続してください。" });
     throw new Error("ローカル保存には再接続が必要です");
   }
+
+  await startupResilience.withDeadline(() => verifyPackagedTrialFolder(request.directoryHandle),
+    startupResilience.LIMITS.permission, "trialExternalFolder").catch((error) => {
+    if (localSaveRequestIsCurrent(request)) {
+      setLocalSaveState("error", { pendingChanges: true, errorCode: "trial-folder-mismatch", errorMessage: error.message });
+    }
+    throw error;
+  });
 
   if (!localSaveRequestIsCurrent(request)) return false;
   const owner = crypto.randomUUID();
@@ -3652,6 +3698,10 @@ async function performLocalWorkspaceSave(reason = "change", request = createLoca
     }
     if (!localSaveRequestIsCurrent(request)) return false;
     await localFs.writeJson(layout.root, "sync-state.json", nextSync, assertCurrent);
+    await verifyLocalSavedOutput(layout.root, [
+      ...backupFiles,
+      { name: "sync-state.json", content: `${JSON.stringify(nextSync, null, 2)}\n` }
+    ], assertCurrent);
 
     if (!localSaveRequestIsCurrent(request)) {
       console.log("Stale local workspace save completed", { reason, localSaveTargetGeneration: request.localSaveTargetGeneration });
@@ -3733,6 +3783,8 @@ async function runLocalGeneration(save) {
     unknown: "この端末の保存意図・フォルダー参照と照合できません。"
   };
   try {
+    if (globalThis.MemoNexusDailyTrial?.enabled && location.port === "48723")
+      throw new Error("試験キットではフォルダー選択を専用保存先に制限しています。隔離復旧画面を使ってください。");
     if (!db || dbConnectionClosedForUpgrade || startupRecoveryActive || !navigator.locks?.request ||
         typeof window.showDirectoryPicker !== "function") throw new Error("この環境では世代保存の開始・照合ができません。");
     if (save && !window.confirm("保存済みメモの移植用データを、新規の空フォルダーへ保存します。この操作は現在登録されている旧保存先への新版の新規書込みを停止します。旧保存先とその配下を避け、他の端末・同期アプリが書き込まない専用フォルダーを選んでください。未保存原稿や削除履歴は移植用データの対象外です。")) return;
@@ -3800,6 +3852,9 @@ async function selectLocalSaveFolder(reconnectLegacy = false) {
         throw Object.assign(new Error(), { name: "NotAllowedError" });
       }
     }
+    if (!current()) return false;
+    await startupResilience.withDeadline(() => verifyPackagedTrialFolder(handle),
+      startupResilience.LIMITS.permission, "trialExternalFolder");
     if (!current()) return false;
     stage = "localTargetRegistration";
     const { binding, pending, state } = await startupResilience.withDeadline(
@@ -3899,6 +3954,7 @@ async function reconnectLocalSaveFolder() {
       // Confirm the actual granted handle can still enumerate its directory.
       // Never create a directory or record a path, entry name or body here.
       await request.directoryHandle.keys().next();
+      await verifyPackagedTrialFolder(request.directoryHandle);
     }, startupResilience.LIMITS.localConfig, stage);
     if (!current()) return false;
     record(stage, "complete", start);
@@ -4929,12 +4985,62 @@ function deleteNote(id) {
   });
 }
 
-// 現在編集中の1件だけを、IndexedDB保存前の保険としてlocalStorageへ退避します。
-function saveCurrentDraftMirror(noteId = currentId) {
+function tabDraftMirrorKey(noteId) {
+  return `${DRAFT_STORAGE_KEY}:tab:${draftMirrorOwner}:${noteId}`;
+}
+
+function clearSavedTabDraft(noteId) {
+  try {
+    localStorage.removeItem(tabDraftMirrorKey(noteId));
+    failedDraftMirrors.delete(noteId);
+  } catch (error) {
+    console.warn("Tab draft mirror removal failed", error);
+  }
+}
+
+async function recoverTabDraftMirrors(signal, onlyNoteId = null) {
+  let recoveredId = null;
+  try {
+    const mirrors = MemoNexusDraftMirror.readDraftMirrors(localStorage, DRAFT_STORAGE_KEY);
+    for (const [key, raw] of mirrors) {
+      signal?.throwIfAborted();
+      if (key === DRAFT_STORAGE_KEY) continue;
+      let draft;
+      try { draft = JSON.parse(raw); } catch { continue; }
+      if (!draft?.id || !draft.mirrorRecoveryId || (onlyNoteId && onlyNoteId !== draft.id)) continue;
+      const { conflictBase, conflictRequestId, mirrorRecoveryId, draftSavedAt, ...snapshot } = draft;
+      const stored = await getStoredNoteSnapshots([draft.id]);
+      const committed = stored.get(draft.id);
+      const fields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
+      const matches = committed && fields.every((field) => JSON.stringify(committed[field]) === JSON.stringify(snapshot[field]));
+      if (!matches) {
+        const recovery = await noteConflictStore.preserveRecoveredDraft({
+          database: db, note: snapshot, base: conflictBase, requestId: mirrorRecoveryId, ownerId: key
+        });
+        signal?.throwIfAborted();
+        if (!recovery.draft.resolvedAt) {
+          const state = { recovery, preserved: true };
+          if (noteConflictStates.get(draft.id)?.preserved !== false) noteConflictStates.set(draft.id, state);
+          if (!committed && orphanConflictSelection?.preserved !== false) orphanConflictSelection = state;
+          recoveredId ||= draft.id;
+        }
+      }
+      // Peer slots can still receive a newer edit. Only their owner clears them.
+    }
+  } catch (error) {
+    signal?.throwIfAborted();
+    console.warn("Tab draft recovery deferred", error);
+    setSaveStatusNotice("保護した原稿を再確認できませんでした。サイトデータを保持し、原稿の救済を確認してください。");
+  }
+  return recoveredId;
+}
+
+// IndexedDB保存前の原稿を、このタブとメモに固有のキーへ退避します。
+function saveCurrentDraftMirror(noteId = currentId, { normalize = true } = {}) {
   if (!noteId || noteId !== currentId) return false;
   const note = currentNote();
-  if (!note || note.id !== noteId) return false;
-  normalizeEditorFigureIdsBeforeSave(noteId);
+  if (!note || note.id !== noteId || !noteSaveFoundation.isDirty(noteId)) return false;
+  if (normalize) normalizeEditorFigureIdsBeforeSave(noteId);
 
   const now = Date.now();
   const draft = {
@@ -4950,14 +5056,19 @@ function saveCurrentDraftMirror(noteId = currentId) {
     tags: normalizeTagIds(note.tags),
     conflictBase: noteSaveBases.get(note.id),
     conflictRequestId: noteConflictAttemptId(note),
+    revision: note.revision,
+    mirrorRecoveryId: `mirror:${draftMirrorOwner}:${++draftMirrorSequence}`,
     draftSavedAt: now
   };
 
   try {
-    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    localStorage.setItem(tabDraftMirrorKey(noteId), JSON.stringify(draft));
+    failedDraftMirrors.delete(noteId);
     console.log("Draft mirror saved", { id: draft.id, title: draft.title });
     return true;
   } catch (error) {
+    failedDraftMirrors.add(noteId);
+    renderSaveStatus();
     console.warn("Draft mirror save failed", error);
     return false;
   }
@@ -5084,6 +5195,7 @@ async function restoreCurrentDraftMirror(signal, onlyNoteId = null, { preserveOn
 // 削除したメモが次回起動時にドラフトから復活しないよう、一致する1件だけを消します。
 function removeDraftMirrorForNote(id) {
   globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(id);
+  clearSavedTabDraft(id);
   try {
     const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
     if (!rawDraft) return;
@@ -7824,6 +7936,11 @@ function openNote(id) {
     setRelatedDrawerOpen(false, { restoreFocus: false });
   }
   currentId = note.id;
+  try {
+    const viewKey = DRAFT_STORAGE_KEY + ":last-viewed";
+    sessionStorage.setItem(viewKey, note.id);
+    localStorage.setItem(viewKey, note.id);
+  } catch { /* Optional view preference. */ }
   // メモ切替では旧メモの予約を破棄したあと、同期描画が共有する派生索引を無効化します。
   invalidateTermRelationIndex();
   syncLegacyDirtyState(note.id);
@@ -7878,6 +7995,7 @@ async function initPopout() {
   notes.forEach((note) => registerNoteSaveState(note));
   registeredTags = await startupStage("getAllTagDefinitions", () => getAllTagDefinitions());
   await startupStage("synchronizeRegisteredTags", (signal) => ensureRegisteredTagsForNotes({ signal }), startupResilience.LIMITS.tags);
+  await startupStage("recoverTabDraftMirrors", signal => recoverTabDraftMirrors(signal, popoutMemoId), startupResilience.LIMITS.write);
   startLocalFolderInitialization();
   const note = notes.find((item) => item.id === popoutMemoId && !item.deletedAt);
   if (!note) {
@@ -8583,6 +8701,7 @@ function handleNoteSaveSuccess(request, state, context = {}) {
     if (!liveDraft || normalizeNoteRevision(liveDraft.revision) === request.revision) {
       noteLiveDrafts.delete(request.noteId);
     }
+    clearSavedTabDraft(request.noteId);
     const beforeBody = noteSaveBeforeBodies.get(request.noteId);
     if (typeof beforeBody === "string" && extractExplicitTerms(savedNote.body).length > extractExplicitTerms(beforeBody).length) {
       lastDiscovery = buildDiscoveryMessage(savedNote);
@@ -9203,7 +9322,7 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
     if (editorChanged) live = { ...live, body: editor.value, title: titleInput.value };
     let mirror = null;
     try {
-      const candidate = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY) || "null");
+      const candidate = JSON.parse(localStorage.getItem(tabDraftMirrorKey(noteId)) || localStorage.getItem(DRAFT_STORAGE_KEY) || "null");
       if (candidate?.id === noteId) mirror = candidate;
     } catch { /* The live manuscript remains available even if mirror reads fail. */ }
     const candidates = [live && (editorChanged || noteLiveDrafts.has(noteId) || noteSaveFoundation.isDirty(noteId)) ? live : null, mirror].filter(Boolean);
@@ -9252,6 +9371,12 @@ async function handleMemoSyncMessage(message) {
     return;
   }
   if (message.type === "memo-permanent-delete-started") {
+    if (message.memoIds?.includes(currentId) && !noteSaveFoundation.isTerminal(currentId)) {
+      applyCurrentEditorDraft(currentNote());
+      forceFlushDraftMirror();
+      editor.readOnly = true;
+      titleInput.readOnly = true;
+    }
     noteSaveFoundation.beginExternalTerminalDelete(message.memoIds, message);
     message.memoIds?.forEach(clearScheduledNoteSave);
     message.memoIds?.forEach((noteId) => {
@@ -9267,7 +9392,10 @@ async function handleMemoSyncMessage(message) {
   }
   if (message.type === "memo-permanent-delete-aborted") {
     noteSaveFoundation.abortExternalTerminalDelete(message.memoIds, message.deletionId);
-    if (message.memoIds?.includes(currentId)) setSaveStatusNotice("完全削除は中止されました");
+    if (message.memoIds?.includes(currentId) && !noteSaveFoundation.isTerminal(currentId)) {
+      await renderNoteConflictUi();
+      setSaveStatusNotice("完全削除は中止されました");
+    }
     return;
   }
   await refreshMemoFromOtherWindow(message);
@@ -9296,6 +9424,7 @@ function scheduleSave({ render = true, typingPerformanceMeasurement: performance
   if (noteSaveFoundation.isTerminal(note.id)) return;
   const performanceDurations = performanceMeasurement?.durations || null;
   measureTypingPerformanceOperation(performanceDurations, "applyCurrentEditorDraft", () => applyCurrentEditorDraft(note));
+  measureTypingPerformanceOperation(performanceDurations, "protectDraftMirror", () => saveCurrentDraftMirror(note.id, { normalize: false }));
   measureTypingPerformanceOperation(performanceDurations, "scheduleDraftMirror", () => scheduleDraftMirror(note));
   measureTypingPerformanceOperation(performanceDurations, "scheduleSaveTimer", () => {
     clearTimeout(saveTimer);
@@ -16706,6 +16835,10 @@ function setSaveStatusNotice(message) {
 }
 
 function browserSaveStatusModel() {
+  if (failedDraftMirrors.size) {
+    return { state: "preservation-error", label: "原稿の一時退避に失敗", savedAt: saveStatusTime,
+      notice: "保存完了を確認するか、原稿を書き出してからタブを閉じてください。" };
+  }
   const labels = { editing: "編集あり", saving: "保存中", error: "保存失敗", saved: "保存済み", conflict: "競合・原稿保全済み", "preservation-error": "競合・保全失敗" };
   const state = Object.hasOwn(labels, saveStatusState) ? saveStatusState : "error";
   return { state, label: labels[state], savedAt: saveStatusTime, notice: saveStatusNotice };
@@ -16730,6 +16863,7 @@ function statusPopoverMarkup(title, model, description, action = "") {
 function renderSaveStatusPopovers(browser, local) {
   if (browserSavePopoverBody) {
     const description = browser.state === "error" ? "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。"
+      : browser.state === "preservation-error" ? "未保存原稿の保護状態を確認してください。"
       : browser.state === "saving" ? "ブラウザ内へ保存しています。完了までこの画面を閉じないでください。"
         : browser.state === "editing" ? "変更があります。まもなくブラウザ内へ保存します。" : "このブラウザのIndexedDBへ保存済みです。";
     browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, description);
@@ -19535,10 +19669,13 @@ window.addEventListener("resize", () => {
   }
   savePopoutWindowOptions();
 });
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", (event) => {
   stopEditorCaretAnimation();
   savePopoutWindowOptions();
-  memoSyncChannel?.close();
+  if (failedDraftMirrors.size) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
 });
 document.addEventListener("click", (event) => {
   if (!event.target.closest(".collection-popup-menu,.collection-more,.collection-memo-more,#collectionAddMenuBtn")) closeCollectionMenus();

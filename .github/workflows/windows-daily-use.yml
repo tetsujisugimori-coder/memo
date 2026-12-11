@@ -2,7 +2,7 @@ name: Windows daily use candidate
 
 on:
   pull_request:
-    branches: [integrate/complete-recovery-i-t-20261209, integrate/windows-daily-use-u-af-20261210, integrate/windows-daily-use-aq-bb-20261211]
+    branches: [integrate/complete-recovery-i-t-20261209, integrate/windows-daily-use-u-af-20261210, integrate/windows-daily-use-aq-bb-20261211, integrate/windows-daily-use-bc-bn-20261211]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   node:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211' || github.head_ref == 'integrate/windows-daily-use-bo-bz-20261211'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -44,7 +44,7 @@ jobs:
           retention-days: 14
 
   browsers:
-    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211'
+    if: github.head_ref == 'integrate/windows-daily-use-u-af-20261210' || github.head_ref == 'integrate/windows-daily-use-ag-ap-20261211' || github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211' || github.head_ref == 'integrate/windows-daily-use-bo-bz-20261211'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -82,7 +82,7 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         env:
-          MEMO_DAILY_FAULT_MATRIX: ${{ github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211' && matrix.browser == 'chromium' && '1' || '0' }}
+          MEMO_DAILY_FAULT_MATRIX: ${{ (github.head_ref == 'integrate/windows-daily-use-bc-bn-20261211' || github.head_ref == 'integrate/windows-daily-use-bo-bz-20261211') && matrix.browser == 'chromium' && '1' || '0' }}
         run: MEMO_DAILY_EVIDENCE="$PWD/evidence" node daily-use.e2e.cjs "$BROWSER" | tee evidence/daily-use.log
       - name: Offline updates
         if: ${{ !cancelled() }}
@@ -96,6 +96,12 @@ jobs:
           MEMO_SAVE_BROWSERS="$BROWSER" MEMO_SAVE_ARTIFACTS="$PWD/evidence" node note-conflict-postmerge.e2e.cjs | tee evidence/save-cas.log || outcome=1
           MEMO_SAVE_BROWSERS="$BROWSER" MEMO_SAVE_ARTIFACTS="$PWD/evidence" node note-deletion-preservation.e2e.cjs | tee evidence/deletion.log || outcome=1
           exit "$outcome"
+      - name: OPFS reconnection, saved-file readback and tab drafts
+        if: ${{ !cancelled() && matrix.browser != 'webkit' && github.head_ref == 'integrate/windows-daily-use-bo-bz-20261211' }}
+        shell: bash
+        env:
+          ISSUE460_BROWSER: ${{ matrix.browser == 'edge' && 'msedge' || 'chromium' }}
+        run: node --test --test-reporter=tap startup-folder-reconnect.e2e.cjs | tee evidence/reconnect.tap
       - uses: actions/upload-artifact@v4
         if: always()
         with:
