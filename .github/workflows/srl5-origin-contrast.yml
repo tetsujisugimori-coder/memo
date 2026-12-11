@@ -1,0 +1,37 @@
+name: SRL stage 5 synthetic origin contrast
+on:
+  pull_request:
+    paths:
+      - 'research/origin-isolation/**'
+      - '.github/workflows/srl5-origin-contrast.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-direct-put:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run synthetic direct IndexedDB contrast
+        shell: bash
+        run: |
+          set -o pipefail
+          export CHROMIUM_PATH="$(node -e "process.stdout.write(require('playwright').chromium.executablePath())")"
+          node research/origin-isolation/direct-write.cjs 2>&1 | tee srl5-origin-contrast.log
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: srl5-synthetic-origin-contrast
+          path: srl5-origin-contrast.log
+          if-no-files-found: warn
+          retention-days: 14
