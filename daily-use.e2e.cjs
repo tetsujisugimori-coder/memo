@@ -265,6 +265,33 @@ async function main() {
     }
     cases.push("blocked startup opened independent rescue; original banks, storage, caches and attachment bytes unchanged");
 
+    const partial = await page.evaluate(async ({ bank, size }) => {
+      const original = Blob.prototype.arrayBuffer;
+      let injected = false;
+      Blob.prototype.arrayBuffer = function () {
+        if (!injected && this.size === size) {
+          injected = true;
+          return Promise.reject(new Error("synthetic attachment read failure"));
+        }
+        return original.call(this);
+      };
+      try {
+        const rescue = await import("./trial-rescue.js");
+        const state = await rescue.inspectBank(bank);
+        const payload = JSON.parse(await (await rescue.exportRescue(state)).text());
+        return { scope: payload.scope, issues: payload.issues, notes: payload.records.notes.length,
+          attachments: payload.records.attachments.length, attempts: rescueForbiddenAttempts };
+      } finally {
+        Blob.prototype.arrayBuffer = original;
+      }
+    }, { bank: expectedBank, size: extracted.records.attachments[0].size });
+    assert.equal(partial.scope, "partial");
+    assert.equal(partial.notes, extracted.records.notes.length);
+    assert.equal(partial.attachments, extracted.records.attachments.length - 1);
+    assert.ok(partial.issues.some((message) => message.includes("原バイトを取得できない添付")));
+    assert.deepEqual(partial.attempts, []);
+    cases.push("attachment read fault yields partial export retaining readable memos and never writing to the source");
+
     await page.goto(trial + "backup-workspace/trial.html");
     await page.waitForFunction(() => document.querySelector("#state").textContent.includes("隔離履歴と一致しません"));
     assert.equal(await page.locator("#prepare").isDisabled(), true);
@@ -613,6 +640,42 @@ async function main() {
         await context.close();
       }
     }
+  }
+
+  for (const incompatible of [7, 9]) {
+    const isolated = await launch("incompatible-format-" + incompatible);
+    const page = isolated.pages()[0];
+    await page.goto(trial + "backup-workspace/trial-rescue.html");
+    await page.evaluate(async (version) => {
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.open(MemoNexusDailyTrial.initialName, version);
+        request.onupgradeneeded = () => {
+          request.result.createObjectStore("notes", { keyPath: "id" })
+            .put({ id: "unchanged", title: "synthetic", body: "original" });
+          const config = request.result.createObjectStore("local-config", { keyPath: "key" });
+          const handle = { kind: "directory" };
+          const activeId = version === 7 ? "current" : null;
+          config.put({ key: "directoryTargets", value: { activeId, epoch: "fixture", folders: [{ id: "current", handle }] } });
+          if (version === 9) config.put({ key: "directoryHandle", value: handle });
+        };
+        request.onerror = () => reject(request.error);
+        request.onsuccess = () => { request.result.close(); resolve(); };
+      });
+    }, incompatible);
+    await page.goto(trial);
+    await page.waitForFunction(() => document.querySelector("#appStartupMessage").textContent.includes("互換性がありません"));
+    assert.equal(await page.evaluate(() => Boolean(db)), false);
+    await page.locator("#appStartupTrialRescue a").click();
+    const observed = await page.evaluate(async () => {
+      const { inspectBank } = await import("./trial-rescue.js");
+      const snapshot = await inspectBank(MemoNexusDailyTrial.initialName);
+      return { version: snapshot.source.version, body: snapshot.state.notes[0].body, completeness: snapshot.completeness,
+        folderConnection: snapshot.folderConnection };
+    });
+    assert.deepEqual(observed, { version: incompatible, body: "original", completeness: "partial",
+      folderConnection: incompatible === 7 ? "recorded-unverified" : "unrecorded" });
+    cases.push({ format: incompatible, normalStart: "blocked", rescue: "readonly partial", original: "retained" });
+    await isolated.close();
   }
 
   const firstOffline = await launch("offline-unprepared", true);

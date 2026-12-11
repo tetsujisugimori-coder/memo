@@ -180,6 +180,21 @@ function appendStoreRows(tx, names, output, issues) {
   }
 }
 
+function folderConnection(result) {
+  if (!result?.registry || !result?.legacy) return "unknown";
+  const { registry, legacy } = result;
+  if (registry.result === undefined) {
+    if (legacy.result === undefined) return "unrecorded";
+    return legacy.result?.value?.kind === "directory" ? "recorded-unverified" : "unknown";
+  }
+  const value = registry.result?.value;
+  if (!Array.isArray(value?.folders) || !value.epoch) return "unknown";
+  if (value.activeId === null) return "unrecorded";
+  if (typeof value.activeId !== "string" || !value.activeId) return "unknown";
+  const active = value.folders.filter((folder) => folder?.id === value.activeId);
+  return active.length === 1 && active[0].handle?.kind === "directory" ? "recorded-unverified" : "unknown";
+}
+
 export async function inspectBank(name) {
   trialContext();
   if (!trial.validBank(name)) throw new Error("対応する試験DBを選んでください。");
@@ -195,7 +210,8 @@ export async function inspectBank(name) {
     const { names, result } = await readListed(entry, [...stores, configStore], (tx, found) => {
       appendStoreRows(tx, found, state, issues);
       const config = found.includes(configStore) ? tx.objectStore(configStore) : null;
-      return { retained: config?.get(trial.recoveryMetadataKey), keys: config?.getAllKeys(undefined, maxRows + 1) };
+      return { retained: config?.get(trial.recoveryMetadataKey), registry: config?.get("directoryTargets"),
+        legacy: config?.get("directoryHandle") };
     });
     for (const store of [...stores, configStore])
       if (!names.includes(store)) issues.push(store + " の領域がありません。");
@@ -232,13 +248,21 @@ export async function inspectBank(name) {
     }
     catch (error) { issues.push("構造照合：" + error.message); }
     const encoded = [];
+    let unreadable = 0;
     for (const row of state.attachments) {
       const { blob, ...meta } = row;
-      const data = await blob.arrayBuffer();
-      encoded.push({ ...meta, size: data.byteLength, sha256: await sha(data), blobType: blob.type, blob });
+      try {
+        const data = await blob.arrayBuffer();
+        if (data.byteLength !== blob.size) throw new Error("添付サイズが一致しません。");
+        encoded.push({ ...meta, size: data.byteLength, sha256: await sha(data), blobType: blob.type,
+          blob: new Blob([data], { type: blob.type }) });
+      } catch {
+        unreadable++;
+        if (unreadable <= 20) issues.push("原バイトを取得できない添付 " + String(meta.id).slice(0, 120));
+      }
     }
+    if (unreadable > 20) issues.push("原バイトを取得できない添付は合計 " + unreadable + " 件です。");
     state.attachments = encoded;
-    const configKeys = result?.keys?.result;
     const history = await inventory();
     const bank = history.banks.find((candidate) => candidate.name === name && candidate.version === entry.version);
     if (!bank) issues.push("照合中にDBの構成が変化しました。");
@@ -248,8 +272,7 @@ export async function inspectBank(name) {
       ? history.finalized : null;
     return { source: bank ?? entry, sourceReference, contentSha256, state, checkedAt: new Date().toISOString(),
       completeness: issues.length ? "partial" : "supported-db-contents",
-      folderConnection: !configKeys || configKeys.length > maxRows ? "unknown"
-        : configKeys.includes("directoryHandle") ? "recorded-unverified" : "unrecorded",
+      folderConnection: folderConnection(result),
       externalStatus: "unknown", issues };
   });
 }

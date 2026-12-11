@@ -1,7 +1,8 @@
 """Record or compare the dedicated trial folder. Never follow links or junctions."""
 from argparse import ArgumentParser
+from base64 import b64decode
 from datetime import datetime, timezone
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 import json
 import stat
@@ -12,6 +13,14 @@ TARGET = ROOT / "trial-runtime" / "ntfs-test-folder"
 OUTPUT = ROOT / "trial-evidence"
 STAGES = ("T0", "T1", "T2", "T3", "T4", "T5")
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+RESCUE_LIMIT = 96 * 1024 * 1024
+
+
+def kit_identity():
+    manifest = ROOT / "manifest.json"
+    checked(manifest)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    return {key: data[key] for key in ("head", "tree", "testSpec", "origin")}
 
 
 def utc(ns=None):
@@ -65,16 +74,17 @@ def capture(stage, label):
     started = utc()
     entries = []
     scan(TARGET, entries)
-    emit(stage + ".json", {"format": 1, "stage": stage, "operatorNote": label, "startUtc": started,
+    emit(stage + ".json", {"format": 1, "kit": kit_identity(), "stage": stage, "operatorNote": label, "startUtc": started,
                           "endUtc": utc(), "scope": "trial-runtime/ntfs-test-folder", "entries": entries})
 
 
-def load(stage):
+def load(stage, identity):
     path = OUTPUT / (stage + ".json")
     checked(OUTPUT)
     checked(path)
     value = json.loads(path.read_text(encoding="utf-8"))
-    if value["format"] != 1 or value["stage"] != stage or value["scope"] != "trial-runtime/ntfs-test-folder":
+    if (value["format"] != 1 or value["kit"] != identity or value["stage"] != stage
+            or value["scope"] != "trial-runtime/ntfs-test-folder"):
         raise ValueError(f"Unexpected manifest identity: {stage}")
     rows = {entry["path"]: entry for entry in value["entries"]}
     if len(rows) != len(value["entries"]):
@@ -83,10 +93,11 @@ def load(stage):
 
 
 def compare():
-    previous = load(STAGES[0])
+    identity = kit_identity()
+    previous = load(STAGES[0], identity)
     transitions = []
     for stage, prior in zip(STAGES[1:], STAGES):
-        current = load(stage)
+        current = load(stage, identity)
         added = sorted(current.keys() - previous.keys())
         removed = sorted(previous.keys() - current.keys())
         shared = current.keys() & previous.keys()
@@ -94,7 +105,33 @@ def compare():
         deltas = [dict(path=name, before=previous[name], after=current[name]) for name in changed]
         transitions.append(dict(previous=prior, current=stage, added=added, deleted=removed, changed=deltas))
         previous = current
-    emit("T0-T5-diff.json", {"format": 1, "checkedUtc": utc(), "transitions": transitions})
+    emit("T0-T5-diff.json", {"format": 1, "kit": identity, "checkedUtc": utc(), "transitions": transitions})
+
+
+def verify_rescue(path):
+    with path.open("rb") as stream:
+        raw = stream.read(RESCUE_LIMIT + 1)
+    if len(raw) > RESCUE_LIMIT:
+        raise ValueError("Rescue JSON exceeds this verifier's 96 MiB limit.")
+    data = json.loads(raw)
+    if data["format"] != "memo-nexus-emergency-extract-v1" or data["restoreAllowed"] is not False:
+        raise ValueError("Expected a Memo-Nexus emergency extract.")
+    records = data["records"]
+    kinds = ("notes", "collections", "tags", "attachments", "drafts", "note-conflicts", "note-tombstones")
+    if any(not isinstance(records[kind], list) for kind in kinds):
+        raise ValueError("Invalid rescue record lists.")
+    for position, attachment in enumerate(records["attachments"], 1):
+        if attachment["encoding"] != "base64":
+            raise ValueError(f"Unexpected encoding on attachment {position}.")
+        body = b64decode(attachment["data"], validate=True)
+        if len(body) != attachment["size"] or sha256(body).hexdigest() != attachment["sha256"]:
+            raise ValueError(f"Size or SHA-256 mismatch on attachment {position}.")
+    digest = sha256(raw).hexdigest()
+    emit("rescue-readback-" + digest + ".json", {"format": 1, "kit": kit_identity(),
+         "checkedUtc": utc(), "extractSha256": digest, "bytes": len(raw), "scope": data["scope"],
+         "counts": {kind: len(records[kind]) for kind in kinds}, "attachmentBytes": "verified",
+         "sourceLatestness": "unknown", "restoreAllowed": False})
+    print("救済JSONと添付の再読込みが完了しました。SHA-256 " + digest)
 
 
 def main():
@@ -104,13 +141,17 @@ def main():
     step.add_argument("stage", choices=STAGES)
     step.add_argument("--note", default="")
     operation.add_parser("compare")
+    rescue = operation.add_parser("verify-rescue")
+    rescue.add_argument("path", type=Path)
     args = parser.parse_args()
     try:
         if args.operation == "capture":
             capture(args.stage, args.note)
-        else:
+        elif args.operation == "compare":
             compare()
-    except (OSError, ValueError, KeyError) as error:
+        else:
+            verify_rescue(args.path)
+    except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"Inventory halted: {error}\n")
 
 

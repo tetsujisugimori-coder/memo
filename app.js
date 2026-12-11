@@ -2491,6 +2491,10 @@ async function openDb(signal) {
     if (needsExistingTrial && !previous) {
       throw migrationError("確定済みの試験DBが見つかりません。退避物と保存先を確認してください。");
     }
+    if (dailyTrial?.enabled && previous && previous.version !== DB_VERSION) {
+      const newer = previous.version > DB_VERSION ? "この保存データには新しい版のMemo-Nexusが必要です。" : "";
+      throw migrationError(`試験DBの保存形式 ${previous.version} はこの配布版の形式 ${DB_VERSION} と互換性がありません。${newer}緊急救済画面で原本を確認してください。`);
+    }
     if (previous?.version > DB_VERSION) {
       throw migrationError("この保存データには新しい版のMemo-Nexusが必要です。保存データを保持し、新しい版を開いてください。");
     }
@@ -2513,7 +2517,7 @@ async function openDb(signal) {
         throw migrationError("確定済みの試験DBが開けません。退避物を保持してください。");
       }
       if (event.oldVersion > 0) {
-        if (event.oldVersion !== confirmedVersion) {
+        if (dailyTrial?.enabled || event.oldVersion !== confirmedVersion) {
           throw migrationError("旧版の保存状態を確認できないため、更新を停止しました。");
         }
         if (database.objectStoreNames.contains(LOCAL_CONFIG_STORE_NAME)) {
