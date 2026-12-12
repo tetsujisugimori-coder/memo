@@ -277,6 +277,12 @@
           <section id="browserSavePopover" class="status-popover" role="dialog" aria-labelledby="browserSaveTitle" hidden>
             <div class="text-stats-head"><strong id="browserSaveTitle">ブラウザ保存</strong><button data-close-status-popover type="button" aria-label="ブラウザ保存の詳細を閉じる">×</button></div>
             <div id="browserSavePopoverBody" class="status-popover-body"></div>
+            <div id="editorRescueActions" class="status-popover-body" hidden>
+              <button type="button" id="editorRescueZipBtn">編集中の原稿と添付を退避</button>
+              <button type="button" id="editorRescueTextBtn">本文だけ保存</button>
+              <button type="button" id="editorRescueRetryBtn">ブラウザー保存を再試行</button>
+              <p id="editorRescueStatus" role="status" aria-live="polite"></p>
+            </div>
           </section>
           <section id="localSavePopover" class="status-popover" role="dialog" aria-labelledby="localSaveTitle" hidden>
             <div class="text-stats-head"><strong id="localSaveTitle">ローカル保存</strong><button data-close-status-popover type="button" aria-label="ローカル保存の詳細を閉じる">×</button></div>

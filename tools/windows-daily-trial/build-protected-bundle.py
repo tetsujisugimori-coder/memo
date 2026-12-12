@@ -11,7 +11,7 @@ from protected_bundle import ASSET, RELEASE_FILE, release_payload
 
 TOOLS = "tools/windows-daily-trial/"
 LAUNCHER_FILES = ["launch-trial.py", "protected_bundle.py", "START-MEMO-PROTECTED.cmd",
-                  "START-MEMO-WINDOWS-17.cmd", "PROTECTED-TRIAL.md"]
+                  "START-MEMO-WINDOWS-18.cmd", "PROTECTED-TRIAL.md"]
 WEB_SUFFIXES = {".html", ".js", ".mjs", ".css", ".json", ".svg", ".png", ".gif", ".ico", ".webmanifest"}
 WEB_FOLDERS = {"backup-workspace", "extensions"}
 

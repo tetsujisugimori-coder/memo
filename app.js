@@ -1257,6 +1257,7 @@ let tableFileImportRequestId = 0;
 let tableFileImportReading = false;
 let mermaidTemplateTrigger = null;
 let currentAttachments = [];
+const editorRescuePendingFiles = new Map();
 let imageBlockSize = "medium";
 let logoAnimationSetting = "living-nexus";
 let editorCaretAnimationSettings = normalizeEditorCaretAnimationSettings(null);
@@ -13297,13 +13298,28 @@ async function addAttachmentFilesForNote(note, files, options) {
       });
     }
     assertAttachmentNoteActive(note.id);
+    const heldFiles = editorRescuePendingFiles.get(note.id);
+    if (heldFiles) {
+      for (const file of files) heldFiles.delete(file);
+      if (!heldFiles.size) editorRescuePendingFiles.delete(note.id);
+      renderSaveStatus();
+    }
     if (currentId === note.id) setAttachmentStatus(`${prepared.length}件の添付ファイルを追加しました。`);
     return prepared;
   } catch (error) {
     if (await handleAttachmentTerminalError(note.id, error)) return [];
     console.error("Attachment add failed", error);
     const rollbackMessage = error.rollbackError ? "（追加画像のロールバックにも失敗しました）" : "";
-    if (currentId === note.id) setAttachmentStatus(`${error.message || String(error)}${rollbackMessage}`, true);
+    if (protectedTrialStorage) {
+      const heldFiles = editorRescuePendingFiles.get(note.id) ?? new Set();
+      for (const file of files) heldFiles.add(file);
+      editorRescuePendingFiles.set(note.id, heldFiles);
+      renderSaveStatus();
+    }
+    if (currentId === note.id) {
+      const rescue = protectedTrialStorage ? " ブラウザ保存の詳細から添付原物を退避できます。" : "";
+      setAttachmentStatus(`${error.message || String(error)}${rollbackMessage}${rescue}`, true);
+    }
     return [];
   }
 }
@@ -16616,6 +16632,8 @@ function renderSaveStatusPopovers(browser, local) {
         : browser.state === "editing" ? "変更があります。まもなくブラウザ内へ保存します。" : "このブラウザのIndexedDBへ保存済みです。";
     browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, description);
   }
+  const editorRescueActions = $("editorRescueActions");
+  if (editorRescueActions) editorRescueActions.hidden = !protectedTrialStorage || !currentNote();
   if (localSavePopoverBody) {
     const description = local.state === "unconfigured" ? "ローカルフォルダ保存はまだ設定されていません。"
       : local.state === "unsupported" ? local.notice
@@ -16625,6 +16643,54 @@ function renderSaveStatusPopovers(browser, local) {
     localSavePopoverBody.innerHTML = statusPopoverMarkup("ローカル保存", local, description, '<button type="button" data-open-local-settings>ローカル保存設定を開く</button>');
   }
   if (combinedSavePopoverBody) combinedSavePopoverBody.innerHTML = `${statusPopoverMarkup("ローカル保存", local, `ローカル: ${local.label}`)}<hr>${statusPopoverMarkup("ブラウザ保存", browser, `ブラウザ: ${browser.label}`)}`;
+}
+
+async function downloadEditorRescue(textOnly) {
+  const note = currentNote();
+  if (!protectedTrialStorage || !note) return;
+  const status = $("editorRescueStatus");
+  const zipButton = $("editorRescueZipBtn");
+  const capturedAt = Date.now();
+  const title = titleInput.value;
+  const body = editor.value;
+  const source = { id: note.id, revision: note.revision, collectionId: note.collectionId ?? null,
+    tags: [...(note.tags ?? [])] };
+  const displayed = currentAttachments.filter(row => row.memoId === note.id);
+  const pending = [...(editorRescuePendingFiles.get(note.id) ?? [])];
+  const fileStem = "memo-nexus-editor-rescue-" + crypto.randomUUID();
+  const text = new Blob([body], { type: "text/plain;charset=utf-8" });
+  if (textOnly) {
+    downloadBlob(text, fileStem + ".txt");
+    status.textContent = "本文のダウンロードを要求しました。保存先でファイルを確認してください。";
+    return;
+  }
+  zipButton.disabled = true;
+  try {
+    const assets = [
+      ...displayed.map(row => ({ id: row.id, fileName: row.fileName, source: "displayed", blob: row.blob })),
+      ...pending.map(file => ({ id: null, fileName: file.name, source: "failed-addition-original", blob: file })),
+    ];
+    const present = assets.filter(row => row.blob instanceof Blob);
+    const total = present.reduce((size, row) => size + row.blob.size, text.size);
+    if (present.length >= 60000 || total > 256 * 1024 * 1024) throw new Error("Rescue ZIP size limit");
+    const files = [{ name: "body.txt", content: text, updatedAt: capturedAt }];
+    const attachments = [];
+    for (const [index, { blob, ...row }] of present.entries()) {
+      const path = "assets/" + (index + 1);
+      files.push({ name: path, content: blob, updatedAt: capturedAt });
+      attachments.push({ ...row, path, type: blob.type, bytes: blob.size, sha256: await sha256FileBytes(blob) });
+    }
+    const manifest = { format: "memo-nexus-editor-rescue", version: 1,
+      capturedAt: new Date(capturedAt).toISOString(), title, note: source,
+      body: { path: "body.txt", bytes: text.size, sha256: await sha256FileBytes(text) },
+      attachmentCoverage: "displayed-and-held-files-only", missingDisplayed: assets.length - present.length, attachments };
+    files.push({ name: "rescue.json", content: JSON.stringify(manifest, null, 2), updatedAt: capturedAt });
+    downloadBlob(await makeZip(files), fileStem + ".zip");
+    status.textContent = "退避ZIPのダウンロードを要求しました。保存先で本文と添付を確認してください。添付は表示中とこのタブで保持した原物です。";
+  } catch (error) {
+    console.error("Editor rescue export failed", error);
+    status.textContent = "退避ZIPを作れませんでした。タブを閉じる前に「本文だけ保存」を使えます。";
+  } finally { zipButton.disabled = false; }
 }
 
 function setSaveStatusPopoverOpen(target, open) {
@@ -19355,6 +19421,13 @@ editor.addEventListener("select", () => {
 textStatsBtn?.addEventListener("click", () => setTextStatsOpen(textStatsPopover.hidden));
 closeTextStatsBtn?.addEventListener("click", () => setTextStatsOpen(false));
 browserSaveStatusBtn?.addEventListener("click", () => setSaveStatusPopoverOpen("browser", browserSavePopover.hidden));
+$("editorRescueZipBtn")?.addEventListener("click", () => void downloadEditorRescue(false));
+$("editorRescueTextBtn")?.addEventListener("click", () => void downloadEditorRescue(true));
+$("editorRescueRetryBtn")?.addEventListener("click", async () => {
+  if (!protectedTrialStorage || !currentNote()) return;
+  try { await flushSave(); } catch (_) { /* The normal save path exposes the error state. */ }
+  $("editorRescueStatus").textContent = "再試行しました。ブラウザ保存の状態を確認してください。添付は選び直して追加できます。";
+});
 localSaveStatusBtn?.addEventListener("click", () => setSaveStatusPopoverOpen("local", localSavePopover.hidden));
 combinedSaveStatusBtn?.addEventListener("click", () => setSaveStatusPopoverOpen("combined", combinedSavePopover.hidden));
 document.querySelectorAll("[data-close-status-popover]").forEach((button) => button.addEventListener("click", () => setSaveStatusPopoverOpen("", false)));
