@@ -27,6 +27,7 @@ const DRAFT_MIRROR_DEBOUNCE_MS = 200;
 const POPOUT_WINDOW_STORAGE_KEY = "memo-nexus-popout-window";
 const POPOUT_SYNC_CHANNEL = "memo-nexus-sync";
 const THEME_STORAGE_KEY = "memo-nexus-theme";
+let editorTransferTheme = "light";
 const COLLECTION_SORT_STORAGE_KEY = "memo-nexus-collection-sort";
 const IMAGE_BLOCK_SIZE_STORAGE_KEY = "memo-nexus-image-block-size";
 const LAYOUT_RESIZE_STORAGE_KEY = "memo-nexus-layout-widths";
@@ -1586,8 +1587,8 @@ function warnIfStorageRisky(localStorageAvailable, noteCount) {
   storageWarning.classList.remove("storage-warning-strong");
 }
 
-function restoreTheme(fallback = "light") {
-  let savedTheme = fallback;
+function restoreTheme() {
+  let savedTheme = editorTransferTheme;
   try {
     const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
     if (storedTheme === "dark" || storedTheme === "light") {
@@ -2478,8 +2479,10 @@ async function openDb(signal) {
       trialDatabases = reference.databases;
       name = dailyTrial.workingName(reference.pointer);
       needsExistingTrial = reference.generation !== null;
-      if (reference.transfer?.phase === "active" && reference.transfer.theme)
-        restoreTheme(reference.transfer.theme);
+      if (reference.transfer?.phase === "active" && reference.transfer.theme) {
+        editorTransferTheme = reference.transfer.theme;
+        restoreTheme();
+      }
     } catch (error) {
       throw migrationError(error.message);
     }
