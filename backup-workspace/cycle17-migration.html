@@ -36,11 +36,18 @@
     </section>
     <section>
       <h2>移行後の原稿</h2>
+      <button id="monitor-poll" disabled>旧領域の新しい世代を照合</button>
+      <button id="monitor-toggle" disabled>この画面で継続監視を開始</button>
+      <pre id="monitor-status" aria-live="polite"></pre>
+      <label>確認済みの旧領域世代 <input id="monitor-version" type="number" min="1" step="1" disabled></label>
+      <button id="monitor-export" disabled>その世代の原本を保存</button>
       <button id="write-active" disabled>新領域で合成原稿を編集</button>
       <button id="compare" disabled>旧領域と新領域の差分を確認</button>
+      <label>救済対象 <select id="rescue-note" disabled></select></label>
       <pre id="difference" aria-live="polite"></pre>
       <button id="export" disabled>旧領域の保管原本を保存</button>
       <button id="rescue" disabled>旧原稿を別IDで救済</button>
+      <p id="rescue-receipt" role="status"></p>
     </section>
   </main>
 </body>

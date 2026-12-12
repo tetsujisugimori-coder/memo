@@ -5,6 +5,7 @@ const records = "records";
 const archives = "archives";
 const duration = 5 * 60 * 1000;
 const observationDuration = 60 * 1000;
+const monitorBatchSize = 16;
 const coverage = { stores: true, soleClient: true, draftsStable: true, settingsStable: true,
   externalSettled: true, ownerQuiescent: true };
 
@@ -37,18 +38,19 @@ function open(name, initialize) {
 }
 
 // All control transitions and both writer entry points serialize on the same IndexedDB stores.
-async function transact(db, mode, operation, { archiveKey, observationKey } = {}) {
+async function transact(db, mode, operation, { archiveKey, observationKey, receiptKey } = {}) {
   const tx = db.transaction([records, archives], mode, { durability: "strict" });
   const done = finished(tx);
   const table = tx.objectStore(records);
   const evidence = tx.objectStore(archives);
   try {
-    const [meta, source, active, archive, storedObservation] = await Promise.all([
-      ...["meta", "source", "active"].map(key => request(table.get(key))),
+    const [meta, source, active, monitor, archive, storedObservation, storedReceipt] = await Promise.all([
+      ...["meta", "source", "active", "monitor"].map(key => request(table.get(key))),
       archiveKey ? request(evidence.get(archiveKey)) : undefined,
       observationKey ? request(table.get(observationKey)) : undefined,
+      receiptKey ? request(table.get(receiptKey)) : undefined,
     ]);
-    const value = operation({ tx, table, evidence, meta, source, active, archive, storedObservation });
+    const value = operation({ tx, table, evidence, meta, source, active, monitor, archive, storedObservation, storedReceipt });
     await done;
     return value;
   } catch (error) {
@@ -77,6 +79,9 @@ function equalBytes(a, b) {
 }
 const revisionKey = item => `${item.identity}:revision:${item.version}`;
 const observationKey = observation => "observation:" + observation.id;
+const rescueReceiptKey = operationId => "rescue-operation:" + operationId;
+const monitorArchiveKey = (ticket, version) => `monitor-source:${ticket}:${version}`;
+const deleted = row => Boolean(row?.tombstone || row?.note?.deletedAt != null);
 
 async function fingerprints(state) {
   const rows = new Map();
@@ -102,6 +107,10 @@ async function compare(base, source, active) {
     if (!before?.note && old?.note) fields.push("new-note");
     if (before?.note && !old?.note) fields.push(old?.tombstone ? "deletion" : "missing-note");
     if (!same(before?.tombstone ?? null, old?.tombstone ?? null)) fields.push("tombstone");
+    if (old?.note) {
+      if (!deleted(before) && deleted(old)) fields.push("deletion");
+      if (deleted(before) && !deleted(old)) fields.push("restored-note");
+    }
     if (before?.note && old?.note) {
       for (const key of ["body", "title", "tags", "collectionId", "deletedAt"])
         if (!same(before.note[key] ?? null, old.note[key] ?? null)) fields.push(key);
@@ -109,12 +118,20 @@ async function compare(base, source, active) {
       if ((before.note.revision ?? 0) < (old.note.revision ?? 0)) fields.push("higher-revision");
     }
     const oldAssets = new Map(old?.assets), beforeAssets = new Map(before?.assets);
-    if ([...oldAssets.keys()].some(asset => !beforeAssets.has(asset))) fields.push("attachment-added");
-    if ([...beforeAssets.keys()].some(asset => !oldAssets.has(asset))) fields.push("attachment-removed");
+    const attachmentChanges = [];
+    if ([...oldAssets.keys()].some(asset => !beforeAssets.has(asset))) attachmentChanges.push("attachment-added");
+    if ([...beforeAssets.keys()].some(asset => !oldAssets.has(asset))) attachmentChanges.push("attachment-removed");
     if ([...oldAssets].some(([asset, digest]) => beforeAssets.has(asset) && digest !== beforeAssets.get(asset)))
-      fields.push("attachment-changed");
-    if (before?.fingerprint !== current?.fingerprint && current?.fingerprint !== old?.fingerprint) fields.push("both-edited");
-    notes.push({ id, fields, sourceRevision: old?.note?.revision ?? null, activeRevision: current?.note?.revision ?? null,
+      attachmentChanges.push("attachment-changed");
+    fields.push(...attachmentChanges);
+    if (attachmentChanges.length && before?.note && old?.note && same(before.note, old.note))
+      fields.push("attachment-only");
+    if (before?.fingerprint !== current?.fingerprint && current?.fingerprint !== old?.fingerprint) {
+      fields.push("both-edited");
+      if (deleted(current) !== deleted(old) && (deleted(current) || deleted(old))) fields.push("delete-edit-conflict");
+    }
+    notes.push({ id, fields, canAdopt: Boolean(old?.note && !deleted(old)),
+      sourceRevision: old?.note?.revision ?? null, activeRevision: current?.note?.revision ?? null,
       sourceFingerprint: old?.fingerprint ?? null, activeFingerprint: current?.fingerprint ?? null });
   }
   const datasets = ["collections", "tags", "note-conflicts", "drafts", "theme"]
@@ -129,7 +146,7 @@ export async function openMigrationLab(label) {
   const db = await open(name, true);
   const operator = crypto.randomUUID();
   const plans = new WeakMap();
-  const read = () => transact(db, "readonly", ({ meta, source, active }) => ({ meta, source, active }));
+  const read = () => transact(db, "readonly", ({ meta, source, active, monitor }) => ({ meta, source, active, monitor }));
   const update = (operation, lookup) => transact(db, "readwrite", operation, lookup);
   const putArchive = (store, key, item) => store.add({ bytes: item.bytes, digest: item.digest, fingerprint: item.fingerprint }, key);
   async function readArchive(key) {
@@ -137,6 +154,100 @@ export async function openMigrationLab(label) {
     const item = await request(tx.objectStore(archives).get(key));
     if (!(item?.bytes instanceof ArrayBuffer) || await sha(item.bytes) !== item.digest) hold("保持原本のSHA-256が一致しません。");
     return { ...item, file: new Blob([item.bytes], { type: "application/octet-stream" }) };
+  }
+  async function verifiedArchive(key, expectedFingerprint, expectedDigest) {
+    const archive = await readArchive(key);
+    const { state, manifest, kind } = await decode(archive.file);
+    if (kind !== "complete" || archive.fingerprint !== await hashJson(manifest.inventory) ||
+        (expectedFingerprint && archive.fingerprint !== expectedFingerprint) ||
+        (expectedDigest && archive.digest !== expectedDigest))
+      hold("比較原本の指紋が一致しません。");
+    return { ...archive, state };
+  }
+  async function compareCurrent({ meta, source, active }) {
+    if (!source || !active || meta?.phase !== "active") hold("監視対象または確定世代がありません。");
+    const binding = meta.binding;
+    const baseline = await verifiedArchive(binding.archiveKey, binding.candidateFingerprint, binding.archiveSha256);
+    const [sourceCopy, activeCopy] = await Promise.all([source, active].map(row => pack(row.state, row.identity)));
+    if (sourceCopy.fingerprint !== source.fingerprint || activeCopy.fingerprint !== active.fingerprint)
+      hold("監視中の原稿と指紋が一致しません。");
+    return { ...await compare(baseline.state, sourceCopy.state, activeCopy.state), source, active, binding };
+  }
+  function checkMonitorBinding(monitor, binding) {
+    if (monitor && (!monitor.through || monitor.ticket !== binding.ticket || monitor.baselineSha256 !== binding.archiveSha256 ||
+        monitor.through.identity !== binding.source.identity || monitor.through.version < binding.source.version))
+      hold("監視票の比較元が今回の切替と一致しません。");
+  }
+  async function pollMonitor() {
+    try {
+      const observed = await read();
+      const comparison = await compareCurrent(observed);
+      const { binding, source, active } = comparison;
+      if (comparison.status === "UNKNOWN") hold("現在の旧領域に履歴で説明できない欠落があります。");
+      const previous = observed.monitor;
+      checkMonitorBinding(previous, binding);
+      const start = previous?.through ?? binding.source;
+      if (source.identity !== start.identity || source.version < start.version)
+        hold("旧領域の識別子または世代が監視票から退行しました。");
+      let through = start;
+      let prior = await verifiedArchive(revisionKey(start), start.fingerprint);
+      const steps = [];
+      const end = Math.min(source.version, start.version + monitorBatchSize);
+      for (let version = start.version + 1; version <= end; version++) {
+        const next = await verifiedArchive(revisionKey({ identity: start.identity, version }));
+        const delta = await compare(prior.state, next.state, next.state);
+        if (delta.status === "UNKNOWN") hold("旧領域の中間世代に履歴のない欠落があります。");
+        through = { identity: start.identity, version, fingerprint: next.fingerprint };
+        steps.push({ version, fingerprint: next.fingerprint, sha256: next.digest,
+          status: delta.status, notes: delta.notes.map(({ id, fields }) => ({ id, fields })), datasets: delta.datasets });
+        prior = next;
+      }
+      if (end === source.version && !sourceMatches(source, through)) hold("監視原本と旧領域の現在世代が一致しません。");
+      return await update(({ table, meta, source: currentSource, active: currentActive, monitor }) => {
+        if (meta?.phase !== "active" || !same(meta.binding, binding) || !same(monitor ?? null, previous ?? null) ||
+            !sourceMatches(currentSource, sourceIdentity(source)) || !sourceMatches(currentActive, sourceIdentity(active)))
+          hold("監視中に領域が変わりました。再照合してください。");
+        const poll = (previous?.poll ?? 0) + 1;
+        const next = { ticket: binding.ticket, baselineSha256: binding.archiveSha256, poll,
+          checkedAt: Date.now(), through, active: sourceIdentity(active), sourceHead: source.version,
+          status: end < source.version ? "BACKLOG" : comparison.status, steps };
+        table.put(next, "monitor");
+        for (const step of steps) table.add(step, monitorArchiveKey(binding.ticket, step.version));
+        return next;
+      });
+    } catch (error) { return { status: "UNKNOWN", reason: error.message }; }
+  }
+  async function exportMonitorRevision(version) {
+    const { meta, monitor } = await read();
+    if (meta?.phase !== "active" || !monitor || !Number.isSafeInteger(version) ||
+        version < meta.binding.source.version || version > monitor.through.version)
+      hold("確認済みの旧領域世代を選択してください。");
+    checkMonitorBinding(monitor, meta.binding);
+    const key = revisionKey({ identity: monitor.through.identity, version });
+    if (version === meta.binding.source.version) {
+      await verifiedArchive(meta.binding.archiveKey, meta.binding.candidateFingerprint, meta.binding.archiveSha256);
+      return verifiedArchive(key, meta.binding.source.fingerprint);
+    }
+    const observed = await readRecord(monitorArchiveKey(meta.ticket, version));
+    if (!observed || observed.version !== version) hold("今回の照合で記録された旧領域世代を確認できません。");
+    return verifiedArchive(key, observed.fingerprint, observed.sha256);
+  }
+  async function readRecord(key) {
+    const tx = db.transaction(records, "readonly");
+    const done = finished(tx);
+    try { return await request(tx.objectStore(records).get(key)); }
+    finally { await done; }
+  }
+  async function readRescueReceipt(operationId) {
+    if (!/^[a-f\d]{64}$/.test(operationId)) hold("救済操作の識別子が不正です。");
+    const receipt = await readRecord(rescueReceiptKey(operationId));
+    if (!receipt) return null;
+    if (receipt.operationId !== operationId) hold("救済受領票の識別子が一致しません。");
+    await Promise.all([
+      verifiedArchive("rescue-source:" + receipt.id, receipt.sourceArchiveFingerprint, receipt.archiveSha256),
+      verifiedArchive(revisionKey(receipt.rescued), receipt.rescued.fingerprint),
+    ]);
+    return receipt;
   }
   function requireStop(meta, source, observation) {
     const stop = meta?.stop;
@@ -173,6 +284,13 @@ export async function openMigrationLab(label) {
   }
   return Object.freeze({
     inspect: read,
+    pollMonitor,
+    exportMonitorRevision,
+    readRescueReceipt,
+    async readLastRescueReceipt() {
+      const operationId = await readRecord("latest-rescue-operation");
+      return operationId ? readRescueReceipt(operationId) : null;
+    },
     close: () => db.close(),
     async seed(state) {
       const identity = crypto.randomUUID();
@@ -297,37 +415,36 @@ export async function openMigrationLab(label) {
       });
     },
     async compareAfterCutover() {
-      try {
-        const { meta, source, active } = await read();
-        if (!source || !active || meta?.phase !== "active") return { status: "UNKNOWN", reason: "監視対象または確定世代がありません。" };
-        const baseline = await readArchive(meta.binding.archiveKey);
-        if (baseline.digest !== meta.binding.archiveSha256) hold("比較元を照合できません。");
-        const { state } = await decode(baseline.file);
-        const [sourceCopy, activeCopy] = await Promise.all([source, active].map(row => pack(row.state, row.identity)));
-        if (sourceCopy.fingerprint !== source.fingerprint || activeCopy.fingerprint !== active.fingerprint)
-          hold("監視中の原稿と指紋が一致しません。");
-        return { ...await compare(state, sourceCopy.state, activeCopy.state), source, active };
-      } catch (error) { return { status: "UNKNOWN", reason: error.message }; }
+      try { return await compareCurrent(await read()); }
+      catch (error) { return { status: "UNKNOWN", reason: error.message }; }
     },
     async planRescue(noteId, shown) {
       const status = await this.compareAfterCutover();
-      if (shown && (!shown.source || !shown.active || !sourceMatches(status.source, sourceIdentity(shown.source)) ||
+      if (shown && (!shown.source || !shown.active || !shown.binding || !status.binding ||
+          !same(shown.binding, status.binding) || !sourceMatches(status.source, sourceIdentity(shown.source)) ||
           !sourceMatches(status.active, sourceIdentity(shown.active)))) hold("表示中の比較が変わりました。差分を読み直してください。");
       const change = status.notes?.find(row => row.id === noteId);
-      const note = status.source?.state.notes.find(row => row.id === noteId);
-      if (status.status !== "CHANGED" || !change || !note) hold("照合済みの救済対象原稿が見つかりません。");
-      const plan = Object.freeze({ planId: crypto.randomUUID(), ...change });
+      if (status.status !== "CHANGED" || !change) hold("照合済みの救済対象原稿が見つかりません。");
+      const note = status.source.state.notes.find(row => row.id === noteId);
+      const tags = status.source.state.tags.filter(row => note?.tags.includes(row.id));
+      const operationId = await hashJson([status.binding.ticket, noteId, change.sourceFingerprint, tags]);
+      const plan = Object.freeze({ ...change, fields: Object.freeze(change.fields), operationId, planId: crypto.randomUUID() });
       plans.set(plan, status);
       return plan;
     },
     async exportRescue(plan) {
       const status = plans.get(plan);
       if (!status) hold("現在表示中の比較から救済してください。");
-      return pack(status.source.state, "rescue:" + plan.planId);
+      return pack(status.source.state, "rescue:" + plan.operationId);
     },
-    async adoptRescue(plan, explicit) {
+    async adoptRescue(plan, explicit, { fault } = {}) {
       const status = plans.get(plan);
       if (!status || explicit !== true) hold("現在表示中の差分と明示選択が必要です。");
+      if (!plan.canAdopt) hold("旧領域の削除は原本を別保存して確認してください。現在の正本を変更しません。");
+      const alreadyCommitted = await readRescueReceipt(plan.operationId);
+      if (alreadyCommitted) return alreadyCommitted;
+      const binding = status.binding;
+      const baseline = await verifiedArchive(binding.archiveKey, binding.candidateFingerprint, binding.archiveSha256);
       const state = structuredClone(status.active.state);
       const selected = status.source.state.notes.find(row => row.id === plan.id);
       const id = crypto.randomUUID();
@@ -336,7 +453,7 @@ export async function openMigrationLab(label) {
       const assets = status.source.state.attachments.filter(row => row.memoId === selected.id)
         .map(row => ({ ...row, sourceId: row.id, id: crypto.randomUUID(), memoId: id }));
       const body = globalThis.MemoNexusAttachmentUtils.remapImportedAttachmentReferences(selected.body, assets);
-      state.collections.push({ id: collectionId, name: "第17次の救済原稿", parentId: null, sortOrder: 0, createdAt: now, updatedAt: now });
+      state.collections.push({ id: collectionId, name: "第18次の救済原稿", parentId: null, sortOrder: 0, createdAt: now, updatedAt: now });
       const tags = selected.tags.map(tagId => {
         const old = status.source.state.tags.find(tag => tag.id === tagId);
         const existing = state.tags.find(tag => tag.id === tagId);
@@ -349,19 +466,30 @@ export async function openMigrationLab(label) {
       state.attachments.push(...assets.map(({ sourceId, ...row }) => row));
       const archive = await this.exportRescue(plan);
       const packed = await pack(state, "rescue-target:" + id);
-      const receipt = await update(({ table, evidence, meta, source, active }) => {
-        if (meta?.phase !== "active" || !sourceMatches(source, sourceIdentity(status.source)) ||
+      const receiptKey = rescueReceiptKey(plan.operationId);
+      const receipt = await update(({ tx, table, evidence, meta, source, active, archive: currentBaseline, storedReceipt }) => {
+        if (storedReceipt) return storedReceipt;
+        if (meta?.phase !== "active" || !same(meta.binding, binding) || !sourceMatches(source, sourceIdentity(status.source)) ||
             !sourceMatches(active, sourceIdentity(status.active))) hold("確認後に旧領域または現在の正本が変わりました。");
+        if (currentBaseline?.digest !== binding.archiveSha256 || currentBaseline.fingerprint !== binding.candidateFingerprint ||
+            !equalBytes(currentBaseline.bytes, baseline.bytes)) hold("確認後に基準原本が変わりました。");
         putArchive(evidence, "rescue-source:" + id, archive);
         const nextActive = { ...active, state: packed.state, version: active.version + 1, fingerprint: packed.fingerprint };
         table.put(nextActive, "active");
         putArchive(evidence, revisionKey(nextActive), packed);
-        const next = { id, sourceNoteId: selected.id, sourceRevision: plan.sourceRevision, activeFingerprint: plan.activeFingerprint,
-          activeRevision: plan.activeRevision, archiveSha256: archive.digest, committedAt: Date.now() };
-        table.add(next, "rescue-receipt:" + id);
+        const next = { id, operationId: plan.operationId, ticket: binding.ticket, sourceNoteId: selected.id,
+          sourceRevision: plan.sourceRevision, source: sourceIdentity(source), active: sourceIdentity(active),
+          sourceFingerprint: plan.sourceFingerprint, activeFingerprint: plan.activeFingerprint, activeRevision: plan.activeRevision,
+          baselineSha256: binding.archiveSha256, sourceArchiveFingerprint: archive.fingerprint,
+          rescued: sourceIdentity(nextActive), archiveSha256: archive.digest, committedAt: Date.now() };
+        const saved = table.add(next, receiptKey);
+        table.put(plan.operationId, "latest-rescue-operation");
+        if (fault === "before-commit") saved.addEventListener("success", () => tx.abort());
         return next;
-      });
-      plans.delete(plan);
+      }, { archiveKey: binding.archiveKey, receiptKey });
+      if (fault === "after-commit") throw new Error("SAVE_UNKNOWN: 救済の確定後に応答がありません。受領票を確認してください。");
+      const readBack = await readRescueReceipt(plan.operationId).catch(() => null);
+      if (!readBack || !same(receipt, readBack)) throw new Error("SAVE_UNKNOWN: 救済の受領票を確認してください。");
       return receipt;
     },
     readArchive,
