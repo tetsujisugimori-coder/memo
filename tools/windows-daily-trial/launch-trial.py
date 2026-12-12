@@ -21,6 +21,7 @@ PORT = 48721
 PROTECTED_PORT = urlsplit(ORIGIN).port
 PROFILE_RECEIPT = "profile-release.sha256"
 RELEASE_PATH = "__memo_verified_release__"
+RESPONSE_WRITE_SIZE = 32 * 1024
 
 
 class TrialHandler(SimpleHTTPRequestHandler):
@@ -98,7 +99,9 @@ class ProtectedHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         try:
-            self.wfile.write(contents)
+            view = memoryview(contents)
+            for offset in range(0, len(view), RESPONSE_WRITE_SIZE):
+                self.wfile.write(view[offset:offset + RESPONSE_WRITE_SIZE])
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -131,7 +134,7 @@ def verify_protected_bundle():
 
 
 def prepare_profile(identity, offline):
-    runtime = ROOT / "sr18-protected-runtime"
+    runtime = ROOT / "sr19-protected-runtime"
     profile = runtime / "edge-profile"
     receipt = runtime / PROFILE_RECEIPT
     for path in (runtime, profile):

@@ -1258,6 +1258,10 @@ let tableFileImportReading = false;
 let mermaidTemplateTrigger = null;
 let currentAttachments = [];
 const editorRescuePendingFiles = new Map();
+let editorRescueReceipt = null;
+let editorRescueBusy = false;
+let editorRescueFileCheck = 0;
+let editorRescueStoredCheck = 0;
 let imageBlockSize = "medium";
 let logoAnimationSetting = "living-nexus";
 let editorCaretAnimationSettings = normalizeEditorCaretAnimationSettings(null);
@@ -16627,9 +16631,17 @@ function statusPopoverMarkup(title, model, description, action = "") {
 
 function renderSaveStatusPopovers(browser, local) {
   if (browserSavePopoverBody) {
-    const description = browser.state === "error" ? "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。"
-      : browser.state === "saving" ? "ブラウザ内へ保存しています。完了までこの画面を閉じないでください。"
-        : browser.state === "editing" ? "変更があります。まもなくブラウザ内へ保存します。" : "このブラウザのIndexedDBへ保存済みです。";
+    const descriptions = {
+      error: protectedTrialStorage
+        ? "ブラウザ内への保存に失敗しました。このタブを閉じる前に編集中の原稿を退避してください。"
+        : "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。",
+      saving: "ブラウザ内へ保存しています。完了までこの画面を閉じないでください。",
+      editing: "変更があります。まもなくブラウザ内へ保存します。",
+      conflict: "競合した原稿を保全しました。比較画面で両方の内容を確認してください。",
+      "preservation-error": "競合した原稿の保全に失敗しました。このタブを閉じる前に原稿を確保してください。",
+      saved: "このブラウザのIndexedDBへの保存処理が完了しました。"
+    };
+    const description = descriptions[browser.state];
     browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, description);
   }
   const editorRescueActions = $("editorRescueActions");
@@ -16647,9 +16659,11 @@ function renderSaveStatusPopovers(browser, local) {
 
 async function downloadEditorRescue(textOnly) {
   const note = currentNote();
-  if (!protectedTrialStorage || !note) return;
+  if (!protectedTrialStorage || !note || editorRescueBusy) return;
   const status = $("editorRescueStatus");
   const zipButton = $("editorRescueZipBtn");
+  const textButton = $("editorRescueTextBtn");
+  const verifyButton = $("editorRescueVerifyBtn");
   const capturedAt = Date.now();
   const title = titleInput.value;
   const body = editor.value;
@@ -16659,13 +16673,15 @@ async function downloadEditorRescue(textOnly) {
   const pending = [...(editorRescuePendingFiles.get(note.id) ?? [])];
   const fileStem = "memo-nexus-editor-rescue-" + crypto.randomUUID();
   const text = new Blob([body], { type: "text/plain;charset=utf-8" });
-  if (textOnly) {
-    downloadBlob(text, fileStem + ".txt");
-    status.textContent = "本文のダウンロードを要求しました。保存先でファイルを確認してください。";
-    return;
-  }
-  zipButton.disabled = true;
+  editorRescueBusy = true;
+  editorRescueFileCheck += 1;
+  zipButton.disabled = textButton.disabled = verifyButton.disabled = true;
+  status.textContent = "救済ファイルを作成しています。";
   try {
+    if (textOnly) {
+      await requestEditorRescueDownload(text, fileStem + ".txt", "本文のみ");
+      return;
+    }
     const assets = [
       ...displayed.map(row => ({ id: row.id, fileName: row.fileName, source: "displayed", blob: row.blob })),
       ...pending.map(file => ({ id: null, fileName: file.name, source: "failed-addition-original", blob: file })),
@@ -16685,12 +16701,73 @@ async function downloadEditorRescue(textOnly) {
       body: { path: "body.txt", bytes: text.size, sha256: await sha256FileBytes(text) },
       attachmentCoverage: "displayed-and-held-files-only", missingDisplayed: assets.length - present.length, attachments };
     files.push({ name: "rescue.json", content: JSON.stringify(manifest, null, 2), updatedAt: capturedAt });
-    downloadBlob(await makeZip(files), fileStem + ".zip");
-    status.textContent = "退避ZIPのダウンロードを要求しました。保存先で本文と添付を確認してください。添付は表示中とこのタブで保持した原物です。";
+    const missing = manifest.missingDisplayed;
+    const coverage = missing ? `本文と取得できた添付。取得できなかった添付 ${missing} 件`
+      : "本文、表示中の添付、このタブが保持した追加失敗添付";
+    await requestEditorRescueDownload(await makeZip(files), fileStem + ".zip", coverage);
   } catch (error) {
     console.error("Editor rescue export failed", error);
-    status.textContent = "退避ZIPを作れませんでした。タブを閉じる前に「本文だけ保存」を使えます。";
-  } finally { zipButton.disabled = false; }
+    status.textContent = textOnly ? "本文の救済ファイルを出力できませんでした。このタブを開いたまま本文を確保してください。"
+      : "退避ZIPを出力できませんでした。タブを閉じる前に「本文だけ保存」を使えます。";
+  } finally {
+    editorRescueBusy = false;
+    zipButton.disabled = textButton.disabled = false;
+    verifyButton.disabled = !editorRescueReceipt;
+  }
+}
+
+async function requestEditorRescueDownload(blob, name, coverage) {
+  const receipt = { sha256: await sha256FileBytes(blob), size: blob.size, coverage, name };
+  downloadBlob(blob, name);
+  editorRescueReceipt = receipt;
+  $("editorRescueStatus").textContent = `ダウンロードを要求しました。保存先から選んで照合できます。範囲は${coverage}です。`;
+}
+
+async function verifyEditorRescueFile(event) {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = "";
+  const receipt = editorRescueReceipt;
+  if (!file || !receipt || editorRescueBusy) return;
+  const check = ++editorRescueFileCheck;
+  const status = $("editorRescueStatus");
+  status.textContent = "選択した救済ファイルを読み取っています。";
+  try {
+    const matches = file.size === receipt.size && await sha256FileBytes(file) === receipt.sha256;
+    if (check !== editorRescueFileCheck) return;
+    status.textContent = matches
+      ? `救済ファイル照合済み。範囲は${receipt.coverage}です。復元未確認・最新性不明。`
+      : `直前に出力した救済ファイルと一致しません。${receipt.name} を確認してください。`;
+  } catch {
+    if (check === editorRescueFileCheck) status.textContent = "選択した救済ファイルを読み取れませんでした。";
+  }
+}
+
+async function checkEditorRescueStoredNote() {
+  const note = currentNote();
+  if (!protectedTrialStorage || !note) return;
+  const status = $("editorRescueStoredStatus");
+  const check = ++editorRescueStoredCheck;
+  const { id, revision } = note;
+  const title = titleInput.value;
+  const body = editor.value;
+  status.textContent = "IndexedDBから本文を読み戻しています。";
+  try {
+    const stored = (await getStoredNoteSnapshots([id])).get(id);
+    if (check !== editorRescueStoredCheck) return;
+    if (currentId !== id || currentNote()?.revision !== revision || titleInput.value !== title || editor.value !== body) {
+      status.textContent = "照合中に編集対象が変わりました。もう一度照合してください。";
+      return;
+    }
+    if (stored?.title === title && stored.body === body && Number.isSafeInteger(revision) && stored.revision === revision) {
+      status.textContent = `照合時点で保存先の本文・タイトル・revision ${revision} が一致しました。添付未照合・最新性不明。`;
+      return;
+    }
+    const savedRevision = Number.isSafeInteger(stored?.revision) ? stored.revision : "不明";
+    status.textContent = `編集中の内容またはrevisionが保存先と一致しません。編集側 ${revision ?? "不明"}、保存側 ${savedRevision}。`;
+  } catch {
+    if (check === editorRescueStoredCheck) status.textContent = "保存先から本文を読み取れませんでした。";
+  }
 }
 
 function setSaveStatusPopoverOpen(target, open) {
@@ -19423,6 +19500,9 @@ closeTextStatsBtn?.addEventListener("click", () => setTextStatsOpen(false));
 browserSaveStatusBtn?.addEventListener("click", () => setSaveStatusPopoverOpen("browser", browserSavePopover.hidden));
 $("editorRescueZipBtn")?.addEventListener("click", () => void downloadEditorRescue(false));
 $("editorRescueTextBtn")?.addEventListener("click", () => void downloadEditorRescue(true));
+$("editorRescueVerifyBtn")?.addEventListener("click", () => $("editorRescueVerifyInput").click());
+$("editorRescueVerifyInput")?.addEventListener("change", event => void verifyEditorRescueFile(event));
+$("editorRescueCheckStoredBtn")?.addEventListener("click", () => void checkEditorRescueStoredNote());
 $("editorRescueRetryBtn")?.addEventListener("click", async () => {
   if (!protectedTrialStorage || !currentNote()) return;
   try { await flushSave(); } catch (_) { /* The normal save path exposes the error state. */ }
