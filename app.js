@@ -1260,6 +1260,8 @@ let currentAttachments = [];
 const editorRescuePendingFiles = new Map();
 let editorRescueReceipt = null;
 let editorRescueBusy = false;
+let editorRescueFileCheck = 0;
+let editorRescueStoredCheck = 0;
 let imageBlockSize = "medium";
 let logoAnimationSetting = "living-nexus";
 let editorCaretAnimationSettings = normalizeEditorCaretAnimationSettings(null);
@@ -16672,6 +16674,7 @@ async function downloadEditorRescue(textOnly) {
   const fileStem = "memo-nexus-editor-rescue-" + crypto.randomUUID();
   const text = new Blob([body], { type: "text/plain;charset=utf-8" });
   editorRescueBusy = true;
+  editorRescueFileCheck += 1;
   zipButton.disabled = textButton.disabled = verifyButton.disabled = true;
   status.textContent = "救済ファイルを作成しています。";
   try {
@@ -16726,16 +16729,17 @@ async function verifyEditorRescueFile(event) {
   input.value = "";
   const receipt = editorRescueReceipt;
   if (!file || !receipt || editorRescueBusy) return;
+  const check = ++editorRescueFileCheck;
   const status = $("editorRescueStatus");
   status.textContent = "選択した救済ファイルを読み取っています。";
   try {
     const matches = file.size === receipt.size && await sha256FileBytes(file) === receipt.sha256;
-    if (editorRescueReceipt !== receipt || editorRescueBusy) return;
+    if (check !== editorRescueFileCheck) return;
     status.textContent = matches
       ? `救済ファイル照合済み。範囲は${receipt.coverage}です。復元未確認・最新性不明。`
       : `直前に出力した救済ファイルと一致しません。${receipt.name} を確認してください。`;
   } catch {
-    if (editorRescueReceipt === receipt && !editorRescueBusy) status.textContent = "選択した救済ファイルを読み取れませんでした。";
+    if (check === editorRescueFileCheck) status.textContent = "選択した救済ファイルを読み取れませんでした。";
   }
 }
 
@@ -16743,12 +16747,14 @@ async function checkEditorRescueStoredNote() {
   const note = currentNote();
   if (!protectedTrialStorage || !note) return;
   const status = $("editorRescueStoredStatus");
+  const check = ++editorRescueStoredCheck;
   const { id, revision } = note;
   const title = titleInput.value;
   const body = editor.value;
   status.textContent = "IndexedDBから本文を読み戻しています。";
   try {
     const stored = (await getStoredNoteSnapshots([id])).get(id);
+    if (check !== editorRescueStoredCheck) return;
     if (currentId !== id || currentNote()?.revision !== revision || titleInput.value !== title || editor.value !== body) {
       status.textContent = "照合中に編集対象が変わりました。もう一度照合してください。";
       return;
@@ -16760,7 +16766,7 @@ async function checkEditorRescueStoredNote() {
     const savedRevision = Number.isSafeInteger(stored?.revision) ? stored.revision : "不明";
     status.textContent = `編集中の内容またはrevisionが保存先と一致しません。編集側 ${revision ?? "不明"}、保存側 ${savedRevision}。`;
   } catch {
-    status.textContent = "保存先から本文を読み取れませんでした。";
+    if (check === editorRescueStoredCheck) status.textContent = "保存先から本文を読み取れませんでした。";
   }
 }
 
