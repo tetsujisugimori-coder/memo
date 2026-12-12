@@ -16653,8 +16653,8 @@ async function downloadEditorRescue(textOnly) {
   const capturedAt = Date.now();
   const title = titleInput.value;
   const body = editor.value;
-  const source = { id: note.id, revision: note.revision, collectionId: note.collectionId ?? null,
-    tags: [...(note.tags ?? [])] };
+  const source = { id: note.id, editorRevision: note.revision, revisionBasis: "editor-in-memory", durableRevision: null,
+    collectionId: note.collectionId ?? null, tags: [...(note.tags ?? [])] };
   const displayed = currentAttachments.filter(row => row.memoId === note.id);
   const pending = [...(editorRescuePendingFiles.get(note.id) ?? [])];
   const fileStem = "memo-nexus-editor-rescue-" + crypto.randomUUID();
