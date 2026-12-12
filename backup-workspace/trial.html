@@ -6,7 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
   <title>試験DBへの反映 | Memo-Nexus</title>
   <link rel="stylesheet" href="page.css">
-  <script defer src="../daily-trial-context.js?v=0.5.0-2"></script>
+  <script defer src="../daily-trial-context.js?v=0.5.0-4"></script>
   <script defer src="../markdown-fence-utils.js"></script>
   <script defer src="../export-utils.js"></script>
   <script defer src="../figure-metadata-utils.js"></script>
@@ -24,6 +24,17 @@
     <p><a href="trial-rescue.html">緊急救済と保存状況</a></p>
     <p>合成データ専用。<a href="index.html">隔離復元画面</a>で確定記録を照合し、隔離復元を完了してください。編集中の試験アプリと別タブを閉じてから進んでください。</p>
     <p>フォルダー接続・権限・同期設定は新しい試験DBで再設定します。編集中原稿とテーマは復旧資料に保持します。</p>
+    <section id="protected-transfer" hidden>
+      <h2>保護試験DBへ移行</h2>
+      <p>旧領域の原本を保持してください。通常編集候補を準備すると再取得番号が発行されます。その番号で移行元をもう一度取得し、移行元画面のSHA-256と共に入力します。全ての編集元を停止したまま照合・切替してください。</p>
+      <p><a href="index.html">移行受付と隔離世代の確認</a></p>
+      <pre id="transfer-summary" aria-live="polite"></pre>
+      <button id="transfer-prepare" disabled>通常編集候補を作成して全件照合</button>
+      <label>再取得ファイル <input id="transfer-recheck" type="file" accept=".mnbackup" disabled></label>
+      <label>再取得ファイルのSHA-256 <input id="transfer-recheck-digest" autocomplete="off" disabled></label>
+      <label><input id="transfer-approve" type="checkbox" disabled>旧領域を保持し、全ての編集元を停止しました。今回の候補への切替を承認します</label>
+      <button id="transfer-apply" disabled>照合して通常編集への切替を確定</button>
+    </section>
     <section>
       <button id="prepare" disabled>退避して反映前の差分を確認</button>
       <pre id="difference"></pre>

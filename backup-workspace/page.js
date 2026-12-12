@@ -5,6 +5,7 @@ import {
   isTransfer,
   requireFreshProfile,
   previewTransfer,
+  requestEditorTransfer,
   openWorkspace,
   currentWorkspace,
   inspectAndConfirm,
@@ -195,7 +196,9 @@ action("start-transfer", "click", async () => {
   await requireFreshProfile();
   if ((await currentWorkspace(await workspace())).id !== null)
     throw new Error("移行先の隔離領域は既に使用されています");
-  targetRequest = crypto.randomUUID();
+  targetRequest = globalThis.MemoNexusDailyTrial?.protectedOrigin
+    ? await requestEditorTransfer(await workspace())
+    : crypto.randomUUID();
   $("target-request").textContent = targetRequest;
   $("status").textContent = "この番号を移行元の画面に入力してください。";
 });
@@ -248,7 +251,9 @@ action("confirm", "click", async () => {
   await inspect();
   if (rescuePackage === rescue && rescue) rescueExport = rescue.file;
   rescuePackage = null;
-  $("status").textContent = "復元完了・読戻し一致　" + receipt.id;
+  $("status").textContent = "復元完了・読戻し一致　" + receipt.id +
+    (isTransfer(p.incoming.manifest) && globalThis.MemoNexusDailyTrial?.protectedOrigin
+      ? "。保護試験DBへの反映画面から通常編集候補の照合へ進んでください。" : "");
 });
 action("inspect", "click", async () => {
   if (rescuePackage) invalidatePlan();

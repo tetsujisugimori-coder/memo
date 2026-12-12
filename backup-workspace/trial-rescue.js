@@ -84,7 +84,7 @@ export async function inventory() {
   const side = readSide(trial.pointerKey);
   const raw = side.value;
   const local = reference(raw);
-  let head, checkpoints, isolationGenerations;
+  let head, editorTransfer, checkpoints, isolationGenerations;
   let controlReadable = false;
   const issues = [];
   if (!side.ok) issues.push("ブラウザーの切替記録を読み取れません。");
@@ -92,11 +92,14 @@ export async function inventory() {
     try {
       const { result } = await readListed(archive, ["control", "checkpoints", "generations"], (tx, names) => ({
         head: names.includes("control") ? tx.objectStore("control").get(trial.switchHead) : null,
+        editorTransfer: trial.protectedOrigin && names.includes("control")
+          ? tx.objectStore("control").get(trial.editorTransferKey) : null,
         checkpoints: names.includes("checkpoints") ? tx.objectStore("checkpoints").getAllKeys(undefined, maxRows + 1) : null,
         generations: names.includes("generations") ? tx.objectStore("generations").count() : null,
       }));
       controlReadable = !!result?.head && !!result?.checkpoints;
       head = result?.head?.result;
+      editorTransfer = result?.editorTransfer?.result;
       checkpoints = result?.checkpoints?.result;
       isolationGenerations = result?.generations?.result;
       if (checkpoints?.length > maxRows) {
@@ -109,12 +112,18 @@ export async function inventory() {
       issues.push("隔離復旧の履歴を読み取れませんでした。");
     }
   }
-  const internal = reference(head?.raw);
+  const checkedTransfer = editorTransfer && await trial.requireReference().catch(() => null);
+  const confirmedTransfer = editorTransfer?.phase === "active" &&
+    checkedTransfer?.transfer?.ticket === editorTransfer.ticket &&
+    checkedTransfer.pointer.bank === editorTransfer.bank ? editorTransfer : null;
+  const internal = confirmedTransfer ? { bank: confirmedTransfer.bank,
+    generation: confirmedTransfer.generation, pending: false, previous: null } : reference(head?.raw);
   const after = readSide(trial.pointerKey);
   const sameReference = controlReadable && side.ok && after.ok && !!local && !!internal && head.generation === local.generation && raw === head.raw
     && after.value === raw
     && databases.some(({ name }) => name === local.bank);
-  if (!sameReference && (raw !== null || head !== undefined || databases.some(({ name }) => trial.validBank(name))))
+  if (!sameReference && !confirmedTransfer &&
+      (raw !== null || head !== undefined || databases.some(({ name }) => trial.validBank(name))))
     issues.push("切替先の正本は未確定です。各候補の内容を照合してください。");
   const bankReferences = [local, internal].filter(Boolean);
   const banks = databases.map(({ name, version }) => {
@@ -131,7 +140,9 @@ export async function inventory() {
   const estimate = await navigator.storage?.estimate?.().catch(() => null);
   return {
     checkedAt: new Date().toISOString(), banks, local, internal, sameReference, archive,
-    finalized: sameReference && !local.pending ? { ...local, sha256: await sha(new TextEncoder().encode(raw)) } : null,
+    finalized: confirmedTransfer ? { ...internal,
+      sha256: await sha(new TextEncoder().encode(JSON.stringify(confirmedTransfer))) }
+      : sameReference && !local.pending ? { ...local, sha256: await sha(new TextEncoder().encode(raw)) } : null,
     checkpoints: checkpoints?.filter((key) => typeof key === "string") ?? null,
     isolationGenerations: isolationGenerations ?? null, cacheNames,
     originUsage: estimate?.usage ?? null, issues,

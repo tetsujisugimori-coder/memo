@@ -1586,8 +1586,8 @@ function warnIfStorageRisky(localStorageAvailable, noteCount) {
   storageWarning.classList.remove("storage-warning-strong");
 }
 
-function restoreTheme() {
-  let savedTheme = "light";
+function restoreTheme(fallback = "light") {
+  let savedTheme = fallback;
   try {
     const storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
     if (storedTheme === "dark" || storedTheme === "light") {
@@ -2478,6 +2478,8 @@ async function openDb(signal) {
       trialDatabases = reference.databases;
       name = dailyTrial.workingName(reference.pointer);
       needsExistingTrial = reference.generation !== null;
+      if (reference.transfer?.phase === "active" && reference.transfer.theme)
+        restoreTheme(reference.transfer.theme);
     } catch (error) {
       throw migrationError(error.message);
     }

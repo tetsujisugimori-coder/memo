@@ -238,9 +238,46 @@ export function isTransfer(manifest) {
 export async function requireFreshProfile() {
   const trial = readTrialContext();
   const reference = await trial?.requireReference();
-  const bank = reference ? trial.workingName(reference.pointer) : sourceDB;
+  const bank = reference?.pointer.pendingTransfer ? trial.initialName :
+    reference ? trial.workingName(reference.pointer) : sourceDB;
   if (!indexedDB.databases || (reference?.databases ?? await indexedDB.databases()).some(row => row.name === bank))
     throw new Error("通常メモDBのない新規プロファイルで、このページを直接開いてください");
+}
+
+export async function requestEditorTransfer(db) {
+  const trial = readTrialContext();
+  if (!trial?.protectedOrigin) throw new Error("保護試験の移行先で受付を開始してください");
+  await requireFreshProfile();
+  // Serialize ticket issuance against startup and other destination requests.
+  return globalThis.MemoNexusSnapshotLock.capture(async locked => {
+    if (!locked) throw new Error("移行先の編集画面を閉じてください");
+    await requireFreshProfile();
+    const tx = db.transaction("control", "readwrite", { durability: "strict" });
+    const done = finished(tx);
+    const control = tx.objectStore("control");
+    const active = control.get("active");
+    const pending = control.get("pendingReadback");
+    const existing = control.get(trial.editorTransferKey);
+    let ticket;
+    existing.onsuccess = () => {
+      if (active.result || pending.result || (existing.result && existing.result.phase !== "requested")) {
+        tx.abort();
+        return;
+      }
+      ticket = existing.result?.ticket ?? crypto.randomUUID();
+      if (!existing.result) control.add({ ticket, phase: "requested" }, trial.editorTransferKey);
+    };
+    await done;
+    return ticket;
+  });
+}
+
+function transferIdentity(incoming, request) {
+  const [prefix, intended, capture, ...extra] = incoming.manifest.generation.split("/");
+  if (incoming.kind !== "complete" || prefix + "/" !== transferPrefix ||
+      intended !== request || !requestId.test(capture) || extra.length)
+    throw new Error("今回の受付番号・完全取得・移行元の世代を照合できません");
+  return incoming.manifest.generation;
 }
 
 export async function previewTransfer(db, file, request, digest) {
@@ -248,13 +285,35 @@ export async function previewTransfer(db, file, request, digest) {
   if (!requestId.test(request) || !/^[0-9a-f]{64}$/.test(digest))
     throw new Error("今回の受付番号と移行元に表示されたSHA-256が必要です");
   const incoming = await decode(file);
-  const [prefix, intended, capture, ...extra] = incoming.manifest.generation.split("/");
-  if (incoming.kind !== "complete" || prefix + "/" !== transferPrefix ||
-      intended !== request || !requestId.test(capture) || extra.length || await sha(file) !== digest)
+  const sourceGeneration = transferIdentity(incoming, request);
+  const bytes = await file.arrayBuffer();
+  if (await sha(bytes) !== digest)
     throw new Error("今回の受付番号・完全取得・移行元のSHA-256を照合できません");
-  const plan = await makePlan(db, incoming, { transfer: true });
+  const trial = readTrialContext();
+  let protectedTransfer;
+  if (trial?.protectedOrigin) {
+    const ticket = await get(db, "control", trial.editorTransferKey);
+    if (ticket?.phase !== "requested" || ticket.ticket !== request)
+      throw new Error("発行済みの移行受付番号と一致しません");
+    protectedTransfer = { ticket: request, sourceGeneration, archiveSha256: digest, bytes };
+  }
+  const plan = await makePlan(db, incoming, { transfer: true, protectedTransfer });
   if (plan.base.id !== null) throw new Error("移行先の隔離領域は既に使用されています");
   return plan;
+}
+
+export async function verifyEditorTransferSource(original, checkFile, checkDigest, transfer) {
+  const check = await decode(checkFile);
+  const generation = transferIdentity(check, transfer.recheckTicket);
+  if (!/^[0-9a-f]{64}$/.test(checkDigest) || await sha(checkFile) !== checkDigest)
+    throw new Error("移行元画面と再取得ファイルのSHA-256を照合できません");
+  if (!same(original.manifest.inventory, check.manifest.inventory) ||
+      !same(original.manifest.counts, check.manifest.counts)) {
+    throw Object.assign(new Error("移行元の再取得が変わりました。旧領域を保持して移行を保留しました"), {
+      code: "source-changed", sourceCheckGeneration: generation, sourceCheckSha256: checkDigest,
+    });
+  }
+  return { sourceCheckGeneration: generation, sourceCheckSha256: checkDigest };
 }
 async function materialize(state) {
   const attachments = [];
@@ -601,7 +660,7 @@ export async function commit(db, plan, approved, inputs, selectionIsCurrent = ()
 
 async function activatePlan(db, plan, inputs, selectionIsCurrent) {
   if (!selectionIsCurrent()) throw new Error("選んだ原稿が変更されました");
-  const { checkpoint, staged, recovery } = plan;
+  const { checkpoint, staged, recovery, protectedTransfer } = plan;
   const base = await checkDestination(db, plan.base);
   if (plan.transfer) await requireFreshProfile();
   if (recovery) {
@@ -616,18 +675,21 @@ async function activatePlan(db, plan, inputs, selectionIsCurrent) {
     throw new Error("退避物の照合に失敗しました");
   const { id, digest } = staged;
   const verified = await readStagedGeneration(db, id, digest);
-  const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite"),
+  const transferKey = protectedTransfer && readTrialContext().editorTransferKey;
+  const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite", { durability: "strict" }),
     done = finished(tx),
     control = tx.objectStore("control");
   let changed = false;
   const saved = tx.objectStore("checkpoints").get(checkpoint.id),
     stagedReadback = tx.objectStore("generations").get(id),
     pending = control.get("pendingReadback"),
+    ticket = transferKey ? control.get(transferKey) : null,
     active = control.get("active");
   active.onsuccess = () => {
     if (
       !selectionIsCurrent() || (active.result ?? null) !== base.id ||
-      pending.result ||
+      pending.result || (ticket && (!ticket.result ||
+        !same(ticket.result, { phase: "requested", ticket: protectedTransfer.ticket }))) ||
       !equalCheckpoint(saved.result, check) ||
       !equalGeneration(stagedReadback.result, verified)
     ) {
@@ -636,6 +698,12 @@ async function activatePlan(db, plan, inputs, selectionIsCurrent) {
       return;
     }
     control.put(id, "active");
+    if (protectedTransfer) {
+      const { bytes, ...proof } = protectedTransfer;
+      const archiveKey = "protected-source:" + proof.ticket;
+      tx.objectStore("checkpoints").add(bytes, archiveKey);
+      control.put({ ...proof, archiveKey, phase: "isolated", isolationGeneration: id, isolationDigest: digest }, transferKey);
+    }
     control.add(
       {
         previous: base.id,
@@ -682,6 +750,62 @@ function equalCheckpoint(actual, expected) {
   const bytes = new Uint8Array(expected);
   return new Uint8Array(actual).every((byte, index) => byte === bytes[index]);
 }
+
+export async function readVerifiedEditorTransfer(db, expected) {
+  const { editorTransferKey } = readTrialContext();
+  const transfer = await get(db, "control", editorTransferKey);
+  if (!transfer || !same(transfer, expected) ||
+      await get(db, "control", "pendingReadback") ||
+      (await get(db, "control", "active")) !== transfer.isolationGeneration)
+    throw new Error("移行候補の隔離世代を確認できません");
+  const verified = await get(db, "control", "verified:" + transfer.isolationGeneration);
+  if (verified?.status !== "COMMITTED" || verified.digest !== transfer.isolationDigest)
+    throw new Error("隔離世代を読み戻して確定してください");
+  const bytes = await get(db, "checkpoints", transfer.archiveKey);
+  if (!(bytes instanceof ArrayBuffer) || await sha(bytes) !== transfer.archiveSha256)
+    throw new Error("移行元の保管原本を確認できません");
+  const original = await decode(new Blob([bytes]));
+  if (transferIdentity(original, transfer.ticket) !== transfer.sourceGeneration)
+    throw new Error("移行元の保存世代が一致しません");
+  const generation = await readStagedGeneration(db, transfer.isolationGeneration, transfer.isolationDigest);
+  const state = hydrate(generation.data);
+  const isolated = await decode(await encode(state, generation.coverage, transfer.isolationGeneration));
+  if (isolated.kind !== "complete" || !same(original.manifest.inventory, isolated.manifest.inventory))
+    throw new Error("原本と隔離候補の全件照合が一致しません");
+  return { transfer, original, bytes, generation, state };
+}
+
+export async function advanceEditorTransfer(db, proof, next, sourceCheckBytes) {
+  const { editorTransferKey, editorActivationKey, pointerKey, switchHead } = readTrialContext();
+  const { transfer, bytes, generation } = proof;
+  const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite", { durability: "strict" });
+  const done = finished(tx);
+  const control = tx.objectStore("control");
+  const checkpoints = tx.objectStore("checkpoints");
+  const stored = control.get(editorTransferKey);
+  const pending = control.get("pendingReadback");
+  const active = control.get("active");
+  const head = control.get(switchHead);
+  const activation = control.get(editorActivationKey);
+  const verified = control.get("verified:" + transfer.isolationGeneration);
+  const original = checkpoints.get(transfer.archiveKey);
+  const isolated = tx.objectStore("generations").get(transfer.isolationGeneration);
+  isolated.onsuccess = () => {
+    if (!stored.result || !same(stored.result, transfer) || active.result !== transfer.isolationGeneration ||
+        pending.result || head.result || activation.result !== undefined || verified.result?.status !== "COMMITTED" ||
+        verified.result.digest !== transfer.isolationDigest ||
+        localStorage.getItem(pointerKey) !== null || !equalCheckpoint(original.result, bytes) ||
+        !equalGeneration(isolated.result, generation)) {
+      tx.abort();
+      return;
+    }
+    if (sourceCheckBytes) checkpoints.add(sourceCheckBytes, next.sourceCheckKey);
+    control.put(next, editorTransferKey);
+    if (next.phase === "active") control.add(next, editorActivationKey);
+  };
+  await done;
+}
+
 export async function inspectAndConfirm(db) {
   const actual = await currentWorkspace(db);
   if (!actual.id) return actual;

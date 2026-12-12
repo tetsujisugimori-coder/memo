@@ -1,5 +1,6 @@
 import { decode, emptyState, encode, same, sha, stores } from "./archive.js";
-import { exportActive, mergeProtected, openWorkspace } from "./storage.js";
+import { advanceEditorTransfer, exportActive, mergeProtected, openWorkspace, readVerifiedEditorTransfer,
+  verifyEditorTransferSource } from "./storage.js";
 
 const plans = new WeakMap();
 const allStores = [...stores, "local-config"];
@@ -118,7 +119,7 @@ async function verifiedCheckpoint(id, digest, file) {
 async function stageBank(name, state) {
   const db = await openBank(name, true);
   try {
-    const tx = db.transaction(allStores, "readwrite");
+    const tx = db.transaction(allStores, "readwrite", { durability: "strict" });
     const done = finish(tx);
     try {
       for (const store of stores) for (const row of state[store]) tx.objectStore(store).add(row);
@@ -170,6 +171,7 @@ async function publishReference(trial, expected, next) {
 export function prepareTrial() {
   return exclusive(async (trial, reference) => {
     const { pointer } = reference;
+    if (reference.transfer) throw new Error("この保存領域は保護移行専用です。移行の操作を選んでください。");
     if (pointer.pending) throw new Error("SAVE_UNKNOWN: 先の反映結果を確認してください。");
     const source = await isolationSource();
     const prior = await readPrior(pointer, trial);
@@ -203,6 +205,7 @@ export function commitTrial(plan, approved) {
   if (!verified || approved !== true) throw new Error("現在の計画と明示的な承認が必要です。");
   plans.delete(plan);
   return exclusive(async (trial, reference) => {
+    if (reference.transfer) throw new Error("この保存領域は保護移行専用です。");
     const { base, bank, digest, sourceDigest } = verified;
     const { pointer } = reference;
     if (reference.raw !== base.raw || (await readPrior(pointer, trial)).digest !== plan.checkpointSha256 ||
@@ -231,6 +234,7 @@ async function confirmPointer(trial, reference) {
 
 export function resolveTrial(restorePrevious) {
   return exclusive(async (trial, reference) => {
+    if (reference.transfer) throw new Error("保護移行の確定済みデータは旧領域へ戻せません。");
     const { pointer } = reference;
     const pending = pointer.pending;
     if (!pending) throw new Error("確認待ちの反映はありません。");
@@ -240,5 +244,71 @@ export function resolveTrial(restorePrevious) {
     if (previous?.bank !== pending.previous || (await readPrior(previous, trial)).digest !== pending.checkpointSha256)
       throw new Error("旧DBと退避物が一致しません。両方の試験DBを保持しました。");
     await publishReference(trial, reference, previous);
+  });
+}
+
+export function prepareTransferredEditor() {
+  return exclusive(async (_trial, { transfer }) => {
+    if (!["isolated", "staging", "prepared"].includes(transfer?.phase))
+      throw new Error("今回の隔離世代を移行先で確定してください。");
+    const workspace = await openWorkspace();
+    try {
+      const source = await readVerifiedEditorTransfer(workspace, transfer);
+      const digest = await sha(await encode(source.state, coverage, "daily-trial-state"));
+      if (transfer.phase === "prepared" && (await snapshot(transfer.bank)).digest === digest &&
+          transfer.bankDigest === digest) return transfer;
+      const bank = "memo-nexus-daily-trial-" + crypto.randomUUID();
+      const staging = { ...transfer, phase: "staging", bank, bankDigest: digest };
+      await advanceEditorTransfer(workspace, source, staging);
+      await stageBank(bank, source.state);
+      if ((await snapshot(bank)).digest !== digest)
+        throw new Error("通常編集候補の全件照合が一致しません。");
+      const prepared = { ...staging, phase: "prepared", recheckTicket: crypto.randomUUID() };
+      await advanceEditorTransfer(workspace, { ...source, transfer: staging }, prepared);
+      return prepared;
+    } finally {
+      workspace.close();
+    }
+  });
+}
+
+export function commitTransferredEditor(prepared, checkFile, checkDigest, approved) {
+  if (!prepared || approved !== true)
+    throw new Error("移行元の静止と切替の明示承認が必要です。");
+  return exclusive(async (_trial, { transfer }) => {
+    if (transfer?.phase !== "prepared" || !same(transfer, prepared))
+      throw new Error("切替予定の受付番号または世代が変わりました。");
+    const workspace = await openWorkspace();
+    try {
+      const source = await readVerifiedEditorTransfer(workspace, transfer);
+      let sourceCheck;
+      try {
+        sourceCheck = await verifyEditorTransferSource(source.original, checkFile, checkDigest, transfer);
+      } catch (error) {
+        if (error.code !== "source-changed") throw error;
+        const evidence = await checkFile.arrayBuffer();
+        if (await sha(evidence) !== error.sourceCheckSha256) throw new Error("再取得内容を読み直してください。");
+        await advanceEditorTransfer(workspace, source, { ...transfer, phase: "held",
+          sourceCheckGeneration: error.sourceCheckGeneration, sourceCheckSha256: error.sourceCheckSha256,
+          sourceCheckKey: "protected-source-change:" + transfer.ticket }, evidence);
+        throw error;
+      }
+      const candidate = await snapshot(transfer.bank);
+      if (candidate.digest !== transfer.bankDigest ||
+          candidate.digest !== await sha(await encode(source.state, coverage, "daily-trial-state")))
+        throw new Error("通常編集候補の全件照合が一致しません。");
+      const sourceCheckBytes = await checkFile.arrayBuffer();
+      if (await sha(sourceCheckBytes) !== sourceCheck.sourceCheckSha256)
+        throw new Error("移行元の再取得ファイルが変わりました。");
+      const active = { ...transfer, ...sourceCheck, phase: "active", generation: 1, theme: candidate.state.theme,
+        sourceCheckKey: "protected-source-check:" + transfer.ticket };
+      await advanceEditorTransfer(workspace, source, active, sourceCheckBytes);
+      const confirmed = await context().requireReference();
+      if (!same(confirmed.transfer, active))
+        throw new Error("SAVE_UNKNOWN: 切替結果を読み戻せません。移行候補を保持してください。");
+      return active;
+    } finally {
+      workspace.close();
+    }
   });
 }

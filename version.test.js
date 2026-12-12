@@ -66,9 +66,8 @@ test("全ローカルCSS・JavaScriptを0.5.0のキャッシュ識別子で読�
   for (const asset of ["note-conflict-ui.js", "note-conflict.css"]) {
     assert.deepEqual(assetVersions.filter(item => item.path === asset).map(item => item.version), ["0.5.0-2"]);
   }
-  for (const asset of ["note-conflict-store.js", "daily-trial-context.js"]) {
-    assert.deepEqual(assetVersions.filter(item => item.path === asset).map(item => item.version), ["0.5.0-3"]);
-  }
+  assert.deepEqual(assetVersions.filter(item => item.path === "note-conflict-store.js").map(item => item.version), ["0.5.0-3"]);
+  assert.deepEqual(assetVersions.filter(item => item.path === "daily-trial-context.js").map(item => item.version), ["0.5.0-4"]);
   assert.match(html, /feature-palette\.js\?v=0\.5\.0-2/);
   assert.match(html, /report-print\.css\?v=0\.5\.0-3/);
 });
