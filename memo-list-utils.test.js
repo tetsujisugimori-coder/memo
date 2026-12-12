@@ -106,7 +106,7 @@ test("登録制タグUIと右サイドバーのタグタブを保存・解除処
   assert.match(app, /button\.className = "tag-list-item"/);
   assert.match(app, /buildMemoListView\(notes, selectedCollectionId, selectedTagFilter\)/);
   assert.match(readFunctionSource("clearTagFilter"), /applyTagFilter\(null\)/);
-  assert.match(app, /tags: normalizeTagIds\(draft\.tags \|\| existingNote\?\.tags\)/);
+  assert.match(readFunctionSource("saveCurrentDraftMirror"), /tags: normalizeTagIds\(note\.tags\)/);
 });
 
 test("タグ作成・色変更ダイアログはキーボード操作可能な固定パレットを使う", () => {

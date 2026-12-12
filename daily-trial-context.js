@@ -2,6 +2,8 @@
   const enabled = location.protocol === "http:" && location.hostname === "127.0.0.1" &&
     location.pathname.startsWith("/__memo_daily_trial__/");
   if (!enabled) return;
+  const protectedTrialOrigin = "http://127.0.0.1:48722";
+  const protectedOrigin = location.origin === protectedTrialOrigin;
   const pointerKey = "memo-nexus-daily-trial-pointer-v1";
   const initialName = "memo-nexus-daily-trial-initial";
   const isolationName = "memo-nexus-isolated-restore-v1";
@@ -89,6 +91,6 @@
   }
   const draftKey = (bank) => "memo-nexus-current-draft:" + bank;
   const recoveryMetadataKey = "trial-recovery-v1";
-  scope.MemoNexusDailyTrial = Object.freeze({ enabled, initialName, isolationName, stagingWitness,
+  scope.MemoNexusDailyTrial = Object.freeze({ enabled, protectedOrigin, initialName, isolationName, stagingWitness,
     workingName, validBank, pointerKey, draftKey, recoveryMetadataKey, requireReference, switchHead, referenceVersion: 1, inventory });
 })(globalThis);

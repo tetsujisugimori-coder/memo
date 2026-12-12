@@ -116,13 +116,19 @@ async function run() {
     await src.evaluate(async id => {
       const t = db.transaction("notes","readwrite"), store = t.objectStore("notes");
       const q = store.get(id);
-      q.onsuccess = () => store.put({...q.result, body:"older fixture", updatedAt:1, bodyUpdatedAt:1});
+      q.onsuccess = () => store.put({...q.result, body:"confirmed body with skewed clock", revision:q.result.revision+1, updatedAt:1, bodyUpdatedAt:1});
       await new Promise((ok,no) => {t.oncomplete=ok;t.onabort=()=>no(t.error);});
     }, sample);
     check("locally issued archive with witnessed empty history qualifies", await pick(src,issued) === "verified");
-    await src.locator("#confirmBackupPreviewBtn").click();
-    await src.waitForFunction(() => activeBackupPreview?.committed);
-    check("verified update writes intended body", await src.evaluate(async id => (await getStoredNotes()).find(n=>n.id===id).body === "version in the ZIP",sample));
+    check("a misleading backup timestamp cannot enable a same-ID replacement", await src.locator("#confirmBackupPreviewBtn").isDisabled());
+    check("past body can be inspected in quarantine", await src.locator("#backupRescueLink").isVisible());
+    const protectedImport = await src.evaluate(async id => {
+      const read = async () => (await getStoredNotes()).find(note => note.id === id);
+      const before = await read();
+      const report = await applyPortableBackupImport(activeBackupPreview.plan);
+      return !report.saved && before.body === "confirmed body with skewed clock" && JSON.stringify(await read()) === JSON.stringify(before);
+    }, sample);
+    check("witnessed backup preserves exact current note and revision", protectedImport);
     await src.locator("#cancelBackupPreviewBtn").click();
     src.on("dialog", d => d.accept());
     await src.evaluate(async id => {await moveMemosToTrash([id]);await permanentlyDeleteMemos([id]);},sample);

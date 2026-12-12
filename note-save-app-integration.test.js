@@ -43,7 +43,7 @@ const openNoteSource = sourceBetween("function openNote(id)", "async function in
 const saveCoreSource = sourceBetween("function currentNote()", "function handleNoteSaveStateChange");
 const saveHandlersSource = sourceBetween("function handleNoteSaveStateChange", "function popoutUrlForMemo");
 const memoLinkRenameSyncSource = sourceBetween("function rememberProcessedMemoLinkRenameSync", "async function refreshMemoFromOtherWindow");
-const draftMirrorHelpersSource = sourceBetween("function scheduleDraftMirror", "// IndexedDBより新しいドラフト");
+const draftMirrorHelpersSource = sourceBetween("function scheduleDraftMirror", "// 起動時は原稿ミラー");
 const scheduleSaveSource = sourceBetween("function scheduleSave(", "function captureUndoSnapshot");
 const typingInputSource = sourceBetween("function handleTitleTypingInput", "function shouldForceUndoSnapshot");
 const updateTagsSource = sourceBetween("async function updateCurrentNoteTags", "function setNoteTagStatus");
@@ -339,6 +339,7 @@ function createHarness({
     replaceStoredNoteForHarness: (note) => storedNotesById.set(note.id, structuredClone(note)),
     notifyMemoLinkRenamed: (message) => memoLinkRenameNotifications.push(structuredClone(message)),
     localFs: localFsDriver || defaultLocalFsDriver,
+    protectedTrialStorage: false,
     MemoNexusTypingDerivedUiScheduler: typingDerivedUiScheduler,
     ensureTags,
     setTimeout(callback) {

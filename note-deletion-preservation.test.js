@@ -15,6 +15,8 @@ function harness(fault = {}) {
   const drafts = new Map([['N', draft]]), mirrors = new Map([['N', draft]]), notices = [], renders = [];
   const ctx = { noteSaveFoundation: foundation, noteConflictStore: store, noteSaveBases: new Map(), noteConflictStates: new Map(),
     noteConflictOwnerId: 'synthetic-tab', noteConflictAttemptId: (note) => `attempt-${note.body}`, cloneNoteSnapshot: structuredClone,
+    Blob, sha256FileBytes: async (blob) => require('node:crypto').createHash('sha256').update(await blob.text()).digest('hex'),
+    withNormalizedMemoTags: (record) => record, withNormalizedFlag: (record) => record,
     orphanConflictSelection: null, failedDeletedDraftRecoveries: new Map(), noteLiveDrafts: drafts, noteForSave: (id) => drafts.get(id), noteSaveBeforeBodies: new Map(), noteSaveUiChanges: new Map(), memoLinkRenameSaveTasks: new Map(), selectedMemoIds: new Set(), typingPerformanceEnabled: false,
     clearScheduledNoteSave() {}, removeDraftMirrorForNote: (id) => mirrors.delete(id),
     localStorage: { getItem: () => mirrors.has('N') ? JSON.stringify(mirrors.get('N')) : null }, DRAFT_STORAGE_KEY: 'synthetic',
@@ -52,21 +54,20 @@ for (const [name, fault] of [['quota', { failStore: 'note-conflicts' }], ['abort
   });
 }
 for (const fail of [false, true]) {
-  test(`tombstoned startup mirror ${fail ? 'failure retains mirror and exportable text' : 'is preserved before mirror removal'}`, async () => {
+  test(`tombstoned startup mirror ${fail ? 'failure retains mirror and exportable text' : 'is preserved without touching the original mirror'}`, async () => {
     const h = harness(fail ? { failStore: 'note-conflicts' } : {});
-    Object.assign(h.ctx, { notes: [], Date, console, DRAFT_MAX_AGE_MS: 100000, UNCLASSIFIED_COLLECTION_ID: 'default',
-      collectionExists: () => false, timestampValue: (value) => Number(value) || null, normalizeTagIds: () => [],
-      persistIncomingNote: async () => { throw Object.assign(new Error('deleted'), { code: 'NOTE_PERMANENTLY_DELETED', noteId: 'N' }); } });
+    h.ctx.notes = [];
+    h.db.data.get('note-tombstones').set('N', { noteId: 'N', deletionId: 'past-delete' });
     const start = source.indexOf('async function restoreCurrentDraftMirror');
     vm.runInContext(source.slice(start, source.indexOf('// 削除したメモが次回起動時', start)), h.ctx);
     assert.equal(await h.ctx.restoreCurrentDraftMirror(), null);
     assert.equal(h.db.data.get('notes').size, 0);
     if (fail) {
       assert.equal(h.mirrors.get('N').body, h.draft.body);
-      assert.equal(h.renders.at(-1).state.preserved, false);
-      assert.equal(h.renders.at(-1).state.recovery.draft.body, h.draft.body);
+      assert.equal(h.ctx.orphanConflictSelection.preserved, false);
+      assert.equal(h.ctx.orphanConflictSelection.recovery.draft.body, h.draft.body);
     } else {
-      assert.equal(h.mirrors.size, 0);
+      assert.equal(h.mirrors.size, 1);
       assert.equal([...h.db.data.get('note-conflicts').values()].find(row => row.kind === 'memo-conflict-draft').body, h.draft.body);
     }
   });
@@ -180,7 +181,7 @@ for (const fail of [false, true]) {
       editorCard: { hidden: true }, popoutUnavailable: { hidden: true },
       noteConflictRenderSequence: 0, noteConflictResolutions: new Map(), featurePalette: null,
       isMobileWritingMode: () => false, getStoredNoteSnapshots: async () => new Map(),
-      DRAFT_MAX_AGE_MS: 100000, registerNoteSaveState() {},
+      registerNoteSaveState() {},
       persistIncomingNote() { throw Error('must not recreate missing note'); } });
     h.ctx.noteConflictUi = { render: model => h.renders.push(model) };
     h.ctx.ensureNoteConflictUi = () => h.ctx.noteConflictUi;

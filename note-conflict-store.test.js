@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { revisionOf, conflictRecords, installStore, writeNote, validRecovery } = require("./note-conflict-store.js");
+const { revisionOf, conflictRecords, installStore, writeNote, validRecovery, preserveDraftMirror } = require("./note-conflict-store.js");
 const { createNoteSaveFoundation, createSaveRequest } = require("./note-save-foundation.js");
 
 // Fault-model tests only; actual browser schedules are tested separately without
@@ -115,6 +115,22 @@ test("recovery quota failure aborts whole transaction and never reports preserva
   await assert.rejects(write(db, editB), (error) => error.code === "NOTE_CONFLICT_PRESERVATION_FAILED" && !error.preserved && error.cause.name === "QuotaExceededError");
   assert.deepEqual(db.data.get("notes").get("memo"), editA);
   assert.equal(db.data.get("note-conflicts").size, 0);
+});
+
+test("startup mirror records comparison and candidate in one transaction without updating the confirmed note", async () => {
+  const db = database([baseline]);
+  const options = { database: db, note: editA, base: baseline, requestId: "mirror-fixture", ownerId: "tab",
+    matchesCommitted: (confirmed, attempt) => confirmed.body === attempt.body };
+  const preserved = await preserveDraftMirror(options);
+  assert.deepEqual(preserved.committed, baseline);
+  assert.equal(preserved.records.draft.body, editA.body);
+  assert.equal(preserved.records.receipt.committedRevision, baseline.revision);
+  assert.deepEqual(await preserveDraftMirror(options), preserved);
+  assert.equal(db.data.get("note-conflicts").size, 2);
+  assert.deepEqual(db.data.get("notes").get("memo"), baseline);
+  assert.deepEqual(db.transactions[0], { names: ["notes", "note-conflicts"], mode: "readwrite" });
+  const matching = await preserveDraftMirror({ ...options, note: baseline });
+  assert.equal(matching.records, undefined);
 });
 test("request success followed by abort is not a commit and never advances foundation saved state", async () => {
   const db = database([baseline], { abortAfterRequestSuccess: true });

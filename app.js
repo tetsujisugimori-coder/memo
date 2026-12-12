@@ -12,6 +12,8 @@ const LOCAL_CONFIG_STORE_NAME = "local-config";
 const TAG_STORE_NAME = "tags";
 const TOMBSTONE_STORE_NAME = "note-tombstones";
 const DB_VERSION = 8;
+const protectedTrialStorage = globalThis.MemoNexusDailyTrial?.protectedOrigin === true;
+const protectedTrialFolderMessage = "保護試験では既存の外部保存先への接続を停止しています。必要な資料はダウンロードして照合してください。";
 const APP_VERSION = "0.5.0";
 const APP_LABEL = "Bridge Update";
 const APP_BUILD = "2026-08-19";
@@ -30,7 +32,6 @@ const IMAGE_BLOCK_SIZE_STORAGE_KEY = "memo-nexus-image-block-size";
 const LAYOUT_RESIZE_STORAGE_KEY = "memo-nexus-layout-widths";
 const LOGO_ANIMATION_STORAGE_KEY = "memo-nexus-logo-animation";
 const EDITOR_CARET_ANIMATION_STORAGE_KEY = "memo-nexus-editor-caret-animation";
-const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const UNDO_LIMIT = 50;
 const UNDO_INPUT_INTERVAL_MS = 800;
 const HIGHLIGHT_AUTO_MIN_RELEVANCE = 2;
@@ -354,7 +355,7 @@ const {
 } = window.MemoNexusTags;
 const { buildMemoListView } = window.MemoNexusMemoListUtils;
 const { buildMarkdownBundleImport, crc32, MAX_IMPORT_ZIP_BYTES, parseStoredZipEntries } = window.MemoNexusMarkdownBundleUtils;
-const { attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, parsePortableBackup } = window.MemoNexusBackupBundleUtils;
+const { buildPortableBackupFiles, isPortableBackup, parsePortableBackup } = window.MemoNexusBackupBundleUtils;
 const { parseFlaggedMarkdown, serializeNoteForMarkdown, withNormalizedFlag } = window.MemoNexusNoteFlagUtils;
 const {
   applyLocalSaveSuccess,
@@ -685,7 +686,6 @@ const cancelBackupPreviewBtn = $("cancelBackupPreviewBtn");
 const confirmBackupPreviewBtn = $("confirmBackupPreviewBtn");
 let backupImportSession = 0;
 let activeBackupPreview = null;
-const backupImportErrors = new WeakSet();
 const webClipBtn = $("webClipBtn");
 const webClipDialog = $("webClipDialog");
 const webClipForm = $("webClipForm");
@@ -1523,8 +1523,8 @@ async function init() {
   openNote(returnedNote?.id || restoredNote?.id || getTodayNote().id);
   // File System Access is optional. It must never gate readable IndexedDB data.
   startLocalFolderInitialization();
-  if (restoredNote && !returnedNote) {
-    setSaveStatusNotice("前回の編集中メモを復元しました");
+  if (restoredNote && !returnedNote && noteConflictStates.get(restoredDraftId)?.preserved) {
+    setSaveStatusNotice("前回の原稿候補を保全しました。現在の保存内容と比較できます。");
   }
   if (pendingFontSelection || fontSelectionMessage) {
     await openSettingsDialog();
@@ -2483,6 +2483,7 @@ async function openDb(signal) {
     }
     DRAFT_STORAGE_KEY = dailyTrial.draftKey(name);
     document.getElementById("dailyUseTrialNotice").hidden = false;
+    if (protectedTrialStorage) document.getElementById("protectedTrialStorageNotice").hidden = false;
   }
   let confirmedVersion = null;
   if (typeof indexedDB.databases === "function") {
@@ -3036,6 +3037,7 @@ function markLocalWorkspacePending() {
 }
 
 function localSupport() {
+  if (protectedTrialStorage) return { supported: false, reason: protectedTrialFolderMessage };
   return localFs.supportStatus(window);
 }
 
@@ -3111,6 +3113,10 @@ function canChangeLocalSaveFolder() {
 }
 
 function startLocalFolderInitialization() {
+  if (protectedTrialStorage) {
+    setLocalSaveState("unsupported", { errorMessage: protectedTrialFolderMessage }, { persist: false });
+    return;
+  }
   const epoch = ++localFolderInitEpoch;
   startupJournal.record("localFolderInitialization", "start");
   void startupResilience.withDeadline(
@@ -3445,7 +3451,7 @@ function localSaveBoundaryChanged(plans, expectedRevisionsAfterMetadata, liveNot
 }
 
 async function performLocalWorkspaceSave(reason = "change", request = createLocalSaveRequest(reason)) {
-  if (!localSaveSettings.enabled || !request.directoryHandle) return false;
+  if (protectedTrialStorage || !localSaveSettings.enabled || !request.directoryHandle) return false;
   if (!localSavePermissionIsApproved() || !localSaveRequestIsCurrent(request)) return false;
   let permission;
   try {
@@ -3729,6 +3735,7 @@ async function runLocalGeneration(save) {
     unknown: "この端末の保存意図・フォルダー参照と照合できません。"
   };
   try {
+    if (protectedTrialStorage) throw new Error(protectedTrialFolderMessage);
     if (!db || dbConnectionClosedForUpgrade || startupRecoveryActive || !navigator.locks?.request ||
         typeof window.showDirectoryPicker !== "function") throw new Error("この環境では世代保存の開始・照合ができません。");
     if (save && !window.confirm("保存済みメモの移植用データを、新規の空フォルダーへ保存します。この操作は現在登録されている旧保存先への新版の新規書込みを停止します。旧保存先とその配下を避け、他の端末・同期アプリが書き込まない専用フォルダーを選んでください。未保存原稿や削除履歴は移植用データの対象外です。")) return;
@@ -4974,8 +4981,8 @@ function forceFlushDraftMirror(noteId = currentId) {
   return globalThis.MemoNexusDraftMirrorScheduler?.forceFlush(noteId, note?.revision) || false;
 }
 
-// IndexedDBより新しいドラフトだけを復元し、古すぎるものは削除します。
-async function restoreCurrentDraftMirror(signal, onlyNoteId = null, { preserveOnly = false } = {}) {
+// 起動時は原稿ミラーを比較候補として保全し、正本への反映は所有者の再編集と保存で行います。
+async function restoreCurrentDraftMirror(signal, onlyNoteId = null) {
   let rawDraft;
   try {
     rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
@@ -4994,87 +5001,39 @@ async function restoreCurrentDraftMirror(signal, onlyNoteId = null, { preserveOn
     return null;
   }
 
-  if (!draft || typeof draft !== "object" || !draft.id || (onlyNoteId && draft.id !== onlyNoteId)) return null;
-  if (preserveOnly) {
-    const preserved = await preservePermanentlyDeletedDraft(draft, draft.conflictBase, draft.conflictRequestId);
-    if (preserved) removeDraftMirrorForNote(draft.id);
-    return null;
-  }
-
-  const now = Date.now();
-  const draftSavedAt = Number(draft.draftSavedAt);
-  if (Number.isFinite(draftSavedAt) && now - draftSavedAt >= DRAFT_MAX_AGE_MS) {
-    try {
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
-      console.log("Old draft mirror removed", { id: draft.id });
-    } catch (error) {
-      console.warn("Old draft mirror removal failed", error);
-    }
-    return null;
-  }
-
-  const existingNote = notes.find((note) => note.id === draft.id);
-  if (existingNote) {
-    const mirrorFields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
-    const sameMirror = (candidate) => mirrorFields.every((field) => JSON.stringify(candidate?.[field]) === JSON.stringify(draft[field]));
-    if (sameMirror(existingNote)) return draft.id;
-    // A shared mirror cannot be silently rebased onto the just-read database.
-    const existingRecovery = await noteConflictStore.readDrafts(db, draft.id);
-    signal?.throwIfAborted();
-    if (existingRecovery.some((row) => row.body === draft.body && row.title === draft.title && sameMirror(row.snapshot))) return draft.id;
-    const base = Object.hasOwn(draft, "conflictBase") ? draft.conflictBase : undefined;
-    const { conflictBase, conflictRequestId, draftSavedAt: mirrorSavedAt, ...incomingDraft } = draft;
-    const attempted = { ...existingNote, ...incomingDraft, revision: Math.max(normalizeNoteRevision(existingNote.revision) + 1, normalizeNoteRevision(draft.revision)) };
-    try {
-      await putNote(attempted, { preserveStoredCodexThread: true, expectedBase: base,
-        conflictRequestId: draft.conflictRequestId || crypto.randomUUID() });
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (!error?.conflictDetected) throw error;
-      noteConflictStates.set(draft.id, { recovery: error.recovery, preserved: error.preserved });
-      return draft.id;
-    }
-    return draft.id;
-  }
-  if (existingNote && (!Number.isFinite(draftSavedAt) || draftSavedAt <= (timestampValue(existingNote.updatedAt) ?? 0))) {
-    return null;
-  }
-
-  const draftUpdatedAt = timestampValue(draft.updatedAt);
-  const restoredUpdatedAt = Math.max(
-    draftUpdatedAt ?? 0,
-    Number.isFinite(draftSavedAt) ? draftSavedAt : now
-  );
-  const restoredNote = {
-    ...(existingNote || {}),
-    id: draft.id,
-    title: String(draft.title || "無題メモ"),
-    body: String(draft.body || ""),
-    collectionId: collectionExists(draft.collectionId || existingNote?.collectionId)
-      ? (draft.collectionId || existingNote.collectionId)
-      : UNCLASSIFIED_COLLECTION_ID,
-    deletedAt: draft.deletedAt || existingNote?.deletedAt || null,
-    createdAt: draft.createdAt || existingNote?.createdAt || now,
-    bodyUpdatedAt: draft.bodyUpdatedAt || restoredUpdatedAt,
-    updatedAt: restoredUpdatedAt,
-    isFlagged: Boolean(draft.isFlagged),
-    tags: normalizeTagIds(draft.tags || existingNote?.tags)
+  if (!draft || typeof draft.id !== "string" || !draft.id || (onlyNoteId && draft.id !== onlyNoteId)
+      || typeof draft.body !== "string" || typeof draft.title !== "string") return null;
+  const { conflictBase, conflictRequestId, draftSavedAt, ...note } = draft;
+  const mirrorFields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
+  const matchesCommitted = (committed, candidate) => {
+    const normalized = withNormalizedMemoTags(withNormalizedFlag(committed));
+    return mirrorFields.every((field) => JSON.stringify(normalized[field]) === JSON.stringify(candidate[field]));
   };
-
+  // The raw mirror hash allows repeated startup and identifies the exact candidate even for legacy mirrors.
+  const requestId = `mirror-${await sha256FileBytes(new Blob([JSON.stringify(rawDraft)]))}`;
+  let committed, records;
   try {
-    await persistIncomingNote(restoredNote);
+    ({ committed, records } = await noteConflictStore.preserveDraftMirror({ database: db, note, base: conflictBase,
+      requestId, ownerId: noteConflictOwnerId, matchesCommitted, signal }));
   } catch (error) {
     signal?.throwIfAborted();
-    if (error?.code !== "NOTE_PERMANENTLY_DELETED") throw error;
-    const preserved = await preservePermanentlyDeletedDraft(restoredNote, draft.conflictBase, draft.conflictRequestId);
-    signal?.throwIfAborted();
-    noteSaveFoundation.finishPermanentDeletion([error.noteId || restoredNote.id], error.tombstone);
-    if (preserved) removeDraftMirrorForNote(restoredNote.id);
-    notes = notes.filter((note) => note.id !== restoredNote.id);
-    return null;
+    if (!error?.conflictDetected || !error.recovery) throw error;
+    committed = error.recovery.receipt.committedSnapshot;
+    const state = { recovery: error.recovery, preserved: false };
+    noteConflictStates.set(note.id, state);
+    if (!committed) {
+      failedDeletedDraftRecoveries.set(requestId, state);
+      orphanConflictSelection = state;
+    }
+    setSaveStatusNotice("原稿候補を保全できませんでした。比較画面から原稿を書き出してください。");
+    return committed ? note.id : null;
   }
-  console.log("Draft mirror restored", { id: restoredNote.id, title: restoredNote.title });
-  return restoredNote.id;
+  if (records) {
+    const state = { recovery: records, preserved: true };
+    if (committed) noteConflictStates.set(note.id, state);
+    else orphanConflictSelection = state;
+  }
+  return committed ? note.id : null;
 }
 
 // 削除したメモが次回起動時にドラフトから復活しないよう、一致する1件だけを消します。
@@ -5278,18 +5237,6 @@ function portableBackupConflictError() {
   return error;
 }
 
-function restoreMissingBackupAttachmentReferences(note, existingAttachments, missingAttachmentPaths) {
-  let body = String(note.body || "");
-  for (const assetPath of missingAttachmentPaths || []) {
-    const fileName = decodeURIComponent(String(assetPath).split("/").pop());
-    const existing = (existingAttachments || []).find((attachment) => `${attachment.id}.${attachmentExtension(attachment)}` === fileName);
-    if (!existing) continue;
-    const encodedPath = `../assets/${encodeURIComponent(fileName)}`;
-    body = body.replaceAll(`(${encodedPath})`, `(attachment://${existing.id})`).replaceAll(`(${assetPath})`, `(attachment://${existing.id})`);
-  }
-  return body === note.body ? note : { ...note, body };
-}
-
 async function createPortableBackupPlan(imported, fileName, digest) {
   const state = await readPortableBackupState(digest);
   const incomingIds = imported.notes.map(item => item.note.id);
@@ -5312,15 +5259,16 @@ async function createPortableBackupPlan(imported, fileName, digest) {
   const existingByNoteId = new Map(existingNotes.map((note) => [note.id, note]));
   const existingByCollectionId = new Map(existingCollections.map((collection) => [collection.id, collection]));
   const tombstoneIds = new Set(state[TOMBSTONE_STORE_NAME].map((item) => item.noteId));
-  const collectionUpdates = imported.collections.filter((collection) => !collection.isSystem && importedWins(existingByCollectionId.get(collection.id), collection));
+  const collectionUpdates = imported.collections.filter((collection) => !collection.isSystem && !existingByCollectionId.has(collection.id));
   const projectedCollections = new Map(existingByCollectionId);
   for (const collection of collectionUpdates) projectedCollections.set(collection.id, collection);
   window.MemoNexusBackupBundleUtils.validateCollectionTree(projectedCollections.values());
   const availableCollectionIds = new Set([...existingByCollectionId.keys(), ...collectionUpdates.map((collection) => collection.id), UNCLASSIFIED_COLLECTION_ID]);
   const skipped = [...imported.skipped];
   const keptExisting = [];
-  const importedNotePlans = [];
+  const notePlans = [];
   const noteDecisions = [];
+  const existingAttachmentOwners = new Set(state[ATTACHMENT_STORE_NAME].map(attachment => attachment.memoId));
   for (const plan of imported.notes) {
     const existing = existingByNoteId.get(plan.note.id);
     const detail = { id: plan.note.id, title: plan.note.title, incomingAt: plan.note.updatedAt, existingAt: existing?.updatedAt || null };
@@ -5329,47 +5277,29 @@ async function createPortableBackupPlan(imported, fileName, digest) {
       skipped.push(`notes/${plan.note.id}（完全削除済み）`);
       continue;
     }
-    if (!importedWins(existing, plan.note)) {
-      const existingTime = window.MemoNexusBackupBundleUtils.backupTimestamp(existing?.updatedAt);
-      const incomingTime = window.MemoNexusBackupBundleUtils.backupTimestamp(plan.note.updatedAt);
-      const reason = !Number.isFinite(existingTime) || !Number.isFinite(incomingTime)
-        ? "更新日時を比較できないため現在の内容を維持"
-        : existingTime === incomingTime ? "更新日時が同じため現在の内容を維持" : "現在の更新日時が新しいため維持";
+    if (existing) {
+      const reason = "同じIDの正本と添付を保持します。過去の原稿が必要な場合は隔離救済を使用してください";
       noteDecisions.push({ ...detail, kind: "keep", reason });
       keptExisting.push(plan.note.id);
       continue;
     }
+    if (existingAttachmentOwners.has(plan.note.id)) throw new Error("保存先に所有メモを確認できない添付があるため、隔離救済を使用してください");
     const note = normalizedBackupNote(plan.note, availableCollectionIds);
-    const previousRevision = noteConflictStore.revisionOf(existing);
-    if (previousRevision === undefined || previousRevision === Number.MAX_SAFE_INTEGER) throw new Error("保存先のrevisionを安全に更新できません");
-    note.revision = Math.max(note.revision ?? 0, previousRevision === null ? 0 : previousRevision + 1);
-    noteDecisions.push({ ...detail, kind: existing ? "update" : "add", reason: existing ? "バックアップの更新日時が新しい" : "現在の保存データにないID" });
+    note.revision = 0;
+    noteDecisions.push({ ...detail, kind: "add", reason: "現在の保存データにないID" });
     if (plan.note.collectionId && note.collectionId === UNCLASSIFIED_COLLECTION_ID) skipped.push(`notes/${plan.note.id}（不明なコレクションを未分類へ移動）`);
-    importedNotePlans.push({
+    notePlans.push({
       note,
       attachments: plan.attachments || [],
       attachmentsComplete: plan.attachmentsComplete !== false,
       missingAttachmentPaths: plan.missingAttachmentPaths || []
     });
   }
-  const existingAttachmentsByMemo = new Map();
-  for (const plan of importedNotePlans) existingAttachmentsByMemo.set(plan.note.id, state[ATTACHMENT_STORE_NAME].filter((item) => item.memoId === plan.note.id));
-  const preservedAttachmentMemoIds = [];
-  const notePlans = importedNotePlans.map((plan) => {
-    const existingAttachments = existingAttachmentsByMemo.get(plan.note.id) || [];
-    if (plan.attachmentsComplete) return plan;
-    if (existingAttachments.length) {
-      preservedAttachmentMemoIds.push(plan.note.id);
-      skipped.push(`notes/${plan.note.id}（添付の一部を復元できないため既存添付を保持）`);
-    }
-    return { ...plan, note: restoreMissingBackupAttachmentReferences(plan.note, existingAttachments, plan.missingAttachmentPaths) };
-  });
-  const existingAssetsById = new Map(state[ATTACHMENT_STORE_NAME].map(item => [item.id, item]));
+  const existingAssetIds = new Set(state[ATTACHMENT_STORE_NAME].map(item => item.id));
   for (const plan of notePlans) {
     for (const asset of plan.attachments) {
-      const existing = existingAssetsById.get(asset.id);
-      if (existing && (existing.memoId !== plan.note.id || !plan.attachmentsComplete)) {
-        throw new Error("端末内の添付IDまたは所有メモが競合しています");
+      if (existingAssetIds.has(asset.id)) {
+        throw new Error("端末内の添付IDが競合しています。隔離救済を使用してください");
       }
     }
   }
@@ -5385,17 +5315,13 @@ async function createPortableBackupPlan(imported, fileName, digest) {
   const mergedTags = mergeTagDefinitionsFromNotes(mergedImportedTags, [...projectedNotesById.values()]);
   const existingTagIds = new Set(existingTags.map((definition) => definition.id));
   const importedTagIds = new Set(importedTags.map((definition) => definition.id));
-  const existingTagsById = new Map(existingTags.map((definition) => [definition.id, definition]));
-  const rawTagsById = new Map(state[TAG_STORE_NAME].map((definition) => [normalizeTagId(definition?.id ?? definition?.name), definition]));
-  const tagUpdates = mergedTags.filter((definition) => tagDefinitionChanged(existingTagsById.get(definition.id), definition)
-    || rawTagsById.get(definition.id)?.color !== definition.color);
+  const tagUpdates = mergedTags.filter((definition) => !existingTagIds.has(definition.id));
   const supplementedTagIds = tagUpdates.filter((definition) => !existingTagIds.has(definition.id) && !importedTagIds.has(definition.id));
-  const attachmentIds = attachmentIdsToReplace(notePlans, existingAttachmentsByMemo);
   const report = {
     notes: {
       restored: notePlans.length, total: imported.notes.length,
       added: noteDecisions.filter((item) => item.kind === "add").length,
-      updated: noteDecisions.filter((item) => item.kind === "update").length,
+      updated: 0,
       kept: keptExisting.length,
       skipped: noteDecisions.filter((item) => item.kind === "skip").length
         + imported.skipped.filter((item) => item.startsWith("notes/") && !item.includes(":")).length
@@ -5409,9 +5335,9 @@ async function createPortableBackupPlan(imported, fileName, digest) {
     },
     attachments: {
       restored: attachmentRecords.length,
-      replaced: attachmentIds.length,
+      replaced: 0,
       total: imported.notes.flatMap((plan) => plan.attachmentTotal ?? (plan.attachments || []).length).reduce((sum, count) => sum + count, 0),
-      preservedExisting: preservedAttachmentMemoIds.length
+      preservedExisting: keptExisting.filter(id => existingAttachmentOwners.has(id)).length
     },
     keptExisting,
     skipped
@@ -5419,12 +5345,12 @@ async function createPortableBackupPlan(imported, fileName, digest) {
   return {
     source,
     theme: imported.settings?.theme, digest, incomingIds, historyStatus,
-    baseline, attachmentComparison, existingNotes, existingCollections, existingTags, existingAttachmentsByMemo,
+    baseline, attachmentComparison,
     noteDecisions, collectionUpdates, tagUpdates, supplementedTagIds,
-    notePlans, oldAttachmentIds: attachmentIds, attachmentRecords, report,
+    notePlans, attachmentRecords, report,
     parsedCounts: { notes: imported.notes.length, collections: imported.collections.length, tags: importedTags.length,
       attachments: report.attachments.total },
-    hasChanges: Boolean(notePlans.length || collectionUpdates.length || tagUpdates.length || attachmentIds.length || attachmentRecords.length)
+    hasChanges: Boolean(notePlans.length || collectionUpdates.length || tagUpdates.length)
   };
 }
 
@@ -5446,7 +5372,7 @@ function appendBackupPreviewSection(title, lines, open = false) {
 function renderPortableBackupPreview(plan) {
   backupPreviewContent.replaceChildren();
   const { source, parsedCounts, noteDecisions } = plan;
-  document.getElementById("backupRescueLink").hidden = plan.historyStatus === "verified";
+  document.getElementById("backupRescueLink").hidden = plan.historyStatus === "verified" && !plan.report.keptExisting.length;
   if (plan.historyStatus !== "verified") {
     const reason = document.createElement("p");
     reason.textContent = plan.historyStatus === "inconsistent"
@@ -5477,38 +5403,26 @@ function renderPortableBackupPreview(plan) {
   const coverage = document.createElement("p");
   coverage.textContent = "完全削除履歴、競合原稿、フォルダーのアクセス権、接続情報はZIPから復元できません。";
   backupPreviewContent.append(coverage);
-  const labels = { add: "追加するメモ", update: "更新するメモ", keep: "現在の内容を維持するメモ", skip: "保護によりスキップするメモ" };
+  const labels = { add: "追加するメモ", keep: "現在の内容を維持するメモ", skip: "保護によりスキップするメモ" };
   for (const [kind, label] of Object.entries(labels)) {
     appendBackupPreviewSection(label, noteDecisions.filter((item) => item.kind === kind).map((item) =>
-      `${item.title}（ID: ${item.id}）: ${item.reason}${item.kind === "update" || item.kind === "keep" ? `。バックアップ: ${item.incomingAt || "日時なし"}／現在: ${item.existingAt || "日時なし"}` : ""}`
-    ), kind === "add" || kind === "update");
+      `${item.title}（ID: ${item.id}）: ${item.reason}${item.kind === "keep" ? `。バックアップ: ${item.incomingAt || "日時なし"}／現在: ${item.existingAt || "日時なし"}` : ""}`
+    ), kind === "add");
   }
-  const collectionById = new Map(plan.existingCollections.map((item) => [item.id, item]));
-  appendBackupPreviewSection("コレクションの追加・更新", plan.collectionUpdates.map((item) =>
-    `${item.name}（ID: ${item.id}）: ${collectionById.has(item.id) ? "更新" : "追加"}`));
-  const tagById = new Map(plan.existingTags.map((item) => [item.id, item]));
+  appendBackupPreviewSection("コレクションの追加", plan.collectionUpdates.map((item) => `${item.name}（ID: ${item.id}）`));
   const supplemented = new Set(plan.supplementedTagIds.map((item) => item.id));
-  appendBackupPreviewSection("タグ定義の追加・変更・補完", plan.tagUpdates.map((item) =>
-    `${item.name}（ID: ${item.id}）: ${supplemented.has(item.id) ? "メモから補完" : tagById.has(item.id) ? "定義を変更。既存メモの表示にも影響する場合があります" : "追加"}`));
-  appendBackupPreviewSection("添付の追加・置換・保持・欠損", plan.notePlans.filter((item) =>
-    (plan.existingAttachmentsByMemo.get(item.note.id) || []).length || item.attachments.length || !item.attachmentsComplete
+  appendBackupPreviewSection("タグ定義の追加・補完", plan.tagUpdates.map((item) =>
+    `${item.name}（ID: ${item.id}）: ${supplemented.has(item.id) ? "メモから補完" : "追加"}`));
+  appendBackupPreviewSection("添付の追加・欠損", plan.notePlans.filter((item) =>
+    item.attachments.length || !item.attachmentsComplete
   ).map((item) => {
-    const oldCount = (plan.existingAttachmentsByMemo.get(item.note.id) || []).length;
     const incomingCount = item.attachments.length;
     const action = item.attachmentsComplete
-      ? `既存 ${oldCount}件を削除して ${incomingCount}件に置換`
-      : `欠損 ${item.missingAttachmentPaths.length}件。既存 ${oldCount}件は保持し、読めた ${incomingCount}件を追加`;
+      ? `${incomingCount}件を追加`
+      : `欠損 ${item.missingAttachmentPaths.length}件。読めた ${incomingCount}件を追加`;
     return `${item.note.title}（ID: ${item.note.id}）: ${action}`;
   }));
-  const oldNoteById = new Map(plan.existingNotes.map((item) => [item.id, item]));
-  appendBackupPreviewSection("ゴミ箱・所属コレクションの変更", plan.notePlans.flatMap((item) => {
-    const old = oldNoteById.get(item.note.id);
-    if (!old) return item.note.deletedAt ? [`${item.note.title}（ID: ${item.note.id}）: ゴミ箱内のメモとして追加`] : [];
-    const changes = [];
-    if (Boolean(old.deletedAt) !== Boolean(item.note.deletedAt)) changes.push(item.note.deletedAt ? "ゴミ箱へ移動" : "ゴミ箱から復元");
-    if (old.collectionId !== item.note.collectionId) changes.push(`所属を ${item.note.collectionId} へ変更`);
-    return changes.length ? [`${item.note.title}（ID: ${item.note.id}）: ${changes.join("、")}`] : [];
-  }));
+  appendBackupPreviewSection("ゴミ箱に追加するメモ", plan.notePlans.filter(({ note }) => note.deletedAt).map(({ note }) => note.title));
   appendBackupPreviewSection("注意事項・読み込めずスキップした項目", plan.report.skipped, plan.report.skipped.length > 0);
   if (!plan.hasChanges) {
     const noChange = document.createElement("p");
@@ -5521,46 +5435,14 @@ function renderPortableBackupPreview(plan) {
 }
 
 function portableBackupResultText(report) {
-  return `取り込みが完了しました。メモ追加 ${report.notes.added}件・更新 ${report.notes.updated}件・現在の内容を維持 ${report.notes.kept}件・スキップ ${report.notes.skipped}件、コレクション ${report.collections.restored}件、タグ ${report.tags.restored}件、添付追加 ${report.attachments.restored}件・置換に伴う削除 ${report.attachments.replaced}件を保存しました。${report.skipped.length ? ` 注意事項: ${report.skipped.join("、")}` : ""}`;
+  return `取り込みが完了しました。メモ追加 ${report.notes.added}件・現在の内容を維持 ${report.notes.kept}件・スキップ ${report.notes.skipped}件、コレクション ${report.collections.restored}件、タグ ${report.tags.restored}件、添付追加 ${report.attachments.restored}件を保存しました。${report.skipped.length ? ` 注意事項: ${report.skipped.join("、")}` : ""}`;
 }
 
 async function applyPortableBackupImport(plan) {
   if (plan.historyStatus !== "verified") throw portableBackupConflictError();
+  await applyPortableBackupTransaction(plan);
   if (!plan.hasChanges) {
-    await applyPortableBackupTransaction(plan, []);
     return { ...plan.report, saved: false };
-  }
-  const targetIds = plan.notePlans.map((item) => item.note.id);
-  for (const noteId of targetIds) {
-    if (!noteForSave(noteId)) continue;
-    const state = noteSaveFoundation.getState(noteId);
-    if (!state?.dirty && state?.lastError && backupImportErrors.has(state.lastError)) continue;
-    await flushScheduledNoteSave(noteId);
-    await waitForNoteSave(noteId);
-  }
-  const importedPlansById = new Map(plan.notePlans.map((item) => [item.note.id, item]));
-  const storedById = new Map(plan.existingNotes.map((note) => [note.id, note]));
-  const liveNotesById = new Map(plan.notePlans.map((item) => [
-    item.note.id, cloneNoteSnapshot(storedById.get(item.note.id) || item.note)
-  ]));
-  try {
-    if (plan.notePlans.length) {
-      await mutateNotesAtomically(targetIds, (snapshot) => {
-        const incoming = importedPlansById.get(snapshot.id).note;
-        const revision = normalizeNoteRevision(snapshot.revision);
-        Object.keys(snapshot).forEach((key) => { if (key !== "id") delete snapshot[key]; });
-        Object.assign(snapshot, incoming, { id: incoming.id, revision });
-      }, (snapshots) => applyPortableBackupTransaction(plan, snapshots.map((note) => ({ ...importedPlansById.get(note.id), note }))), {
-        liveNotesById, captureCurrentDraft: false, clearScheduledSaves: false, invalidateTermRelations: false, render: "none"
-      });
-    } else {
-      await applyPortableBackupTransaction(plan, []);
-    }
-  } catch (error) {
-    if (error && typeof error === "object") backupImportErrors.add(error);
-    if (!plan.committed) throw error;
-    console.error("Backup import committed, but save completion failed", error);
-    return { ...plan.report, saved: true, refreshError: error };
   }
   try {
     notes = await getAllNotes();
@@ -5576,8 +5458,8 @@ async function applyPortableBackupImport(plan) {
   }
 }
 
-async function applyPortableBackupTransaction(plan, notePlans) {
-  const { collectionUpdates, oldAttachmentIds, attachmentRecords, tagUpdates } = plan;
+async function applyPortableBackupTransaction(plan) {
+  const { collectionUpdates, notePlans, attachmentRecords, tagUpdates } = plan;
   const storedAttachments = isAttachmentStoragePreview ? await prepareAttachmentWrites(attachmentRecords) : attachmentRecords;
   return new Promise((resolve, reject) => {
     const transaction = db.transaction([...BACKUP_STATE_STORES, LOCAL_CONFIG_STORE_NAME], "readwrite");
@@ -5609,11 +5491,10 @@ async function applyPortableBackupTransaction(plan, notePlans) {
         if (applied) return;
         applied = true;
         guardNoteWrites(transaction, notePlans.map((item) => item.note.id), () => {
-          collectionUpdates.forEach((collection) => collectionStore.put(collection));
-          oldAttachmentIds.forEach((id) => attachmentStore.delete(id));
-          storedAttachments.forEach((attachment) => attachmentStore.put(attachment));
-          tagUpdates.forEach((definition) => tagStore.put(definition));
-          notePlans.forEach((item) => noteStore.put(item.note));
+          collectionUpdates.forEach((collection) => collectionStore.add(collection));
+          storedAttachments.forEach((attachment) => attachmentStore.add(attachment));
+          tagUpdates.forEach((definition) => tagStore.add(definition));
+          notePlans.forEach((item) => noteStore.add(item.note));
         }, TOMBSTONE_STORE_NAME);
       };
     };
@@ -7880,7 +7761,7 @@ async function initPopout() {
     currentId = popoutMemoId;
     editor.readOnly = true;
     titleInput.readOnly = true;
-    await startupStage("restoreDeletedMirror", signal => restoreCurrentDraftMirror(signal, popoutMemoId, { preserveOnly: true }), startupResilience.LIMITS.write);
+    await startupStage("restoreDeletedMirror", signal => restoreCurrentDraftMirror(signal, popoutMemoId), startupResilience.LIMITS.write);
     await renderNoteConflictUi();
     editor.readOnly = true;
     titleInput.readOnly = true;
@@ -18244,6 +18125,7 @@ async function nestedDirectory(rootHandle, path) {
 }
 
 async function chooseExportDirectory() {
+  if (protectedTrialStorage) throw new Error(protectedTrialFolderMessage);
   if (!pendingExport.directoryHandle) {
     pendingExport.directoryHandle = await window.showDirectoryPicker({ mode: "readwrite" });
   }

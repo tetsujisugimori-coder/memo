@@ -166,6 +166,38 @@
     });
   }
 
+  function preserveDraftMirror({ database, note, base, requestId, ownerId, matchesCommitted, signal }) {
+    return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
+      const transaction = database.transaction(["notes", STORE], "readwrite");
+      let committed, records, failure;
+      const abort = (error) => {
+        failure = error;
+        try { transaction.abort(); } catch {}
+      };
+      const stop = () => abort(signal.reason);
+      signal?.addEventListener("abort", stop, { once: true });
+      transaction.oncomplete = () => {
+        signal?.removeEventListener("abort", stop);
+        resolve({ committed, records: records?.draft.resolvedAt ? undefined : records });
+      };
+      transaction.onabort = () => {
+        signal?.removeEventListener("abort", stop);
+        const cause = failure || transaction.error || new Error("原稿ミラーを保全できませんでした");
+        reject(records ? conflictError(note, records, false, cause) : cause);
+      };
+      const read = transaction.objectStore("notes").get(note.id);
+      read.onsuccess = () => {
+        try {
+          committed = read.result;
+          if (committed && matchesCommitted(committed, note)) return;
+          records = conflictRecords(note, base, committed, requestId, ownerId);
+          stageRecovery(transaction, records, abort);
+        } catch (error) { abort(error); }
+      };
+    });
+  }
+
   function readDrafts(database, noteId = null) {
     return new Promise((resolve, reject) => {
       const transaction = database.transaction(STORE, "readonly");
@@ -192,7 +224,7 @@
     });
   }
 
-  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery, writeNote, preserveDeletedDraft, readDrafts, readRecovery };
+  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery, writeNote, preserveDeletedDraft, preserveDraftMirror, readDrafts, readRecovery };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (globalScope) globalScope.MemoNexusNoteConflictStore = api;
 })(typeof window !== "undefined" ? window : globalThis);
