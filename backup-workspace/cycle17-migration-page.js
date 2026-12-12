@@ -109,7 +109,7 @@ action("compare", async () => {
     old && `旧領域 revision ${old.revision}\n${old.title}\n${old.body}`,
     current && `新領域 revision ${current.revision}\n${current.title}\n${current.body}`,
   ].filter(Boolean).join("\n\n");
-  if (result.status === "CHANGED" && result.notes.some(({ id }) => id === fixtureNote)) plan = await lab.planRescue(fixtureNote);
+  if (result.status === "CHANGED" && result.notes.some(({ id }) => id === fixtureNote)) plan = await lab.planRescue(fixtureNote, result);
   return "現在の比較結果を読み戻しました。";
 });
 action("export", async () => {

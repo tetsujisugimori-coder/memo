@@ -99,6 +99,7 @@ async function run() {
       const priorRescue = await lab.exportRescue(stale);
       await lab.writeActive(diff.active.version, copyAndEdit(diff.active, "さらに新しい側", "現在の正本", 4));
       await reject(() => lab.adoptRescue(stale, true), /HOLD.*正本/, "stale rescue refused against newer active revision");
+      await reject(() => lab.planRescue(fixtureNote, diff), /HOLD.*表示中/, "shown comparison cannot silently change while producing rescue plan");
       const plan = await lab.planRescue(fixtureNote);
       const adopted = await lab.adoptRescue(plan, true);
       const active = (await observer.inspect()).active;

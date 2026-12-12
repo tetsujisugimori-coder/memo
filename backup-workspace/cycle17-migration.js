@@ -309,8 +309,10 @@ export async function openMigrationLab(label) {
         return { ...await compare(state, sourceCopy.state, activeCopy.state), source, active };
       } catch (error) { return { status: "UNKNOWN", reason: error.message }; }
     },
-    async planRescue(noteId) {
+    async planRescue(noteId, shown) {
       const status = await this.compareAfterCutover();
+      if (shown && (!shown.source || !shown.active || !sourceMatches(status.source, sourceIdentity(shown.source)) ||
+          !sourceMatches(status.active, sourceIdentity(shown.active)))) hold("表示中の比較が変わりました。差分を読み直してください。");
       const change = status.notes?.find(row => row.id === noteId);
       const note = status.source?.state.notes.find(row => row.id === noteId);
       if (status.status !== "CHANGED" || !change || !note) hold("照合済みの救済対象原稿が見つかりません。");
