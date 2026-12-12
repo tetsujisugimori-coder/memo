@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>移行・差分救済試験 | Memo-Nexus</title>
+  <link rel="stylesheet" href="page.css">
+  <script defer src="../markdown-fence-utils.js"></script>
+  <script defer src="../export-utils.js"></script>
+  <script defer src="../figure-metadata-utils.js"></script>
+  <script defer src="../attachment-utils.js"></script>
+  <script defer src="../backup-bundle-utils.js"></script>
+  <script defer src="../note-conflict-store.js"></script>
+  <script type="module" src="cycle17-migration-page.js"></script>
+</head>
+<body>
+  <main>
+    <h1>移行・差分救済試験</h1>
+    <p>合成データ専用。試験用IndexedDBで停止を守る書込み経路を対象とします。現用原稿の切替はHOLDです。</p>
+    <label>試験領域 <input id="lab-name" value="owner-demo" pattern="[a-z0-9-]{1,100}" maxlength="100"></label>
+    <button id="connect">合成原稿を開く・再開</button>
+    <a href="trial.html">保護試験へ戻る</a>
+    <p id="status" role="status">領域を選択してください。</p>
+    <section>
+      <h2>移行手順</h2>
+      <button id="stage" disabled>事前移行</button>
+      <button id="write-source" disabled>旧領域で合成原稿を編集</button>
+      <button id="freeze" disabled>旧領域の書込み停止</button>
+      <button id="capture" disabled>別接続で停止確認して最終採取</button>
+      <label><input id="approve" type="checkbox" disabled>表示中の候補への確定を承認する</label>
+      <button id="activate" disabled>確定移行</button>
+      <button id="interrupt" disabled>確定中止を試す</button>
+      <button id="release" disabled>書込み停止を解除</button>
+      <pre id="receipt" aria-live="polite"></pre>
+    </section>
+    <section>
+      <h2>移行後の原稿</h2>
+      <button id="write-active" disabled>新領域で合成原稿を編集</button>
+      <button id="compare" disabled>旧領域と新領域の差分を確認</button>
+      <pre id="difference" aria-live="polite"></pre>
+      <button id="export" disabled>旧領域の保管原本を保存</button>
+      <button id="rescue" disabled>旧原稿を別IDで救済</button>
+    </section>
+  </main>
+</body>
+</html>

@@ -776,6 +776,8 @@ export async function readVerifiedEditorTransfer(db, expected) {
 }
 
 export async function advanceEditorTransfer(db, proof, next, sourceCheckBytes) {
+  if (next.phase === "active")
+    throw new Error("HOLD: 移行元への書込みを確定完了まで遮断する証明がありません。旧領域と候補を保持してください。");
   const { editorTransferKey, editorActivationKey, pointerKey, switchHead } = readTrialContext();
   const { transfer, bytes, generation } = proof;
   const tx = db.transaction(["control", "checkpoints", "generations"], "readwrite", { durability: "strict" });
@@ -801,7 +803,6 @@ export async function advanceEditorTransfer(db, proof, next, sourceCheckBytes) {
     }
     if (sourceCheckBytes) checkpoints.add(sourceCheckBytes, next.sourceCheckKey);
     control.put(next, editorTransferKey);
-    if (next.phase === "active") control.add(next, editorActivationKey);
   };
   await done;
 }

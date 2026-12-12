@@ -131,7 +131,7 @@ def verify_protected_bundle():
 
 
 def prepare_profile(identity, offline):
-    runtime = ROOT / "sr16-protected-runtime"
+    runtime = ROOT / "sr17-protected-runtime"
     profile = runtime / "edge-profile"
     receipt = runtime / PROFILE_RECEIPT
     for path in (runtime, profile):
@@ -156,6 +156,7 @@ def protected_browser(edge, identity, offline, page=""):
     return subprocess.Popen([
         str(edge), f"--user-data-dir={profile}", "--no-first-run",
         "--disable-background-networking", "--disable-background-mode", "--disable-sync", "--no-default-browser-check",
+        "--disable-features=msImplicitSignin,msSingleSignOnOSForPrimaryAccount,msEdgeAccountConsistency",
         f"--proxy-server={ORIGIN}", "--proxy-bypass-list=<-loopback>",
         f"--app={ORIGIN}{PREFIX}{page}",
     ])
@@ -216,8 +217,8 @@ def main():
     parser.add_argument("--offline-restart", action="store_true")
     parser.add_argument("--protected-origin", action="store_true", help="Serve the protected candidate on its reserved origin and profile.")
     entries = parser.add_mutually_exclusive_group()
-    entries.add_argument("--migration", dest="page", action="store_const", const="backup-workspace/index.html",
-                         help="Open migration directly without starting the editor.")
+    entries.add_argument("--migration", dest="page", action="store_const", const="backup-workspace/cycle17-migration.html",
+                         help="Open the synthetic migration lab without starting the editor.")
     entries.add_argument("--rescue", dest="page", action="store_const", const="backup-workspace/trial-rescue.html",
                          help="Open the protected recovery reader without starting the editor.")
     parser.set_defaults(page="")

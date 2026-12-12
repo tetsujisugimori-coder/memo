@@ -14,7 +14,9 @@ REQUIRED = {
     "index.html", "app.js", "daily-trial-context.js", "note-conflict-store.js",
     "offline-worker.js", "offline-shell-manifest.js", "offline-startup.js",
     "backup-workspace/index.html", "backup-workspace/trial.html",
-    "backup-workspace/trial-rescue.html",
+    "backup-workspace/trial-rescue.html", "backup-workspace/cycle17-migration.html",
+    "backup-workspace/cycle17-migration.js", "backup-workspace/cycle17-migration-page.js",
+    "backup-workspace/cycle17-migration-fixture.js",
 }
 HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
 GIT = re.compile(r"[0-9a-f]{40}", re.ASCII)

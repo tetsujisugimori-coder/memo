@@ -61,7 +61,7 @@ def main():
     release = json.loads(receipt_path.read_bytes())
     cases = []
     report = {
-        "spec": "SRL16-BZ-WIN-LAUNCH/1",
+        "spec": "SRL17-WIN-LAUNCH/1",
         "runId": directory.name,
         "started": datetime.now(timezone.utc).isoformat(),
         "python": platform.python_version(),
@@ -133,7 +133,12 @@ def main():
             check("the browser proxy rejects external targets", request("http://protected.invalid" + ROOT_PATH)[0] == 421)
             check("alias host refused", request(ROOT_PATH, "localhost:48722")[0] == 421)
             check("other route refused", request("/other")[0] == 404)
-            check("serve-only created no profile", not (root / "sr16-protected-runtime").exists())
+            check("synchronization workspace is not distributed", request(ROOT_PATH + "sync-workspace/index.html")[0] == 404)
+            check("serve-only created no profile", not (root / "sr17-protected-runtime").exists())
+            migration = "backup-workspace/cycle17-migration.html"
+            status, shown = request(ROOT_PATH + migration)
+            check("protected origin serves exact migration lab bytes", status == 200 and
+                  hashlib.sha256(shown).hexdigest() == release["files"][migration])
             app = root / "app" / "app.js"
             with app.open("ab") as modified:
                 modified.write(b"\n/* isolated fault */")

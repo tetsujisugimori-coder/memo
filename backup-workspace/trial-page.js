@@ -1,5 +1,4 @@
-import { commitTrial, prepareTrial, resolveTrial, prepareTransferredEditor,
-  commitTransferredEditor } from "./trial-storage.js";
+import { commitTrial, prepareTrial, resolveTrial, prepareTransferredEditor } from "./trial-storage.js";
 
 const $ = (id) => document.getElementById(id);
 const trial = globalThis.MemoNexusDailyTrial;
@@ -12,7 +11,6 @@ const labels = { notes: "メモ（ゴミ箱を含む）", collections: "コレ�
 function update() {
   const pending = Boolean(reference?.pointer.pending);
   const transfer = reference?.transfer;
-  const transferPrepared = transfer?.phase === "prepared";
   $("prepare").disabled = !reference || busy || pending || Boolean(transfer);
   $("pending").hidden = !pending;
   $("open-app").hidden = !reference || pending || busy || Boolean(reference.pointer.pendingTransfer);
@@ -22,17 +20,13 @@ function update() {
   $("apply").disabled = !reference || !plan || !$("approve").checked || busy;
   $("protected-transfer").hidden = !trial?.protectedOrigin;
   $("transfer-prepare").disabled = busy || !["isolated", "staging", "prepared"].includes(transfer?.phase);
-  for (const id of ["transfer-recheck", "transfer-recheck-digest", "transfer-approve"])
-    $(id).disabled = busy || !transferPrepared;
-  $("transfer-apply").disabled = busy || !transferPrepared || !$("transfer-approve").checked ||
-    !$("transfer-recheck").files[0] || !/^[0-9a-f]{64}$/.test($("transfer-recheck-digest").value.trim());
   if (trial?.protectedOrigin) {
     $("transfer-summary").textContent = transfer ? [
       {
         requested: "移行元確認・受付済み",
         isolated: "原本退避と隔離世代の確定",
         staging: "候補作成の中断を確認・再照合待ち",
-        prepared: "全件照合済み・移行元再確認と切替承認待ち",
+        prepared: "候補の全件照合済み・確定保留",
         held: "移行元の変化を検出・切替保留",
         active: "切替確定・通常編集を開始できます"
       }[transfer.phase],
@@ -106,23 +100,8 @@ action("restore", async () => {
   $("state").textContent = "退避と一致した旧試験DBへ戻しました。";
 });
 action("transfer-prepare", async () => {
-  $("transfer-approve").checked = false;
   await prepareTransferredEditor();
-  $("state").textContent = "通常編集候補の全件を読み戻しました。ここで表示した再取得番号を移行元に入力してください。";
-});
-for (const id of ["transfer-recheck", "transfer-recheck-digest"]) {
-  $(id).addEventListener("input", () => {
-    $("transfer-approve").checked = false;
-    update();
-  });
-}
-$("transfer-approve").addEventListener("change", update);
-action("transfer-apply", async () => {
-  const consent = $("transfer-approve").checked;
-  $("transfer-approve").checked = false;
-  await commitTransferredEditor(reference.transfer, $("transfer-recheck").files[0],
-    $("transfer-recheck-digest").value.trim(), consent);
-  $("state").textContent = "通常編集への切替が確定しました。旧領域と退避原本を保持しています。";
+  $("state").textContent = "通常編集候補の全件を読み戻しました。候補と退避原本を保持しています。";
 });
 if (!trial) $("state").textContent = "所有者向けの専用起動CMDから開いてください。";
 if (trial?.inventory) {
