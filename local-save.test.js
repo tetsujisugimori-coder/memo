@@ -510,7 +510,8 @@ test("タイトル日時と下部の文字数・ローカル・ブラウザを�
   assert.match(app, /renderTimestamp\(noteCreatedAt, createdAt, formatNoteDateTime, "作成"\)/);
   assert.match(app, /renderTimestamp\(noteUpdatedAt, updatedAt, formatNoteDateTime, "更新"\)/);
   assert.match(app, /renderNoteMeta\([\s\S]*renderSaveStatus\(\)/);
-  assert.match(app, /const combinedLabel = localNeedsAttention \? local\.label : browser\.label/);
+  assert.match(app, /const showLocalAttention = localNeedsAttention && browser\.state === "saved"/);
+  assert.match(app, /const combinedLabel = showLocalAttention \? local\.label : browser\.label/);
   assert.match(app, /`保存状態 \$\{combinedLabel\}`/);
 });
 

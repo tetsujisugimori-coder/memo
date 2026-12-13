@@ -184,6 +184,7 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
     let saveStatusTime = "2026-08-14T10:00:00.000Z";
     let saveStatusNotice = "";
     function renderSaveStatus() {}
+    function invalidateEditorRescueReadback() {}
     ${setSaveStatus}
     return {
       step(state, savedAt) {
