@@ -1981,9 +1981,9 @@ body.layout-resizing iframe {
 .save-status-chip[data-state="saved"] { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, var(--line)); }
 .save-status-chip[data-state="saving"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .save-status-chip[data-state="editing"], .save-status-chip[data-state="unconfigured"] { color: var(--muted); }
-.save-status-chip[data-state="pending"], .save-status-chip[data-state="permission-required"], .save-status-chip[data-state="conflict"] { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 52%, var(--line)); }
+.save-status-chip[data-state="pending"], .save-status-chip[data-state="composing"], .save-status-chip[data-state="permission-required"], .save-status-chip[data-state="conflict"], .save-status-chip[data-state="unknown"], .save-status-chip[data-state="save-unknown"] { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 52%, var(--line)); }
 .save-status-chip[data-state="unsupported"] { color: var(--muted); border-style: dashed; }
-.save-status-chip[data-state="error"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
+.save-status-chip[data-state="error"], .save-status-chip[data-state="preservation-error"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
 .combined-save-status { display: none; }
 
 .status-popover {

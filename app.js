@@ -1130,7 +1130,7 @@ let linkStatsVisible = false;
 const termRelationCache = createTermRelationCache();
 const memoLinkRelationCache = createMemoLinkRelationCache();
 let previewAutomaticTerms = [];
-let saveStatusState = "saved";
+let saveStatusState = "unknown";
 let saveStatusTime = null;
 let saveStatusNotice = "";
 let activeSaveStatusPopoverButton = null;
@@ -1385,7 +1385,8 @@ function handleDatabaseVersionChange() {
     scheduledSaveNoteId = null;
   }
   dbConnectionClosedForUpgrade = true;
-  saveStatusState = "error";
+  invalidateEditorRescueReadback();
+  saveStatusState = "unknown";
   saveStatusNotice = "保存接続を閉じました";
   renderSaveStatus();
   showStartupGuard({
@@ -1423,6 +1424,7 @@ function captureStartupRecoverySnapshot() {
 }
 function showStartupFailure(error) {
   console.error("Memo Nexus startup failed", error?.code || error?.name || "unknown");
+  setSaveStatus("unknown");
   const trialRescue = $("appStartupTrialRescue");
   if (trialRescue && globalThis.MemoNexusDailyTrial?.enabled) trialRescue.hidden = false;
   if (startupRecoverySnapshot && !dbConnectionClosedForUpgrade) {
@@ -4948,12 +4950,13 @@ function saveCurrentDraftMirror(noteId = currentId) {
   const note = currentNote();
   if (!note || note.id !== noteId) return false;
   normalizeEditorFigureIdsBeforeSave(noteId);
+  const composing = isNoteEditorComposing(noteId);
 
   const now = Date.now();
   const draft = {
     id: note.id,
-    title: titleInput.value || titleFromBody(editor.value) || "無題メモ",
-    body: editor.value,
+    title: composing ? note.title : titleInput.value || titleFromBody(editor.value) || "無題メモ",
+    body: composing ? note.body : editor.value,
     collectionId: note.collectionId || UNCLASSIFIED_COLLECTION_ID,
     deletedAt: note.deletedAt || null,
     createdAt: note.createdAt || now,
@@ -7682,6 +7685,10 @@ function openNote(id) {
   if (typeof featurePalette !== "undefined") featurePalette?.close();
   if (noteSaveFoundation.isTerminal(id)) return;
   const previousId = currentId;
+  if (isNoteEditorComposing(previousId)) {
+    if (previousId !== id) setSaveStatusNotice("入力変換を確定してからメモを切り替えてください。");
+    return;
+  }
   if (typeof setMobileWritingMode === "function"
       && typeof mobileWritingModeNoteId !== "undefined"
       && mobileWritingModeNoteId
@@ -7714,6 +7721,7 @@ function openNote(id) {
     setRelatedDrawerOpen(false, { restoreFocus: false });
   }
   currentId = note.id;
+  if (previousId !== note.id) saveStatusTime = noteSaveBases.get(note.id)?.updatedAt ?? null;
   // メモ切替では旧メモの予約を破棄したあと、同期描画が共有する派生索引を無効化します。
   invalidateTermRelationIndex();
   syncLegacyDirtyState(note.id);
@@ -7929,13 +7937,30 @@ function normalizeEditorFigureIds() {
 // every keystroke. At a persistence boundary, update the live draft/revision
 // before taking the existing save snapshot, rather than rewriting snapshots.
 function normalizeEditorFigureIdsBeforeSave(noteId = currentId) {
-  if (noteId !== currentId || !normalizeEditorFigureIds()) return false;
+  if (noteId !== currentId || isNoteEditorComposing(noteId) || !normalizeEditorFigureIds()) return false;
   applyCurrentEditorDraft(currentNote());
   return true;
 }
 
+function isNoteEditorComposing(noteId = currentId) {
+  return Boolean(noteId && (editorCompositionNoteId === noteId || titleCompositionNoteId === noteId));
+}
+
+function finishNoteEditorComposition(noteId) {
+  queueMicrotask(() => {
+    if (!noteId) return;
+    if (noteId === currentId && !isNoteEditorComposing(noteId)) {
+      scheduleSave();
+      const state = noteSaveFoundation.getState(noteId);
+      if (state && !state.dirty) handleNoteSaveStateChange(noteId, state);
+    }
+    void flushPendingMemoLinkRenameSyncs(noteId)
+      .catch((error) => console.warn("Deferred memo link rename sync failed", error));
+  });
+}
+
 function applyCurrentEditorDraft(note = currentNote()) {
-  if (!note || note.id !== currentId) return false;
+  if (!note || note.id !== currentId || isNoteEditorComposing(note.id)) return false;
   if (noteSaveFoundation.isTerminal(note.id)) return false;
   const nextBody = editor.value;
   const nextTitle = titleInput.value || titleFromBody(nextBody) || "無題メモ";
@@ -8418,14 +8443,16 @@ function flushScheduledNoteSave(noteId) {
 }
 
 function handleNoteSaveStateChange(noteId, state) {
-  if (noteId !== currentId) return;
+  if (noteId !== currentId || dbConnectionClosedForUpgrade || startupRecoveryActive) return;
   syncLegacyDirtyState(noteId);
   const conflict = noteConflictStates.get(noteId);
   if (conflict) { setSaveStatus(conflict.preserved ? "conflict" : "preservation-error"); return; }
-  if (state.status === "saving") setSaveStatus("saving");
+  if (isNoteEditorComposing(noteId)) setSaveStatus("composing");
+  else if (state.status === "saving") setSaveStatus("saving");
+  else if (state.pendingRevision != null) setSaveStatus("pending");
   else if (state.status === "error") setSaveStatus("error");
   else if (state.dirty) setSaveStatus("editing");
-  else setSaveStatus("saved", noteForSave(noteId)?.updatedAt || Date.now());
+  else setSaveStatus("saved", noteForSave(noteId)?.updatedAt);
 }
 
 function applyNoteBatchSaveSuccess(results, liveNotesById = null) {
@@ -8530,7 +8557,7 @@ function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, r
   }
   syncLegacyDirtyState(currentId);
   const currentResult = results.find(({ request }) => request.noteId === currentId);
-  const shouldSyncCurrentEditor = syncCurrentEditorAfterBatch && currentResult && !currentResult.state.dirty;
+  const shouldSyncCurrentEditor = syncCurrentEditorAfterBatch && currentResult && !currentResult.state.dirty && !isNoteEditorComposing();
   if (shouldSyncCurrentEditor) {
     const note = currentResult.savedSnapshot || currentResult.request.snapshot;
     if (note) {
@@ -8947,7 +8974,7 @@ async function refreshMemoFromOtherWindow(message) {
     showPopoutUnavailable();
     return;
   }
-  if (decision === "pending") {
+  if (decision === "pending" || (decision === "apply" && isNoteEditorComposing())) {
     pendingMemoSync = { memoId: message.memoId, updatedAt: timestampValue(message.updatedAt) ?? Date.now() };
     renderMemoSyncNotice();
     return;
@@ -9170,7 +9197,7 @@ function renderMemoSyncNotice() {
 }
 
 function loadPendingMemoSync() {
-  if (!pendingMemoSync || pendingMemoSync.memoId !== currentId) return;
+  if (!pendingMemoSync || pendingMemoSync.memoId !== currentId || isNoteEditorComposing()) return;
   const note = notes.find((item) => item.id === currentId);
   if (!note || note.deletedAt) {
     if (isPopoutWindow) showPopoutUnavailable();
@@ -9183,7 +9210,7 @@ function loadPendingMemoSync() {
 function scheduleSave({ render = true, typingPerformanceMeasurement: performanceMeasurement = null } = {}) {
   if (startupRecoveryActive) return;
   const note = currentNote();
-  if (!note) return;
+  if (!note || isNoteEditorComposing(note.id)) return;
   if (noteSaveFoundation.isTerminal(note.id)) return;
   const performanceDurations = performanceMeasurement?.durations || null;
   measureTypingPerformanceOperation(performanceDurations, "applyCurrentEditorDraft", () => applyCurrentEditorDraft(note));
@@ -9192,7 +9219,6 @@ function scheduleSave({ render = true, typingPerformanceMeasurement: performance
     clearTimeout(saveTimer);
     scheduledSaveNoteId = note.id;
   });
-  measureTypingPerformanceOperation(performanceDurations, "setSaveStatus", () => setSaveStatus("editing"));
   const noteId = note.id;
   measureTypingPerformanceOperation(performanceDurations, "scheduleSaveTimer", () => {
     saveTimer = setTimeout(() => {
@@ -9200,6 +9226,9 @@ function scheduleSave({ render = true, typingPerformanceMeasurement: performance
       scheduledSaveNoteId = null;
       enqueueNoteSave(noteId).catch((error) => { if (!error?.conflictDetected) console.error("Scheduled save failed", error); });
     }, 280);
+  });
+  measureTypingPerformanceOperation(performanceDurations, "setSaveStatus", () => {
+    if (noteSaveFoundation.isDirty(noteId)) setSaveStatus("pending");
   });
   measureTypingPerformanceOperation(performanceDurations, "scheduleDerivedUi", () => {
     if (render) {
@@ -9312,6 +9341,7 @@ function captureUndoSnapshot(event) {
 }
 
 function handleTitleTypingInput(event) {
+  if (event?.isComposing || isNoteEditorComposing()) return;
   const performanceMeasurement = createTypingPerformanceMeasurement("title", event);
   const performanceStartedAt = performanceMeasurement ? typingPerformance.start() : null;
   scheduleSave({ typingPerformanceMeasurement: performanceMeasurement });
@@ -9322,6 +9352,7 @@ function handleTitleTypingInput(event) {
 }
 
 function handleEditorTypingInput(event) {
+  if (event?.isComposing || isNoteEditorComposing()) return;
   const performanceMeasurement = createTypingPerformanceMeasurement("body", event);
   const performanceStartedAt = performanceMeasurement ? typingPerformance.start() : null;
   resetEditorCaretIdle();
@@ -12624,6 +12655,7 @@ function updateAttachmentAdditionCount(memoId, difference) {
   const next = Math.max(0, (pendingAttachmentAdditions.get(memoId) || 0) + difference);
   if (next) pendingAttachmentAdditions.set(memoId, next);
   else pendingAttachmentAdditions.delete(memoId);
+  if (memoId === currentId) invalidateEditorRescueReadback();
 }
 
 function syncAttachmentAddControls(note = currentNote()) {
@@ -16601,9 +16633,12 @@ function renderTimestamp(element, value, formatter, prefix = "") {
 }
 
 function setSaveStatus(state, savedAt) {
+  const nextTime = state === "saved" && validLocalDate(savedAt) ? savedAt : saveStatusTime;
+  if (saveStatusState === state && !saveStatusNotice && saveStatusTime === nextTime) return;
   saveStatusState = state;
   saveStatusNotice = "";
-  if (state === "saved" && validLocalDate(savedAt)) saveStatusTime = savedAt;
+  saveStatusTime = nextTime;
+  invalidateEditorRescueReadback();
   renderSaveStatus();
 }
 
@@ -16613,8 +16648,9 @@ function setSaveStatusNotice(message) {
 }
 
 function browserSaveStatusModel() {
-  const labels = { editing: "編集あり", saving: "保存中", error: "保存失敗", saved: "保存済み", conflict: "競合・原稿保全済み", "preservation-error": "競合・保全失敗" };
-  const state = Object.hasOwn(labels, saveStatusState) ? saveStatusState : "error";
+  const labels = { editing: "未保存", composing: "入力変換中", pending: "保存待ち", saving: "保存処理中", error: "保存失敗", saved: "DB保存済み",
+    unknown: "保存結果未確認", conflict: "競合・原稿保全済み", "preservation-error": "競合・保全失敗" };
+  const state = Object.hasOwn(labels, saveStatusState) ? saveStatusState : "unknown";
   return { state, label: labels[state], savedAt: saveStatusTime, notice: saveStatusNotice };
 }
 
@@ -16635,19 +16671,23 @@ function statusPopoverMarkup(title, model, description, action = "") {
 }
 
 function renderSaveStatusPopovers(browser, local) {
+  const descriptions = {
+    error: protectedTrialStorage
+      ? "保存に失敗しました。このタブを閉じる前に編集中の原稿を退避してください。"
+      : "保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。",
+    saving: "IndexedDBへの保存処理中です。完了を確認してください。",
+    pending: "未保存の変更が保存の順番を待っています。",
+    editing: "編集中の変更が残っています。",
+    composing: "入力変換中です。変換を確定すると原稿を保存待ちにします。",
+    unknown: "この画面では保存結果を確認できていません。",
+    conflict: "競合した原稿を保全しました。比較画面で両方の内容を確認してください。",
+    "preservation-error": "競合した原稿の保全に失敗しました。このタブを閉じる前に原稿を確保してください。",
+    saved: protectedTrialStorage
+      ? "このメモのIndexedDB保存は確認済みです。本文と添付の読戻しは照合操作で確かめられます。"
+      : "このメモはブラウザ内のIndexedDBに保存されています。"
+  };
   if (browserSavePopoverBody) {
-    const descriptions = {
-      error: protectedTrialStorage
-        ? "ブラウザ内への保存に失敗しました。このタブを閉じる前に編集中の原稿を退避してください。"
-        : "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。",
-      saving: "ブラウザ内へ保存しています。完了までこの画面を閉じないでください。",
-      editing: "変更があります。まもなくブラウザ内へ保存します。",
-      conflict: "競合した原稿を保全しました。比較画面で両方の内容を確認してください。",
-      "preservation-error": "競合した原稿の保全に失敗しました。このタブを閉じる前に原稿を確保してください。",
-      saved: "このブラウザのIndexedDBへの保存処理が完了しました。"
-    };
-    const description = descriptions[browser.state];
-    browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, description);
+    browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, descriptions[browser.state]);
   }
   const editorRescueActions = $("editorRescueActions");
   if (editorRescueActions) editorRescueActions.hidden = !protectedTrialStorage || !currentNote();
@@ -16659,13 +16699,19 @@ function renderSaveStatusPopovers(browser, local) {
           : local.notice || `「${local.directoryName || "選択フォルダ"}」への保存状態を確認してください。`;
     localSavePopoverBody.innerHTML = statusPopoverMarkup("ローカル保存", local, description, '<button type="button" data-open-local-settings>ローカル保存設定を開く</button>');
   }
-  if (combinedSavePopoverBody) combinedSavePopoverBody.innerHTML = `${statusPopoverMarkup("ローカル保存", local, `ローカル: ${local.label}`)}<hr>${statusPopoverMarkup("ブラウザ保存", browser, `ブラウザ: ${browser.label}`)}`;
+  if (combinedSavePopoverBody) combinedSavePopoverBody.innerHTML = `${statusPopoverMarkup("ブラウザ保存", browser, descriptions[browser.state])}<hr>${statusPopoverMarkup("ローカル保存", local, `ローカル: ${local.label}`)}`;
+}
+
+function setEditorRescueObservation(id, state, message) {
+  const status = $(id);
+  if (!status) return;
+  status.dataset.state = state;
+  if (status.textContent !== message) status.textContent = message;
 }
 
 async function downloadEditorRescue(textOnly) {
   const note = currentNote();
   if (!protectedTrialStorage || !note || editorRescueBusy) return;
-  const status = $("editorRescueStatus");
   const zipButton = $("editorRescueZipBtn");
   const textButton = $("editorRescueTextBtn");
   const verifyButton = $("editorRescueVerifyBtn");
@@ -16681,7 +16727,7 @@ async function downloadEditorRescue(textOnly) {
   editorRescueBusy = true;
   editorRescueFileCheck += 1;
   zipButton.disabled = textButton.disabled = verifyButton.disabled = true;
-  status.textContent = "救済ファイルを作成しています。";
+  setEditorRescueObservation("editorRescueStatus", "processing", "救済ファイルを作成しています。");
   try {
     if (textOnly) {
       await requestEditorRescueDownload(text, fileStem + ".txt", "本文のみ");
@@ -16712,8 +16758,9 @@ async function downloadEditorRescue(textOnly) {
     await requestEditorRescueDownload(await makeZip(files), fileStem + ".zip", coverage);
   } catch (error) {
     console.error("Editor rescue export failed", error);
-    status.textContent = textOnly ? "本文の救済ファイルを出力できませんでした。このタブを開いたまま本文を確保してください。"
-      : "退避ZIPを出力できませんでした。タブを閉じる前に「本文だけ保存」を使えます。";
+    setEditorRescueObservation("editorRescueStatus", "error", textOnly
+      ? "本文の救済ファイルを出力できませんでした。このタブを開いたまま本文を確保してください。"
+      : "退避ZIPを出力できませんでした。タブを閉じる前に「本文だけ保存」を使えます。");
   } finally {
     editorRescueBusy = false;
     zipButton.disabled = textButton.disabled = false;
@@ -16725,7 +16772,8 @@ async function requestEditorRescueDownload(blob, name, coverage) {
   const receipt = { sha256: await sha256FileBytes(blob), size: blob.size, coverage, name };
   downloadBlob(blob, name);
   editorRescueReceipt = receipt;
-  $("editorRescueStatus").textContent = `ダウンロードを要求しました。保存先から選んで照合できます。範囲は${coverage}です。`;
+  setEditorRescueObservation("editorRescueStatus", "requested",
+    `ダウンロードを要求しました。保存先から選んで照合できます。範囲は${coverage}です。`);
 }
 
 async function verifyEditorRescueFile(event) {
@@ -16735,25 +16783,22 @@ async function verifyEditorRescueFile(event) {
   const receipt = editorRescueReceipt;
   if (!file || !receipt || editorRescueBusy) return;
   const check = ++editorRescueFileCheck;
-  const status = $("editorRescueStatus");
-  status.textContent = "選択した救済ファイルを読み取っています。";
+  setEditorRescueObservation("editorRescueStatus", "processing", "選択した救済ファイルを読み取っています。");
   try {
     const matches = file.size === receipt.size && await sha256FileBytes(file) === receipt.sha256;
     if (check !== editorRescueFileCheck) return;
-    status.textContent = matches
+    setEditorRescueObservation("editorRescueStatus", matches ? "verified" : "mismatch", matches
       ? `救済ファイル照合済み。範囲は${receipt.coverage}です。復元未確認・最新性不明。`
-      : `直前に出力した救済ファイルと一致しません。${receipt.name} を確認してください。`;
+      : `直前に出力した救済ファイルと一致しません。${receipt.name} を確認してください。`);
   } catch {
-    if (check === editorRescueFileCheck) status.textContent = "選択した救済ファイルを読み取れませんでした。";
+    if (check === editorRescueFileCheck) setEditorRescueObservation("editorRescueStatus", "unknown", "選択した救済ファイルを読み取れませんでした。");
   }
 }
 
 function invalidateEditorRescueReadback() {
   if (!protectedTrialStorage) return;
   editorRescueStoredCheck += 1;
-  const status = $("editorRescueStoredStatus");
-  const pending = "本文・添付の読戻し未確認。";
-  if (status && status.textContent !== pending) status.textContent = pending;
+  setEditorRescueObservation("editorRescueStoredStatus", "unknown", "本文・添付の読戻し未確認。");
 }
 
 function readEditorRescueSnapshot(noteId) {
@@ -16781,14 +16826,13 @@ async function matchesEditorRescueAttachments(displayed, snapshots) {
 
 async function checkEditorRescueStoredNote() {
   const note = currentNote();
-  if (!protectedTrialStorage || !note) return;
-  const status = $("editorRescueStoredStatus");
+  if (!protectedTrialStorage || !note || dbConnectionClosedForUpgrade || startupRecoveryActive) return;
   const check = ++editorRescueStoredCheck;
   const { id, revision } = note;
   const title = titleInput.value;
   const body = editor.value;
   const displayed = currentAttachments;
-  status.textContent = "保存先から同じ時点の本文と添付を読み戻しています。";
+  setEditorRescueObservation("editorRescueStoredStatus", "processing", "保存先から同じ時点の本文と添付を読み戻しています。");
   try {
     const snapshot = await readEditorRescueSnapshot(id);
     const bodyMatches = snapshot.note?.title === title && snapshot.note.body === body &&
@@ -16801,16 +16845,18 @@ async function checkEditorRescueStoredNote() {
     if (check !== editorRescueStoredCheck) return;
     if (currentId !== id || currentNote()?.revision !== revision || titleInput.value !== title ||
         editor.value !== body || currentAttachments !== displayed) {
-      status.textContent = "照合中に対象が変わりました。もう一度照合してください。";
+      setEditorRescueObservation("editorRescueStoredStatus", "unknown", "照合中に対象が変わりました。もう一度照合してください。");
       return;
     }
     const pending = (pendingAttachmentAdditions.get(id) ?? 0) + (editorRescuePendingFiles.get(id)?.size ?? 0);
     const bodyState = bodyMatches ? "一致（revision " + revision + "）" : "不一致";
     const assetsState = pending ? "処理中または退避待ちの添付あり"
       : attachmentsMatch ? displayed.length + "件一致" : "不一致または欠損";
-    status.textContent = "今回の読戻し 本文・タイトル " + bodyState + "。添付 " + assetsState + "。";
+    const observation = bodyMatches && attachmentsMatch ? "verified" : "mismatch";
+    setEditorRescueObservation("editorRescueStoredStatus", pending ? "unknown" : observation,
+      "今回の読戻し 本文・タイトル " + bodyState + "。添付 " + assetsState + "。");
   } catch {
-    if (check === editorRescueStoredCheck) status.textContent = "保存先から本文・添付を読み取れませんでした。";
+    if (check === editorRescueStoredCheck) setEditorRescueObservation("editorRescueStoredStatus", "unknown", "保存先から本文・添付を読み取れませんでした。");
   }
 }
 
@@ -16823,6 +16869,8 @@ function setSaveStatusPopoverOpen(target, open) {
     if (popover) popover.hidden = !visible;
     button?.setAttribute("aria-expanded", String(visible));
     if (visible) {
+      const actions = $("editorRescueActions");
+      if ((name === "browser" || name === "combined") && actions && actions.parentElement !== popover) popover?.append(actions);
       activeSaveStatusPopoverButton = button;
       popover?.querySelector("button")?.focus();
     }
@@ -16837,7 +16885,8 @@ function setSaveStatusPopoverOpen(target, open) {
 function renderSaveStatus() {
   const browser = browserSaveStatusModel();
   const local = localSaveStatusModel();
-  if (saveStatus) saveStatus.textContent = `ローカル ${local.label}。ブラウザ ${browser.label}${browser.notice ? `。${browser.notice}` : ""}${local.notice ? `。${local.notice}` : ""}`;
+  const summary = `ローカル ${local.label}。ブラウザ ${browser.label}${browser.notice ? `。${browser.notice}` : ""}${local.notice ? `。${local.notice}` : ""}`;
+  if (saveStatus && saveStatus.textContent !== summary) saveStatus.textContent = summary;
   if (browserSaveStatusBtn) {
     browserSaveStatusBtn.dataset.state = browser.state;
     browserSaveStatusBtn.textContent = `◉ ブラウザ ${browser.label}`;
@@ -16850,8 +16899,9 @@ function renderSaveStatus() {
   renderTimestamp(browserSaveSuccessTime, browser.savedAt, formatSaveSuccessTime);
   if (combinedSaveStatusBtn) {
     const localNeedsAttention = ["error", "conflict", "permission-required", "permission-checking", "permission-timeout", "save-unknown", "pending", "saving", "connected-unverified"].includes(local.state);
-    const combinedState = localNeedsAttention ? local.state : browser.state;
-    const combinedLabel = localNeedsAttention ? local.label : browser.label;
+    const showLocalAttention = localNeedsAttention && browser.state === "saved";
+    const combinedState = showLocalAttention ? local.state : browser.state;
+    const combinedLabel = showLocalAttention ? local.label : browser.label;
     combinedSaveStatusBtn.dataset.state = combinedState;
     combinedSaveStatusBtn.textContent = ["saved", "unconfigured"].includes(combinedState) ? "保存状態" : `保存状態 ${combinedLabel}`;
   }
@@ -19489,15 +19539,13 @@ editor.addEventListener("beforeinput", captureUndoSnapshot);
 titleInput.addEventListener("compositionstart", () => {
   titleCompositionNoteId = currentId;
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(titleCompositionNoteId);
+  if (titleCompositionNoteId) setSaveStatus("composing");
 });
 titleInput.addEventListener("compositionend", () => {
   const noteId = titleCompositionNoteId;
   titleCompositionNoteId = null;
   globalThis.MemoNexusTypingDerivedUiScheduler?.endComposition(noteId);
-  queueMicrotask(() => {
-    void flushPendingMemoLinkRenameSyncs(noteId)
-      .catch((error) => console.warn("Deferred memo link rename sync failed", error));
-  });
+  finishNoteEditorComposition(noteId);
 });
 editor.addEventListener("beforeinput", resetEditorCaretIdle);
 editor.addEventListener("focus", () => {
@@ -19512,6 +19560,7 @@ editor.addEventListener("scroll", resetEditorCaretIdle, { passive: true });
 editor.addEventListener("compositionstart", () => {
   editorCompositionNoteId = currentId;
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(editorCompositionNoteId);
+  if (editorCompositionNoteId) setSaveStatus("composing");
   editorCaretCompositionActive = true;
   stopEditorCaretAnimation();
 });
@@ -19521,10 +19570,7 @@ editor.addEventListener("compositionend", () => {
   globalThis.MemoNexusTypingDerivedUiScheduler?.endComposition(noteId);
   editorCaretCompositionActive = false;
   resetEditorCaretIdle();
-  queueMicrotask(() => {
-    void flushPendingMemoLinkRenameSyncs(noteId)
-      .catch((error) => console.warn("Deferred memo link rename sync failed", error));
-  });
+  finishNoteEditorComposition(noteId);
 });
 editor.addEventListener("paste", resetEditorCaretIdle);
 editor.addEventListener("paste", handleEditorPaste);
