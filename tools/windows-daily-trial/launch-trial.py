@@ -20,7 +20,7 @@ APP = ROOT / "app"
 PORT = 48721
 PROTECTED_PORT = urlsplit(ORIGIN).port
 PROFILE_RECEIPT = "profile-release.sha256"
-PROTECTED_RUNTIME = "sr22-protected-runtime"
+PROTECTED_RUNTIME = "sr23-protected-runtime"
 RELEASE_PATH = "__memo_verified_release__"
 RESPONSE_WRITE_SIZE = 32 * 1024
 

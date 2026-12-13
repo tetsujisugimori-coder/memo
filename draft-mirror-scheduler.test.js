@@ -5,6 +5,31 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { createDraftMirrorScheduler } = require("./draft-mirror-scheduler.js");
 
+test("変換中のミラー退避は本文・タイトルの確定済み入力だけを取り出す", () => {
+  const app = fs.readFileSync("app.js", "utf8");
+  const start = app.indexOf("function saveCurrentDraftMirror(");
+  const end = app.indexOf("function scheduleDraftMirror(", start);
+  assert.ok(start >= 0 && end > start);
+  const createMirror = new Function("composing", `
+    const currentId = "A", DRAFT_STORAGE_KEY = "test", UNCLASSIFIED_COLLECTION_ID = "test";
+    const currentNote = () => ({ id: "A", title: "確定タイトル", body: "確定本文", revision: 3 });
+    const titleInput = {value: "未確定タイトル"}, editor = {value: "未確定本文"};
+    const isNoteEditorComposing = () => composing;
+    const normalizeEditorFigureIdsBeforeSave = () => false;
+    const titleFromBody = () => "";
+    const normalizeTagIds = () => [];
+    const noteSaveBases = new Map(), noteConflictAttemptId = () => "synthetic";
+    const console = {log(){}, warn(){}};
+    let stored;
+    const localStorage = {setItem(_key, value) { stored = JSON.parse(value); }};
+    ${app.slice(start, end)}
+    saveCurrentDraftMirror();
+    return [stored.title, stored.body];
+  `);
+  assert.deepEqual(createMirror(true), ["確定タイトル", "確定本文"]);
+  assert.deepEqual(createMirror(false), ["未確定タイトル", "未確定本文"]);
+});
+
 function createTimerHarness() {
   let sequence = 0;
   const records = new Map();

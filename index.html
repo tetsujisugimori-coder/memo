@@ -7,7 +7,7 @@
   <script>try { document.documentElement.dataset.initialTheme = localStorage.getItem("memo-nexus-theme") === "dark" ? "dark" : "light"; } catch (_) { document.documentElement.dataset.initialTheme = "light"; }</script>
   <style>html,body{background:#f6f7f4;color:#222522;color-scheme:light}html[data-initial-theme="dark"],html[data-initial-theme="dark"] body{background:#111513;color:#e7ece7;color-scheme:dark}</style>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css">
-  <link rel="stylesheet" href="style.css?v=0.5.0-121">
+  <link rel="stylesheet" href="style.css?v=0.5.0-122">
   <link rel="stylesheet" href="note-conflict.css?v=0.5.0-2">
   <style>
     .storage-guide-link:focus-visible { outline: 3px solid currentColor; outline-offset: 4px; }
@@ -175,7 +175,7 @@
           </div>
         </details>
       </div>
-      <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <span id="protectedTrialStorageNotice" hidden>Windows 第21次復旧候補。専用保存領域を使用しています。現用移行は保留です。 <a href="__memo_verified_release__">固定版情報</a> <a href="backup-workspace/cycle17-migration.html">合成移行ラボ</a></span> <a href="backup-workspace/trial.html">試験DBへ反映</a> <a href="backup-workspace/trial-rescue.html">緊急救済と保存状況</a></aside>
+      <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <span id="protectedTrialStorageNotice" hidden>Windows 第23次復旧候補。専用保存領域を使用しています。現用移行は保留です。 <a href="__memo_verified_release__">固定版情報</a> <a href="backup-workspace/cycle17-migration.html">合成移行ラボ</a></span> <a href="backup-workspace/trial.html">試験DBへ反映</a> <a href="backup-workspace/trial-rescue.html">緊急救済と保存状況</a></aside>
     </header>
     <div id="storageWarning" class="storage-warning" role="status" hidden></div>
     <section class="editor-card">
@@ -270,10 +270,10 @@
             <time id="localSaveSuccessTime" class="save-success-time" aria-label="ローカル最終保存成功時刻">—</time>
           </span>
           <span class="save-status-group">
-            <button id="browserSaveStatusBtn" class="status-chip save-status-chip" type="button" data-state="saved" aria-haspopup="dialog" aria-expanded="false" aria-controls="browserSavePopover">◉ ブラウザ 保存済み</button>
+            <button id="browserSaveStatusBtn" class="status-chip save-status-chip" type="button" data-state="unknown" aria-haspopup="dialog" aria-expanded="false" aria-controls="browserSavePopover">◉ ブラウザ 保存結果未確認</button>
             <time id="browserSaveSuccessTime" class="save-success-time" aria-label="ブラウザ最終保存成功時刻">—</time>
           </span>
-          <button id="combinedSaveStatusBtn" class="status-chip save-status-chip combined-save-status" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="combinedSavePopover">保存状態</button>
+          <button id="combinedSaveStatusBtn" class="status-chip save-status-chip combined-save-status" type="button" data-state="unknown" aria-haspopup="dialog" aria-expanded="false" aria-controls="combinedSavePopover">保存状態 保存結果未確認</button>
           <section id="browserSavePopover" class="status-popover" role="dialog" aria-labelledby="browserSaveTitle" hidden>
             <div class="text-stats-head"><strong id="browserSaveTitle">ブラウザ保存</strong><button data-close-status-popover type="button" aria-label="ブラウザ保存の詳細を閉じる">×</button></div>
             <div id="browserSavePopoverBody" class="status-popover-body"></div>
@@ -282,12 +282,12 @@
               <button type="button" id="editorRescueTextBtn">本文だけ保存</button>
               <button type="button" id="editorRescueRetryBtn">ブラウザー保存を再試行</button>
               <button type="button" id="editorRescueCheckStoredBtn">本文・添付を保存先と照合</button>
-              <p id="editorRescueStoredStatus" role="status">本文・添付の読戻し未確認。</p>
+              <p id="editorRescueStoredStatus" role="status" data-state="unknown">本文・添付の読戻し未確認。</p>
               <details>
                 <summary>その他の保存状態</summary>
                 <ul>
-                  <li>最新世代 — 独立台帳による確認前</li>
-                  <li>外部バックアップ — 出力したファイルを選んで照合</li>
+                  <li>最新性は不明です。独立した世代記録との照合が必要です。</li>
+                  <li>外部バックアップの有無と状態は未確認です。直前に出力を要求した救済ファイルは、この画面から照合できます。</li>
                   <li>外部フォルダー同期 — 停止中</li>
                   <li>競合候補 — ブラウザ保存の状態と競合原稿の比較画面で確認</li>
                   <li>復元可能性 — 隔離先での復元確認が必要</li>
@@ -295,7 +295,7 @@
               </details>
               <button type="button" id="editorRescueVerifyBtn" disabled>出力した救済ファイルを照合</button>
               <input id="editorRescueVerifyInput" type="file" accept=".zip,.txt" hidden>
-              <p id="editorRescueStatus" role="status" aria-live="polite"></p>
+              <p id="editorRescueStatus" role="status" aria-live="polite" data-state="unknown">このタブでの救済ファイル照合は未確認です。</p>
             </div>
           </section>
           <section id="localSavePopover" class="status-popover" role="dialog" aria-labelledby="localSaveTitle" hidden>
@@ -307,7 +307,7 @@
             <div id="combinedSavePopoverBody" class="status-popover-body"></div>
           </section>
         </div>
-        <span id="saveStatus" class="sr-only" role="status" aria-live="polite">保存済み</span>
+        <span id="saveStatus" class="sr-only" role="status" aria-live="polite">ブラウザ保存結果未確認</span>
       </div>
     </section>
     <div id="editorCardSeparator" class="layout-separator workspace-separator" role="separator" aria-orientation="vertical" aria-label="本文編集欄とカード表示の幅を変更" aria-controls="editor previewCard" aria-valuemin="320" aria-valuenow="320" tabindex="0"></div>
@@ -1133,7 +1133,7 @@
   <script src="daily-trial-context.js?v=0.5.0-5"></script>
   <script src="attachment-storage-preview.js?v=0.5.0-1"></script>
   <script src="offline-startup.js?v=0.5.0-2"></script>
-  <script src="app.js?v=0.5.0-237"></script>
+  <script src="app.js?v=0.5.0-238"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

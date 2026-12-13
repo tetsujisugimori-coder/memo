@@ -298,6 +298,7 @@ function createHarness({
     consoleLogs,
     memoLinkRenameNotifications,
     memoLinkRenameRepairWrites,
+    queueMicrotask,
     createDraftMirrorScheduler,
     startupResilience: require("./startup-resilience.js"),
     removeDuplicateFigureIds: (...args) => { figureNormalizationCalls += 1; return removeDuplicateFigureIds(...args); },
@@ -431,6 +432,8 @@ function createHarness({
     let localSaveOutcomeUnknown = false;
     let localSaveConfigVerified = true;
     let startupRecoveryActive = false;
+    let dbConnectionClosedForUpgrade = false;
+    let saveStatusTime = null;
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
@@ -635,6 +638,8 @@ function createHarness({
     globalThis.harness = {
       foundation: noteSaveFoundation,
       openNote,
+      finishNoteEditorComposition,
+      flushScheduledNoteSave,
       scheduleSave,
       updateCurrentNoteTags,
       mutateNotesAtomically,
@@ -2100,6 +2105,55 @@ test("対象タイトルのIME変換中は改名intentを確定後まで保留�
   await harness.flushPendingMemoLinkRenameSyncs("A");
   assert.equal(harness.liveNote("A").title, "メモC");
   assert.equal((await harness.storedNotes()).find((note) => note.id === "A").title, "メモC");
+});
+
+test("IME変換中のタイマー・選択操作は中間本文を保存せず、先行入力と確定本文を順に扱う", async () => {
+  const writes = [];
+  const harness = createHarness({ writer: async (snapshot) => writes.push(structuredClone(snapshot)) });
+  harness.edit("A", "先に確定した原稿");
+  harness.bodyInput("insertText");
+  harness.setEditorComposition("A");
+  harness.edit("A", "変換の中間文字列");
+  harness.bodyInput("insertCompositionText");
+  harness.openNote("B");
+  assert.equal(harness.state().currentId, "A");
+  assert.equal(harness.runNextTimer(), true);
+  await harness.foundation.whenIdle("A");
+  assert.deepEqual(writes.map(({ id, body, revision }) => ({ id, body, revision })), [
+    { id: "A", body: "先に確定した原稿", revision: 1 }
+  ]);
+
+  harness.edit("A", "変換を確定した原稿");
+  harness.setEditorComposition(null);
+  harness.finishNoteEditorComposition("A");
+  harness.bodyInput("insertText");
+  await Promise.resolve();
+  assert.equal(harness.runNextTimer(), true);
+  await harness.foundation.whenIdle("A");
+  assert.deepEqual(writes.map(({ id, body, revision }) => ({ id, body, revision })), [
+    { id: "A", body: "先に確定した原稿", revision: 1 },
+    { id: "A", body: "変換を確定した原稿", revision: 2 }
+  ]);
+  harness.openNote("B");
+  assert.equal(harness.state().currentId, "B");
+});
+
+test("タイトル変換を取り消した場合は手動保存と遅延処理のどちらでも世代が進まない", async () => {
+  const writes = [];
+  const harness = createHarness({ writer: async (snapshot) => writes.push(structuredClone(snapshot)) });
+  const { title, body } = harness.state();
+  harness.setTitleComposition("A");
+  harness.edit("未確定タイトル", body);
+  harness.titleInput("insertCompositionText");
+  await harness.flushScheduledNoteSave("A");
+  harness.edit(title, body);
+  harness.setTitleComposition(null);
+  harness.finishNoteEditorComposition("A");
+  await Promise.resolve();
+  harness.runNextTimer();
+  await harness.foundation.whenIdle("A");
+  assert.deepEqual(writes, []);
+  assert.equal(harness.foundation.getState("A").currentRevision, 0);
 });
 
 test("遅延通常保存が改名batch後に旧リンクをcommitしてもclean通知の再検証で最新本文を修復する", async () => {
