@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 
 HOST = "127.0.0.1"
-PORT = 48722
+PORT = 48732
 ROOT_PATH = "/__memo_daily_trial__/"
 
 
@@ -129,12 +129,12 @@ def main():
             check("exact origin serves editor bytes", status == 200 and
                   hashlib.sha256(editor).hexdigest() == release["files"]["index.html"])
             check("the explicit browser proxy can reach the same origin",
-                  request("http://127.0.0.1:48722" + ROOT_PATH)[0] == 200)
+                  request("http://127.0.0.1:48732" + ROOT_PATH)[0] == 200)
             check("the browser proxy rejects external targets", request("http://protected.invalid" + ROOT_PATH)[0] == 421)
-            check("alias host refused", request(ROOT_PATH, "localhost:48722")[0] == 421)
+            check("alias host refused", request(ROOT_PATH, "localhost:48732")[0] == 421)
             check("other route refused", request("/other")[0] == 404)
             check("synchronization workspace is not distributed", request(ROOT_PATH + "sync-workspace/index.html")[0] == 404)
-            check("serve-only created no profile", not (root / "sr19-protected-runtime").exists())
+            check("serve-only created no profile", not (root / "sr21-protected-runtime").exists())
             migration = "backup-workspace/cycle17-migration.html"
             status, shown = request(ROOT_PATH + migration)
             check("protected origin serves exact migration lab bytes", status == 200 and

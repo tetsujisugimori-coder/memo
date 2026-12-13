@@ -134,7 +134,7 @@ def verify_protected_bundle():
 
 
 def prepare_profile(identity, offline):
-    runtime = ROOT / "sr19-protected-runtime"
+    runtime = ROOT / "sr21-protected-runtime"
     profile = runtime / "edge-profile"
     receipt = runtime / PROFILE_RECEIPT
     for path in (runtime, profile):

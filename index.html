@@ -175,7 +175,7 @@
           </div>
         </details>
       </div>
-      <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <span id="protectedTrialStorageNotice" hidden>Windows保護試験。外部フォルダーと同期は停止中です。独立台帳による最新性は未確認です。現用移行は保留です。 <a href="__memo_verified_release__">固定版情報</a> <a href="backup-workspace/cycle17-migration.html">合成移行ラボ</a></span> <a href="backup-workspace/trial.html">試験DBへ反映</a> <a href="backup-workspace/trial-rescue.html">緊急救済と保存状況</a></aside>
+      <aside id="dailyUseTrialNotice" hidden>Memo-Nexus 日常利用試験版（合成データ専用） <span id="protectedTrialStorageNotice" hidden>Windows 第21次復旧候補。専用保存領域を使用しています。現用移行は保留です。 <a href="__memo_verified_release__">固定版情報</a> <a href="backup-workspace/cycle17-migration.html">合成移行ラボ</a></span> <a href="backup-workspace/trial.html">試験DBへ反映</a> <a href="backup-workspace/trial-rescue.html">緊急救済と保存状況</a></aside>
     </header>
     <div id="storageWarning" class="storage-warning" role="status" hidden></div>
     <section class="editor-card">
@@ -281,8 +281,18 @@
               <button type="button" id="editorRescueZipBtn">編集中の原稿と添付を退避</button>
               <button type="button" id="editorRescueTextBtn">本文だけ保存</button>
               <button type="button" id="editorRescueRetryBtn">ブラウザー保存を再試行</button>
-              <button type="button" id="editorRescueCheckStoredBtn">編集中の本文と保存先を照合</button>
-              <p id="editorRescueStoredStatus" role="status"></p>
+              <button type="button" id="editorRescueCheckStoredBtn">本文・添付を保存先と照合</button>
+              <p id="editorRescueStoredStatus" role="status">本文・添付の読戻し未確認。</p>
+              <details>
+                <summary>その他の保存状態</summary>
+                <ul>
+                  <li>最新世代 — 独立台帳による確認前</li>
+                  <li>外部バックアップ — 出力したファイルを選んで照合</li>
+                  <li>外部フォルダー同期 — 停止中</li>
+                  <li>競合候補 — ブラウザ保存の状態と競合原稿の比較画面で確認</li>
+                  <li>復元可能性 — 隔離先での復元確認が必要</li>
+                </ul>
+              </details>
               <button type="button" id="editorRescueVerifyBtn" disabled>出力した救済ファイルを照合</button>
               <input id="editorRescueVerifyInput" type="file" accept=".zip,.txt" hidden>
               <p id="editorRescueStatus" role="status" aria-live="polite"></p>
@@ -1120,10 +1130,10 @@
   <script src="local-generation.js?v=0.5.0-1"></script>
   <script src="backup-workspace/snapshot-lock.js?v=0.5.0-1"></script>
   <script src="memo-db-schema.js?v=0.5.0-1"></script>
-  <script src="daily-trial-context.js?v=0.5.0-4"></script>
+  <script src="daily-trial-context.js?v=0.5.0-5"></script>
   <script src="attachment-storage-preview.js?v=0.5.0-1"></script>
   <script src="offline-startup.js?v=0.5.0-2"></script>
-  <script src="app.js?v=0.5.0-236"></script>
+  <script src="app.js?v=0.5.0-237"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

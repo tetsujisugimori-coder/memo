@@ -2,7 +2,7 @@
   const enabled = location.protocol === "http:" && location.hostname === "127.0.0.1" &&
     location.pathname.startsWith("/__memo_daily_trial__/");
   if (!enabled) return;
-  const protectedTrialOrigin = "http://127.0.0.1:48722";
+  const protectedTrialOrigin = "http://127.0.0.1:48732";
   const protectedOrigin = location.origin === protectedTrialOrigin;
   const pointerKey = "memo-nexus-daily-trial-pointer-v1";
   const initialName = "memo-nexus-daily-trial-initial";

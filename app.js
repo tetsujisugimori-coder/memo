@@ -5110,6 +5110,9 @@ async function importMarkdownZip(file) {
     return false;
   }
   cancelBackupReadBtn.hidden = true;
+  if (protectedTrialStorage) {
+    throw new Error("旧形式のZIPは元ファイルのまま保持してください。専用保存先への取り込みを保留しました。");
+  }
   if (backupImportStatus) backupImportStatus.textContent = "Markdown ZIPを取り込んでいます…";
   const plans = buildMarkdownBundleImport(entries, () => crypto.randomUUID());
   await saveCurrentNote();
@@ -9134,6 +9137,7 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
 
 async function handleMemoSyncMessage(message) {
   if (!message || startupRecoveryActive) return;
+  if (message.memoId === currentId || message.memoIds?.includes(currentId)) invalidateEditorRescueReadback();
   if (message.type === "memo-link-renamed") {
     await applyMemoLinkRenameSync(message);
     return;
@@ -13057,6 +13061,7 @@ function cleanupAttachmentObjectUrls() {
 async function renderAttachmentsForCurrentNote() {
   const note = currentNote();
   const token = ++attachmentRenderToken;
+  invalidateEditorRescueReadback();
   cleanupAttachmentObjectUrls();
   currentAttachments = [];
   attachmentList.innerHTML = "";
@@ -13082,6 +13087,7 @@ async function renderAttachmentsForCurrentNote() {
 }
 
 function renderAttachmentList() {
+  invalidateEditorRescueReadback();
   attachmentList.innerHTML = "";
   attachmentCount.textContent = `${currentAttachments.length}件`;
   attachmentUsage.textContent = `使用容量 ${formatAttachmentBytes(attachmentTotalSize())} / ${formatAttachmentBytes(MAX_ATTACHMENT_TOTAL_BYTES)}`;
@@ -16289,10 +16295,9 @@ async function downloadMarkdownZip() {
     }
     const state = await readPortableBackupState();
     const files = await buildPortableBackupZipFiles(state);
-    console.log("ZIP backup", {
-      fileCount: files.length,
-      fileNames: files.map((file) => file.name)
-    });
+    if (!protectedTrialStorage) {
+      console.log("ZIP backup", { fileCount: files.length, fileNames: files.map(file => file.name) });
+    }
     const blob = await makeZip(files);
     let registered = false;
     try {
@@ -16743,6 +16748,37 @@ async function verifyEditorRescueFile(event) {
   }
 }
 
+function invalidateEditorRescueReadback() {
+  if (!protectedTrialStorage) return;
+  editorRescueStoredCheck += 1;
+  const status = $("editorRescueStoredStatus");
+  const pending = "本文・添付の読戻し未確認。";
+  if (status && status.textContent !== pending) status.textContent = pending;
+}
+
+function readEditorRescueSnapshot(noteId) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME], "readonly");
+    const note = transaction.objectStore(STORE_NAME).get(noteId);
+    const assets = transaction.objectStore(ATTACHMENT_STORE_NAME).index("memoId").getAll(noteId);
+    transaction.oncomplete = () => resolve({ note: note.result, attachments: assets.result });
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+async function matchesEditorRescueAttachments(displayed, snapshots) {
+  if (displayed.length !== snapshots.length) return false;
+  const stored = new Map(snapshots.map(item => [item.id, attachmentForRead(item)]));
+  for (const item of displayed) {
+    const saved = stored.get(item.id);
+    if (!saved || item.memoId !== saved.memoId || item.fileName !== saved.fileName ||
+        !(item.blob instanceof Blob) || !(saved.blob instanceof Blob) ||
+        item.blob.size !== saved.blob.size || item.blob.type !== saved.blob.type) return false;
+    if (await sha256FileBytes(item.blob) !== await sha256FileBytes(saved.blob)) return false;
+  }
+  return true;
+}
+
 async function checkEditorRescueStoredNote() {
   const note = currentNote();
   if (!protectedTrialStorage || !note) return;
@@ -16751,22 +16787,30 @@ async function checkEditorRescueStoredNote() {
   const { id, revision } = note;
   const title = titleInput.value;
   const body = editor.value;
-  status.textContent = "IndexedDBから本文を読み戻しています。";
+  const displayed = currentAttachments;
+  status.textContent = "保存先から同じ時点の本文と添付を読み戻しています。";
   try {
-    const stored = (await getStoredNoteSnapshots([id])).get(id);
+    const snapshot = await readEditorRescueSnapshot(id);
+    const bodyMatches = snapshot.note?.title === title && snapshot.note.body === body &&
+      Number.isSafeInteger(revision) && snapshot.note.revision === revision;
+    const expectedIds = new Set(displayed.map(item => item.id));
+    const missingReference = [...extractAttachmentReferenceIds(body)].some(id => !expectedIds.has(id));
+    const attachmentsMatch = !missingReference &&
+      displayed.every(item => item.memoId === id) &&
+      await matchesEditorRescueAttachments(displayed, snapshot.attachments);
     if (check !== editorRescueStoredCheck) return;
-    if (currentId !== id || currentNote()?.revision !== revision || titleInput.value !== title || editor.value !== body) {
-      status.textContent = "照合中に編集対象が変わりました。もう一度照合してください。";
+    if (currentId !== id || currentNote()?.revision !== revision || titleInput.value !== title ||
+        editor.value !== body || currentAttachments !== displayed) {
+      status.textContent = "照合中に対象が変わりました。もう一度照合してください。";
       return;
     }
-    if (stored?.title === title && stored.body === body && Number.isSafeInteger(revision) && stored.revision === revision) {
-      status.textContent = `照合時点で保存先の本文・タイトル・revision ${revision} が一致しました。添付未照合・最新性不明。`;
-      return;
-    }
-    const savedRevision = Number.isSafeInteger(stored?.revision) ? stored.revision : "不明";
-    status.textContent = `編集中の内容またはrevisionが保存先と一致しません。編集側 ${revision ?? "不明"}、保存側 ${savedRevision}。`;
+    const pending = (pendingAttachmentAdditions.get(id) ?? 0) + (editorRescuePendingFiles.get(id)?.size ?? 0);
+    const bodyState = bodyMatches ? "一致（revision " + revision + "）" : "不一致";
+    const assetsState = pending ? "処理中または退避待ちの添付あり"
+      : attachmentsMatch ? displayed.length + "件一致" : "不一致または欠損";
+    status.textContent = "今回の読戻し 本文・タイトル " + bodyState + "。添付 " + assetsState + "。";
   } catch {
-    if (check === editorRescueStoredCheck) status.textContent = "保存先から本文を読み取れませんでした。";
+    if (check === editorRescueStoredCheck) status.textContent = "保存先から本文・添付を読み取れませんでした。";
   }
 }
 
@@ -19488,7 +19532,9 @@ editor.addEventListener("dragover", (event) => {
   if (editorDropHasFiles(event)) event.preventDefault();
 });
 editor.addEventListener("drop", handleEditorAttachmentDrop);
+titleInput.addEventListener("input", invalidateEditorRescueReadback);
 titleInput.addEventListener("input", handleTitleTypingInput);
+editor.addEventListener("input", invalidateEditorRescueReadback);
 editor.addEventListener("input", handleEditorTypingInput);
 editor.addEventListener("select", rememberEditorSelectionRange);
 editor.addEventListener("select", () => {
