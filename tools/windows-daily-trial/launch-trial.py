@@ -20,6 +20,7 @@ APP = ROOT / "app"
 PORT = 48721
 PROTECTED_PORT = urlsplit(ORIGIN).port
 PROFILE_RECEIPT = "profile-release.sha256"
+PROTECTED_RUNTIME = "sr22-protected-runtime"
 RELEASE_PATH = "__memo_verified_release__"
 RESPONSE_WRITE_SIZE = 32 * 1024
 
@@ -134,7 +135,7 @@ def verify_protected_bundle():
 
 
 def prepare_profile(identity, offline):
-    runtime = ROOT / "sr21-protected-runtime"
+    runtime = ROOT / PROTECTED_RUNTIME
     profile = runtime / "edge-profile"
     receipt = runtime / PROFILE_RECEIPT
     for path in (runtime, profile):
@@ -156,13 +157,20 @@ def prepare_profile(identity, offline):
 
 def protected_browser(edge, identity, offline, page=""):
     profile = prepare_profile(identity, offline)
-    return subprocess.Popen([
+    command = [
         str(edge), f"--user-data-dir={profile}", "--no-first-run",
         "--disable-background-networking", "--disable-background-mode", "--disable-sync", "--no-default-browser-check",
         "--disable-features=msImplicitSignin,msSingleSignOnOSForPrimaryAccount,msEdgeAccountConsistency",
         f"--proxy-server={ORIGIN}", "--proxy-bypass-list=<-loopback>",
         f"--app={ORIGIN}{PREFIX}{page}",
-    ])
+    ]
+    try:
+        browser = subprocess.Popen(command)
+    except OSError as error:
+        code = getattr(error, "winerror", None) or error.errno
+        raise ValueError(f"The dedicated Edge process could not be created (code {code}).") from error
+    print("Dedicated Edge process started. Confirm that the trial editor is ready in the window.", flush=True)
+    return browser
 
 
 def wait_for_window(browser):
@@ -170,7 +178,7 @@ def wait_for_window(browser):
         try:
             result = browser.wait()
             if result:
-                raise ValueError(f"Dedicated Edge exited with status {result}.")
+                raise ValueError(f"Dedicated Edge exited with status {result} (0x{result & 0xffffffff:08X}).")
             return
         except KeyboardInterrupt:
             print("Close the dedicated Edge trial window first.", flush=True)
