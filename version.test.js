@@ -61,13 +61,13 @@ test("全ローカルCSS・JavaScriptを0.5.0のキャッシュ識別子で読�
   assert.match(html, /extensions\/web-clipper\/transfer-lifecycle\.js\?v=0\.5\.0-2/);
   assert.match(html, /web-clipper-config\.js\?v=0\.5\.0-4/);
   assert.match(html, /table-file-export-utils\.js\?v=0\.5\.0-4/);
-  assert.deepEqual(assetVersions.filter(asset => asset.path === "app.js").map(asset => asset.version), ["0.5.0-236"]);
+  assert.deepEqual(assetVersions.filter(asset => asset.path === "app.js").map(asset => asset.version), ["0.5.0-237"]);
   assert.deepEqual(assetVersions.filter(asset => asset.path === "startup-resilience.js").map(asset => asset.version), ["20261129-3"]);
   for (const asset of ["note-conflict-ui.js", "note-conflict.css"]) {
     assert.deepEqual(assetVersions.filter(item => item.path === asset).map(item => item.version), ["0.5.0-2"]);
   }
   assert.deepEqual(assetVersions.filter(item => item.path === "note-conflict-store.js").map(item => item.version), ["0.5.0-3"]);
-  assert.deepEqual(assetVersions.filter(item => item.path === "daily-trial-context.js").map(item => item.version), ["0.5.0-4"]);
+  assert.deepEqual(assetVersions.filter(item => item.path === "daily-trial-context.js").map(item => item.version), ["0.5.0-5"]);
   assert.match(html, /feature-palette\.js\?v=0\.5\.0-2/);
   assert.match(html, /report-print\.css\?v=0\.5\.0-3/);
 });

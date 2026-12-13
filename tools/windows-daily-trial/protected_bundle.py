@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 
 RELEASE_FILE = "memo-protected-release.json"
-ORIGIN = "http://127.0.0.1:48722"
+ORIGIN = "http://127.0.0.1:48732"
 PREFIX = "/__memo_daily_trial__/"
 REQUIRED = {
     "index.html", "app.js", "daily-trial-context.js", "note-conflict-store.js",
