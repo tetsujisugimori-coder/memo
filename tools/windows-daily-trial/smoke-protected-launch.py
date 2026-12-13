@@ -134,7 +134,7 @@ def main():
             check("alias host refused", request(ROOT_PATH, "localhost:48732")[0] == 421)
             check("other route refused", request("/other")[0] == 404)
             check("synchronization workspace is not distributed", request(ROOT_PATH + "sync-workspace/index.html")[0] == 404)
-            check("serve-only created no profile", not (root / "sr21-protected-runtime").exists())
+            check("serve-only created no profile", not (root / "sr22-protected-runtime").exists())
             migration = "backup-workspace/cycle17-migration.html"
             status, shown = request(ROOT_PATH + migration)
             check("protected origin serves exact migration lab bytes", status == 200 and
