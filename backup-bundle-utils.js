@@ -354,10 +354,11 @@
           localCreatedAt: metadata.localCreatedAt || null, updatedAt: metadata.updatedAt || metadata.bodyUpdatedAt || null,
           bodyUpdatedAt: metadata.bodyUpdatedAt || metadata.updatedAt || null, localSavedAt: metadata.localSavedAt || null,
           isFlagged: Boolean(metadata.flagged), deletedAt: metadata.deletedAt || (metadata.trashed ? metadata.updatedAt : null),
-          sortOrder: Number(metadata.sortOrder || 0), source: metadata.source || undefined,
+          sortOrder: Number(metadata.sortOrder || 0),
+          ...(metadata.source && { source: metadata.source }),
           tags: Array.isArray(metadata.tags) ? metadata.tags : [],
-          explanations: Array.isArray(metadata.explanations) ? metadata.explanations : undefined,
-          fontSettings: metadata.fontSettings || undefined
+          ...(Array.isArray(metadata.explanations) && { explanations: metadata.explanations }),
+          ...(metadata.fontSettings && { fontSettings: metadata.fontSettings })
         };
         if (noteIds.has(note.id)) throw new Error(`メモIDが重複しています: ${note.id}`);
         noteIds.add(note.id);
