@@ -32,6 +32,17 @@ test("添付目録を省略した旧ZIPのメモは既存添付を置換しな�
   assert.deepEqual(attachmentIdsToReplace(notes, new Map([["legacy", [{ id: "keep" }]]])), []);
 });
 
+test("ZIPから読み取る原稿は省略された任意メタデータを持たない", () => {
+  const markdown = serializeLocalNote({ id: "rescue", title: "救済する合成原稿" }, "本文")
+    .replace(/^explanations:.*\n/m, "");
+  const entries = [entry("manifest.json", JSON.stringify(manifest({ version: 2 }))),
+    entry("collections.json", "[]"), entry("notes/rescue.md", markdown)];
+  const { notes } = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
+  const { note } = notes[0];
+  assert.equal(note.body, "本文");
+  for (const field of ["source", "explanations", "fontSettings"]) assert.equal(Object.hasOwn(note, field), false);
+});
+
 test("設定入りのZIPは診断で存在を示し、設定を黙って省いた復元を拒む", () => {
   const entries = [entry("manifest.json", JSON.stringify(manifest())), entry("settings.json", "{}")];
   assert.equal(inspectPortableBackup(entries).settings, "present_unverified");
