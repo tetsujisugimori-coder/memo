@@ -364,6 +364,8 @@ function createHarness({
     let pendingMemoSync = null;
     let editorCompositionNoteId = null;
     let titleCompositionNoteId = null;
+    let compositionUndoSnapshot = null;
+    const noteCompositionWaiters = new Map();
     let lastUndoSnapshotAt = 0;
     let layoutMode = "wide";
     let isPopoutWindow = false;
@@ -598,20 +600,17 @@ function createHarness({
       }
     }
 
-    function saveCurrentDraftMirror(noteId = currentId) {
-      if (!noteId || noteId !== currentId) return false;
-      const note = currentNote();
-      if (!note || note.id !== noteId) return false;
-      normalizeEditorFigureIdsBeforeSave(noteId);
-      draftMirrorWrites.push({
-        id: note.id,
-        revision: note.revision,
-        title: titleInput.value || titleFromBody(editor.value) || "無題メモ",
-        body: editor.value,
-        currentIdAtWrite: currentId
-      });
-      return true;
-    }
+    const DRAFT_STORAGE_KEY = "synthetic-draft-mirror";
+    const UNCLASSIFIED_COLLECTION_ID = "unclassified";
+    const localStorage = {
+      setItem(key, value) {
+        if (key !== DRAFT_STORAGE_KEY) throw new Error("unexpected draft key");
+        const draft = JSON.parse(value);
+        draftMirrorWrites.push({ id: draft.id, revision: noteForSave(draft.id).revision,
+          title: draft.title, body: draft.body, currentIdAtWrite: currentId });
+      }
+    };
+    ${sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror(")}
     const draftMirrorScheduler = createDraftMirrorScheduler({
       delay: 200,
       setTimer: setDraftTimeout,
@@ -2097,6 +2096,68 @@ test("対象タイトルのIME変換中は改名intentを確定後まで保留�
   await harness.flushPendingMemoLinkRenameSyncs("A");
   assert.equal(harness.liveNote("A").title, "メモC");
   assert.equal((await harness.storedNotes()).find((note) => note.id === "A").title, "メモC");
+});
+
+test("P2: 別メモの改名通知は参照元のタイトルIME中に両DOMを置き換えない", async () => {
+  const harness = createHarness({
+    initialNotes: [
+      { id: "A", title: "参照元", body: "初期 [[* メモB]]", revision: 0, updatedAt: 1 },
+      { id: "B", title: "メモB", body: "", revision: 0, updatedAt: 1 }
+    ]
+  });
+  harness.setTitleComposition("A");
+  harness.edit("へんかんちゅう", "初期 [[* メモB]]");
+  await harness.applyMemoLinkRenameSync({
+    type: "memo-link-renamed", renameId: "rename-source-title-ime", targetNoteId: "B",
+    oldTitle: "メモB", newTitle: "メモC", resolvedSourceNoteIds: ["A"], updatedAt: 20
+  });
+  assert.equal(harness.state().title, "へんかんちゅう");
+  assert.equal(harness.liveNote("A").title, "参照元");
+  assert.equal(harness.liveNote("A").body, "初期 [[* メモB]]");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "初期 [[* メモB]]");
+  harness.edit("参照元", "初期 [[* メモB]]");
+  harness.setTitleComposition(null);
+  await harness.flushPendingMemoLinkRenameSyncs("A");
+  assert.equal(harness.state().title, "参照元");
+  assert.equal(harness.state().body, "初期 [[* メモC]]");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "初期 [[* メモC]]");
+});
+
+test("P2: 改名対象の本文IME中にも対象タイトルの更新通知を保留する", async () => {
+  const harness = createHarness({
+    initialNotes: [{ id: "A", title: "メモB", body: "確定本文", revision: 0, updatedAt: 1 }]
+  });
+  harness.setEditorComposition("A");
+  harness.edit("メモB", "未確定本文");
+  await harness.applyMemoLinkRenameSync({
+    type: "memo-link-renamed", renameId: "rename-target-body-ime", targetNoteId: "A",
+    oldTitle: "メモB", newTitle: "メモC", resolvedSourceNoteIds: [], updatedAt: 20
+  });
+  assert.equal(harness.state().body, "未確定本文");
+  assert.equal(harness.liveNote("A").body, "確定本文");
+  assert.equal(harness.liveNote("A").title, "メモB");
+  harness.edit("メモB", "確定本文");
+  harness.setEditorComposition(null);
+  await harness.flushPendingMemoLinkRenameSyncs("A");
+  assert.equal(harness.state().title, "メモC");
+  assert.equal(harness.state().body, "確定本文");
+});
+
+test("IME中の明示保存・予約ミラーは従前の確定値だけを保存する", async () => {
+  const harness = createHarness();
+  harness.edit("A", "先行確定編集");
+  harness.scheduleSave();
+  const revision = harness.liveNote("A").revision;
+  harness.setEditorComposition("A");
+  harness.edit("A", "未確定文字");
+  harness.bodyInput("insertCompositionText");
+  harness.runAllDraftTimersIncludingCleared();
+  await harness.enqueueNoteSave("A");
+  assert.equal(harness.liveNote("A").revision, revision);
+  assert.equal(harness.liveNote("A").body, "先行確定編集");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "先行確定編集");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body, "先行確定編集");
+  assert.equal(harness.state().body, "未確定文字");
 });
 
 test("遅延通常保存が改名batch後に旧リンクをcommitしてもclean通知の再検証で最新本文を修復する", async () => {
