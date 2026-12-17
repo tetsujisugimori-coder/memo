@@ -66,6 +66,8 @@
         id: String(attachment.id || ""),
         fileName: String(attachment.fileName || ""),
         mimeType: String(attachment.mimeType || attachment.blob?.type || "application/octet-stream"),
+        ...(attachment.originalFileName && { originalFileName: String(attachment.originalFileName) }),
+        ...(typeof attachment.originalMimeKnown === "boolean" && { originalMimeKnown: attachment.originalMimeKnown }),
         kind: attachment.kind || null
       })).filter((attachment) => attachment.id && attachment.fileName),
       formatVersion: 1

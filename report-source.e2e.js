@@ -97,9 +97,16 @@ async function verifyFenceSources(page,open) {
     const restored=await open();await restored.locator('#importMarkdownZipInput').setInputFiles({name:'fence-'+name+'.zip',mimeType:'application/zip',buffer});
     if(name==='backup'){await restored.locator('#backupPreviewDialog').waitFor({state:'visible'});await restored.locator('#confirmBackupPreviewBtn').click();await restored.locator('#backupPreviewStatus').getByText(/取り込みが完了しました/).waitFor();await restored.locator('#cancelBackupPreviewBtn').click();await restored.evaluate(id=>openNote(id),noteId);}
     await restored.locator('#preview .table-block').waitFor().catch(async error=>{console.error('Fence ZIP diagnostic',name,await restored.evaluate(async()=>({id:currentId,body:editor.value,notes:(await getStoredNotes()).map(n=>({id:n.id,title:n.title,body:n.body})),status:document.querySelector('#importStatus')?.textContent})));throw error;});const imported=await saved(restored);
-    const expectedBody=originalZip.body.replaceAll(originalZip.images[0].images[0].id,imported.images[0].images[0].id);
-    assert.notEqual(imported.images[0].images[0].id,originalZip.images[0].images[0].id,name+' uses the existing attachment ID reassignment');
-    assert.equal(imported.body,expectedBody,name+' changes only attachment IDs');assert.deepEqual(imported.sources,originalZip.sources);assert.deepEqual(imported.tables,originalZip.tables);
+    const originalId=originalZip.images[0].images[0].id;
+    const importedId=imported.images[0].images[0].id;
+    let expectedBody=originalZip.body;
+    if(name==='backup'){
+      assert.equal(importedId,originalId,'portable backup preserves the attachment ID');
+    }else{
+      assert.notEqual(importedId,originalId,'Markdown ZIP reassigns the attachment ID');
+      expectedBody=expectedBody.replaceAll(originalId,importedId);
+    }
+    assert.equal(imported.body,expectedBody,name+' preserves the body and attachment references');assert.deepEqual(imported.sources,originalZip.sources);assert.deepEqual(imported.tables,originalZip.tables);
     assert.deepEqual(imported.images[0].images[0].figureMetadata,originalZip.images[0].images[0].figureMetadata);
     await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,expectedBody);await restored.context().close();
   }
@@ -317,7 +324,12 @@ async function verifyFenceSources(page,open) {
       // Existing Markdown ZIP export appends an unused attachment as an ordinary image.
       assert.equal(result.images.length,mixed.images.length+(name==='markdown'?1:0));
       for(const extra of result.images.slice(mixed.images.length))assert.equal(extra.images[0].figureMetadata,undefined);
-      if(name==='markdown')assert.notEqual(result.images[0].images[0].id,mixed.images[0].images[0].id);
+      if(name==='markdown'){
+        assert.notEqual(result.images[0].images[0].id,mixed.images[0].images[0].id);
+      }else{
+        assert.deepEqual(result.images.map(block=>block.images.map(image=>image.id)),
+          mixed.images.map(block=>block.images.map(image=>image.id)),'portable backup preserves every referenced attachment ID');
+      }
       assert.deepEqual(await restored.locator('.timeline-item .content-citations .citation-link').allTextContents(),['[2]','[1]']);
       assert.equal(await restored.locator('.report-sources li').count(),2);
       await restored.reload();await restored.locator('#appStartupGuard').waitFor({state:'hidden'});assert.equal((await saved(restored)).body,result.body);await restored.context().close();

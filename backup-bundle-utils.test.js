@@ -15,6 +15,55 @@ function entry(name, content) {
   return { name, data: typeof content === "string" ? new TextEncoder().encode(content) : content };
 }
 
+test("新形式は6種類の添付ID・所有・原名・指定MIME・種類・本体と本文参照を保持する", () => {
+  const formats = [
+    ["png", "image/png", "image"], ["jpg", "image/jpeg", "image"],
+    ["webp", "image/webp", "image"], ["gif", "image/gif", "image"],
+    ["pdf", "application/pdf", "pdf"], ["txt", "text/plain; charset=UTF-8", "file"]
+  ];
+  const files = [
+    entry("manifest.json", JSON.stringify(manifest({
+      attachmentIdentity: 1, notesCount: formats.length, assetsCount: formats.length, tagsCount: 0, collectionsCount: 0
+    }))),
+    entry("collections.json", "[]"), entry("tags.json", "[]")
+  ];
+  const expected = [];
+  for (const [index, [extension, mimeType, kind]] of formats.entries()) {
+    const memoId = `fixture-${index}`;
+    const id = `asset-${index}`;
+    const body = `[添付](attachment://${id})`;
+    const fileName = `${id}.${extension}`;
+    const originalFileName = `合成資料 ${index}.${extension}`;
+    const data = Uint8Array.of(index, 10, 20);
+    const metadata = { id, fileName, originalFileName, mimeType, kind };
+    files.push(entry(`notes/${memoId}.md`, serializeLocalNote({ id: memoId }, body, [metadata])));
+    files.push(entry(`assets/${fileName}`, data));
+    expected.push({ memoId, body, asset: { id, fileName: originalFileName, mimeType, kind, originalMimeKnown: true, data } });
+  }
+  const { notes } = parsePortableBackup(files, { parseNote: parseLocalNote, verifyInventory: true });
+  assert.deepEqual(notes.map(({ note, attachments }) => ({ memoId: note.id, body: note.body, asset: attachments[0] })), expected);
+  assert.throws(() => parsePortableBackup(files.filter(file => file.name !== "assets/asset-0.png"), {
+    parseNote: parseLocalNote, verifyInventory: true
+  }), /収録件数/);
+  assert.equal(isPortableBackup(files.filter(file => file.name !== "manifest.json")), true);
+  assert.throws(() => parsePortableBackup([entry("manifest.json", "{")], { parseNote: parseLocalNote }), /壊れています/);
+});
+
+test("旧形式は添付IDを安全に割り直し、推定MIMEを元MIMEとして扱わない", () => {
+  const legacy = [
+    entry("manifest.json", '{"format":"memo-nexus-backup","version":1,"exportedAt":"2026-08-15T00:00:00.000Z"}'),
+    entry("notes/old.md", '---\nmemoNexusId: "old"\n---\n\n![旧](../assets/old.png)'),
+    entry("assets/old.png", Uint8Array.of(1, 2, 3))
+  ];
+  const options = { parseNote: parseLocalNote, verifyInventory: true, idFactory: () => "new-id" };
+  const [plan] = parsePortableBackup(legacy, options).notes;
+  assert.equal(plan.note.body, "![旧](attachment://new-id)");
+  assert.deepEqual(plan.attachments[0], {
+    id: "new-id", fileName: "old.png", mimeType: "image/png", originalMimeKnown: false, kind: null, data: Uint8Array.of(1, 2, 3)
+  });
+  assert.throws(() => parsePortableBackup(legacy.slice(0, 2), options), /添付本体/);
+});
+
 function manifest(overrides = {}) {
   return { ...buildManifest({
     appVersion: "0.5.0", savedAt: "2026-08-15T00:00:00.000Z", exportedAt: "2026-08-15T00:00:00.000Z",
@@ -22,11 +71,32 @@ function manifest(overrides = {}) {
   }), ...overrides };
 }
 
+test("旧ZIPの汎用MIMEで画像の表示用の型と参照を復元し、元のMIMEは不明を維持する", () => {
+  const note = { id: "legacy-mime", title: "Old export" };
+  const declarations = [
+    { id: "old-png", fileName: "old-png.png", mimeType: "application/octet-stream", kind: null },
+    { id: "old-pdf", fileName: "old-pdf.pdf", mimeType: "application/octet-stream", kind: null },
+    { id: "old-bin", fileName: "old-bin.bin", mimeType: "application/octet-stream", kind: null },
+    { id: "known-bin", fileName: "known-bin.png", mimeType: "application/octet-stream", originalMimeKnown: true, kind: "file" }
+  ];
+  const files = [
+    entry("manifest.json", '{"format":"memo-nexus-backup","version":6,"exportedAt":"2026-08-15T00:00:00.000Z"}'),
+    entry("notes/memo.md", serializeLocalNote(note, "![Old](attachment://old-png)", declarations)),
+    ...declarations.map(asset => entry("assets/" + asset.fileName, Uint8Array.of(1, 2, 3)))
+  ];
+  let next = 0;
+  const [restored] = parsePortableBackup(files, { parseNote: parseLocalNote, verifyInventory: true, idFactory: () => `new-${++next}` }).notes;
+  assert.equal(restored.note.body, "![Old](attachment://new-1)");
+  assert.deepEqual(restored.attachments.map(asset => [asset.mimeType, asset.originalMimeKnown]), [
+    ["image/png", false], ["application/pdf", false], ["application/octet-stream", false], ["application/octet-stream", true]
+  ]);
+});
+
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
   assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
-  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-10/);
+  assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-11/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });
 
