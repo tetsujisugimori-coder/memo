@@ -88,10 +88,10 @@ function undoFixture() {
   const context = vm.createContext({ currentId:"note", undoStack:[], redoStack:[], UNDO_LIMIT:100, lastUndoSnapshotAt:0,
     titleInput:{value:"title"}, editor:{value:"table"}, undoBtn:{}, redoBtn:{}, saves:0,
     renderTableBlockEditors(){}, renderNoteMeta(){}, scheduleSave(){ context.saves++; },
-    editorCompositionNoteId:null, titleCompositionNoteId:null, compositionUndoSnapshot:null,
+    editorCompositionNoteId:null, titleCompositionNoteId:null, compositionUndoSnapshot:null, completedComposition:null,
     currentNote(){return {id:context.currentId};}, noteSaveFoundation:{isTerminal(){return false;}},
     removeDuplicateFigureIds, typingPerformanceEnabled:false, UNDO_INPUT_INTERVAL_MS:1000 });
-  for(const name of ["isNoteEditorComposing", "normalizeEditorFigureIds", "captureUndoSnapshot", "shouldForceUndoSnapshot", "pushUndoSnapshot", "undoLastEdit", "redoLastEdit", "updateUndoButton"]) {
+  for(const name of ["isNoteEditorComposing", "normalizeEditorFigureIds", "captureUndoSnapshot", "isExplicitCompositionCompletionInput", "shouldForceUndoSnapshot", "pushUndoSnapshot", "undoLastEdit", "redoLastEdit", "updateUndoButton"]) {
     const source=app.match(new RegExp("function "+name+"\\([^]*?\\n\\}"))[0];
     vm.runInContext(source,context);
   }

@@ -8,7 +8,7 @@ function fixture() {
   let time = 10000;
   const ctx = vm.createContext({
     currentId:"A", editorCompositionNoteId:null, titleCompositionNoteId:null,
-    compositionUndoSnapshot:null, noteCompositionWaiters:new Map(),
+    compositionUndoSnapshot:null, completedComposition:null, noteCompositionWaiters:new Map(),
     undoStack:[], redoStack:[], UNDO_LIMIT:100, lastUndoSnapshotAt:0, UNDO_INPUT_INTERVAL_MS:1000,
     titleInput:{value:"題", events:{}, addEventListener(name, cb){this.events[name]=cb;}},
     editor:{value:"確定", events:{}, addEventListener(name, cb){this.events[name]=cb;}},
@@ -21,7 +21,7 @@ function fixture() {
     flushPendingMemoLinkRenameSyncs:async()=>{},
   });
   for (const name of ["isNoteEditorComposing","rememberCompositionUndoSnapshot","finishNoteEditorComposition",
-    "captureUndoSnapshot","shouldForceUndoSnapshot","pushUndoSnapshot","undoLastEdit","redoLastEdit","updateUndoButton"]) {
+    "captureUndoSnapshot","isExplicitCompositionCompletionInput","shouldForceUndoSnapshot","pushUndoSnapshot","undoLastEdit","redoLastEdit","updateUndoButton"]) {
     const match = source.match(new RegExp("function " + name + "\\([^]*?\\n\\}"));
     // The original main does not define the new helper functions. Execute
     // its real event handlers/undo routines as the negative control.
