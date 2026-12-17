@@ -7530,17 +7530,19 @@ function handleCompletedCompositionInput(field, event) {
   if (!note || note.deletedAt || noteSaveFoundation.isTerminal(note.id)) return true;
   const held = noteConflictStates.get(note.id);
   if (held?.compositionConflict) {
-    titleInput.value = held.recovery.draft.title;
-    editor.value = held.recovery.draft.body;
-    completedComposition = null;
+    // A distinct late final value is another recovery candidate, never a
+    // normal save. Preserve the unedited field from the existing recovery.
+    const draft = held.recovery.draft;
+    const title = field === "title" ? titleInput.value : draft.title;
+    const body = field === "body" ? editor.value : draft.body;
+    if (title !== draft.title || body !== draft.body) {
+      preserveCompositionMergeConflict(note, { title, body });
+    } else {
+      titleInput.value = draft.title;
+      editor.value = draft.body;
+    }
     return true;
   }
-  if (!tail.committedRenames.length) {
-    tail.title = titleInput.value;
-    tail.body = editor.value;
-    return false;
-  }
-
   // The browser may deliver the final IME value after our first projection.
   // Reapply only known committed link changes; the other field comes from
   // the latest model. An unrelated same-field update must not be overwritten.
@@ -7548,7 +7550,6 @@ function handleCompletedCompositionInput(field, event) {
   const nextBody = field === "body" ? rebaseCompositionRenameBody(editor.value, note.id, tail.committedRenames) : note.body;
   if ((field === "title" && note.title !== tail.title && nextTitle !== note.title)
       || (field === "body" && note.body !== tail.body && nextBody !== note.body)) {
-    completedComposition = null;
     preserveCompositionMergeConflict(note, { title: nextTitle, body: field === "body" ? editor.value : note.body });
     return true;
   }
@@ -7663,7 +7664,13 @@ function finishNoteEditorComposition(noteId) {
         let changed = titleInput.value !== before.title || editor.value !== before.body;
         if (before.committedRenames.length) {
           const reconciled = reconcileCompositionBatch(before);
-          if (!reconciled) return;
+          if (!reconciled) {
+            if (noteConflictStates.get(noteId)?.compositionConflict) {
+              completedComposition = { noteId, fields: before.fields, committedRenames: [...before.committedRenames],
+                title: titleInput.value, body: editor.value, undoBefore, historyRecorded: false };
+            }
+            return;
+          }
           undoBefore = reconciled.latest;
           changed = reconciled.changed;
           // A pre-existing dirty draft merged by the batch still needs saving,

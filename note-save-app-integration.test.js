@@ -44,7 +44,7 @@ const saveHandlersSource = sourceBetween("function handleNoteSaveStateChange", "
 const memoLinkRenameSyncSource = sourceBetween("function rememberProcessedMemoLinkRenameSync", "async function refreshMemoFromOtherWindow");
 const draftMirrorHelpersSource = sourceBetween("function scheduleDraftMirror", "// IndexedDBより新しいドラフト");
 const scheduleSaveSource = sourceBetween("function scheduleSave(", "function captureUndoSnapshot");
-const typingInputSource = sourceBetween("function handleTitleTypingInput", "function shouldForceUndoSnapshot");
+const typingInputSource = sourceBetween("function captureUndoSnapshot", "function shouldForceUndoSnapshot");
 const updateTagsSource = sourceBetween("async function updateCurrentNoteTags", "function setNoteTagStatus");
 const localSaveTargetSource = sourceBetween("async function localSaveTargetsMatch", "async function persistLocalSaveSettings");
 const localSaveMetadataSource = sourceBetween("function buildLocalSaveLiveNoteIndex", "async function performLocalWorkspaceSave");
@@ -782,6 +782,7 @@ function createHarness({
       failNextMirror() { failNextMirrorWrite = true; },
       mirrorPayload() { return structuredClone(latestMirrorPayload); },
       flushPendingMemoLinkRenameSyncs,
+      beforeInput(inputType) { captureUndoSnapshot({ inputType }); },
       bodyInput(inputType) { handleEditorTypingInput({ inputType }); },
       titleInput(inputType) { handleTitleTypingInput({ inputType }); },
       select(start, end, direction) { editor.setSelectionRange(start, end, direction); },
@@ -3395,4 +3396,60 @@ test("IND-10 後着の重複通知は追加保存を作らずその後の通常�
   harness.bodyInput("insertText");
   await harness.enqueueNoteSave("B");
   assert.equal((await stored()).body,"確定 [[* 新題]] と意図的な [[* 旧題]]");
+});
+
+test("IND-11 ordinary IME: late explicit commit must have one undo", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ await h.enqueueNoteSave("B");
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"Initial Final");
+ assert.equal(h.undoHistory().length,1,"missing pre-composition undo snapshot");
+});
+test("IND-12 ordinary IME: late explicit final must preserve competing stored external body", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Note",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ assert.equal(h.liveNote("B").body,"External");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ try {await h.enqueueNoteSave("B")} catch {}
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External","external committed body overwritten");
+ assert.equal(h.compositionConflict()?.recovery?.draft?.body,"Initial Final");
+});
+test("IND-13 ordinary IME: body-only late explicit final must preserve competing untouched title", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"External",body:"Initial",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ assert.equal(h.liveNote("B").title,"External");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ try {await h.enqueueNoteSave("B")} catch {}
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").title,"External","external untouched title overwritten");
+});
+
+test("IND-14 first compositionend conflict must retain later real IME final draft", async () => {
+ const {harness,release,write,stored}=await beginRenameBatchComposition("body");
+ harness.edit("参照元","仮 [[* 旧題]]"); release.resolve(); await write;
+ const previous=await stored();
+ const external={...previous,body:"別変更 [[* 新題]]",revision:previous.revision+1,updatedAt:previous.updatedAt+1};
+ harness.replaceStoredNote(external);
+ await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ await harness.endIME("body");
+ assert.equal(harness.compositionConflict().recovery.draft.body,"仮 [[* 旧題]]");
+ const priorId=harness.compositionConflict().recovery.draft.requestId;
+ // A final explicit notification may arrive after the first end projection. Observe rather than claim browser behavior.
+ harness.edit("参照元","真の確定 [[* 旧題]]");
+ harness.bodyInput("insertFromComposition");
+ await Promise.resolve(); await Promise.resolve();
+ assert.equal(harness.compositionConflict().recovery.draft.body,"真の確定 [[* 旧題]]");
+ const finalId=harness.compositionConflict().recovery.draft.requestId;
+ assert.notEqual(finalId,priorId);
+ assert.deepEqual(await stored(),external);
+ assert.equal(harness.mirrorPayload().body,"真の確定 [[* 旧題]]");
+ harness.bodyInput("insertFromComposition");
+ assert.equal(harness.compositionConflict().recovery.draft.requestId,finalId);
+ assert.deepEqual(await stored(),external);
 });
