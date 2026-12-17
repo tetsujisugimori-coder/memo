@@ -237,7 +237,8 @@ function createHarness({
   initialNotes: providedNotes = null,
   localFsDriver = null,
   noteCount = 2,
-  typingDerivedUiScheduler = null
+  typingDerivedUiScheduler = null,
+  compositionRecoveryFails = false
 } = {}) {
   const timers = new Map();
   const draftTimers = new Map();
@@ -337,6 +338,9 @@ function createHarness({
     localFs: localFsDriver || defaultLocalFsDriver,
     MemoNexusTypingDerivedUiScheduler: typingDerivedUiScheduler,
     ensureTags,
+    queueMicrotask,
+    noteConflictStore,
+    compositionRecoveryFails,
     setTimeout(callback) {
       timerSequence += 1;
       timers.set(timerSequence, callback);
@@ -365,6 +369,8 @@ function createHarness({
     let editorCompositionNoteId = null;
     let titleCompositionNoteId = null;
     let compositionUndoSnapshot = null;
+    let undoStack = [], redoStack = [];
+    const UNDO_LIMIT = 50;
     const noteCompositionWaiters = new Map();
     let lastUndoSnapshotAt = 0;
     let layoutMode = "wide";
@@ -378,6 +384,12 @@ function createHarness({
     const noteSaveBases = new Map();
     const noteStoredSnapshots = new WeakMap();
     const noteConflictStates = new Map();
+    const noteConflictOwnerId = "synthetic-ime-tab";
+    const putNote = async (candidate, options) => {
+      if (options.expectedBase !== undefined) throw new Error("unexpected writable conflict base");
+      const records = noteConflictStore.conflictRecords(candidate, undefined, storedNoteForHarness(candidate.id), options.conflictRequestId, noteConflictOwnerId);
+      throw noteConflictStore.conflictError(candidate, records, !compositionRecoveryFails);
+    };
     const noteConflictAttempts = new Map();
     const noteConflictResolutions = new Map();
     const refreshNoteConflictUi = () => {};
@@ -627,6 +639,8 @@ function createHarness({
     ${memoLinkRenameSyncSource}
     ${scheduleSaveSource}
     ${typingInputSource}
+    ${sourceBetween("function pushUndoSnapshot", "function undoLastEdit")}
+    ${sourceBetween("function undoLastEdit", "function updateUndoButton")}
     ${updateTagsSource}
     ${localSaveTargetSource}
     ${localSaveMetadataSource}
@@ -752,6 +766,12 @@ function createHarness({
       replaceStoredNote(note) { replaceStoredNoteForHarness(note); },
       setEditorComposition(noteId) { editorCompositionNoteId = noteId; },
       setTitleComposition(noteId) { titleCompositionNoteId = noteId; },
+      beginIME(field) { rememberCompositionUndoSnapshot(currentId); if (field === "title") titleCompositionNoteId = currentId; else editorCompositionNoteId = currentId; },
+      async endIME(field) { const id = currentId; if (field === "title") titleCompositionNoteId = null; else editorCompositionNoteId = null; finishNoteEditorComposition(id); await Promise.resolve(); await Promise.resolve(); },
+      undoHistory() { return structuredClone(undoStack); },
+      undoLastEdit, redoLastEdit,
+      compositionConflict() { return structuredClone(noteConflictStates.get(currentId)); },
+      forceMirror() { return forceFlushDraftMirror(currentId); },
       flushPendingMemoLinkRenameSyncs,
       bodyInput(inputType) { handleEditorTypingInput({ inputType }); },
       titleInput(inputType) { handleTitleTypingInput({ inputType }); },
@@ -2999,4 +3019,194 @@ test("途中で失敗したローカル保存の開始記録は別タブの保�
   assert.equal(firstTab.state().localSaveState.status, "save-unknown");
   assert.equal(await secondTab.performLocalWorkspaceSave("blocked-retry"), false);
   assert.equal(writes, 2);
+});
+
+// Control the already-started batch writer; exercise the production completion,
+// composition snapshot, undo history and scheduled save paths in the VM.
+async function beginRenameBatchComposition(field, { initialBody = "[[* 旧題]]", compositionRecoveryFails = false } = {}) {
+  const started = deferred(), release = deferred();
+  const harness = createHarness({
+    compositionRecoveryFails,
+    initialNotes: [
+      {id:"A",title:"旧題",body:"",revision:0,updatedAt:1},
+      {id:"B",title:"参照元",body:initialBody,revision:0,updatedAt:1,bodyUpdatedAt:1}
+    ],
+    writer: async (value) => { if(Array.isArray(value)) { started.resolve(); await release.promise; } }
+  });
+  harness.edit("新題","");
+  harness.scheduleSave();
+  const write = harness.enqueueNoteSave("A");
+  await started.promise;
+  harness.openNote("B");
+  harness.beginIME(field);
+  return { harness, release, write, stored: async () => (await harness.storedNotes()).find(n=>n.id==="B") };
+}
+
+test("P2: 改名batch開始後の参照元タイトルIME確定でも保存済み本文は巻き戻らずUndo/Redoも合流済み", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("title");
+  harness.edit("へんかん","[[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().title,"へんかん");
+  assert.equal(harness.state().body,"[[* 旧題]]");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.forceMirror();
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"[[* 新題]]");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).title,"参照元");
+  harness.edit("変換確定","[[* 旧題]]");
+  await harness.endIME("title");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"変換確定");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  assert.equal(harness.undoHistory().at(-1).body,"[[* 新題]]");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"参照元");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.redoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"変換確定");
+  assert.equal((await stored()).body,"[[* 新題]]");
+});
+
+test("P2: 改名batch開始後のタイトルIME取消で最新本文を再表示し次の通常入力でも維持", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("title");
+  harness.edit("へんかん","[[* 旧題]]");
+  release.resolve();
+  await write;
+  const revision = (await stored()).revision;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("title");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().body,"[[* 新題]]");
+  assert.equal(harness.state().timers,0);
+  assert.equal((await stored()).revision,revision);
+  harness.edit("通常入力",harness.state().body);
+  harness.titleInput("insertText");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"通常入力");
+  assert.equal((await stored()).body,"[[* 新題]]");
+});
+
+test("P2: 本文IME確定と同じ本文の改名リンクを両立し次の変換とUndo/Redoでも旧リンクを復活させない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().body,"へんかん [[* 旧題]]");
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  harness.beginIME("body");
+  harness.edit("参照元","次 [[* 新題]]");
+  await harness.endIME("body");
+  await harness.enqueueNoteSave("B");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.redoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+});
+
+test("P2: 同じ本文の不明な競合は確定原稿を上書きせず別の回復原稿にする", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  // Simulate an additional non-rename change already reflected in the model.
+  const latest = {...await stored(),body:"別更新 [[* 新題]]"};
+  harness.replaceStoredNote(latest);
+  harness.liveNote("B").body = latest.body;
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  const conflict = harness.compositionConflict();
+  assert.equal(conflict.preserved,true);
+  assert.equal(conflict.recovery.draft.body,"確定 [[* 旧題]]");
+  assert.equal(conflict.recovery.receipt.committedBody,"別更新 [[* 新題]]");
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+  assert.equal(harness.undoHistory().length,0);
+  await assert.rejects(harness.enqueueNoteSave("B"),/IME競合/);
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+});
+
+test("P2: IME確定が改名batch完了より先でも確定入力と改名結果を保持する", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().body,"確定 [[* 新題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  assert.equal(harness.undoHistory().at(-1).body,"[[* 新題]]");
+});
+
+test("P2: 本文IME取消でも最新リンクを再投影し余分な保存・Undoを発生させない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","一時 [[* 旧題]]");
+  release.resolve();
+  await write;
+  const revision = (await stored()).revision;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.state().body,"[[* 新題]]");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().timers,0);
+  assert.equal((await stored()).revision,revision);
+});
+
+test("P2: 競合保全失敗時は確定原稿と利用者の入力を区別し通常の保存・切替を停止する", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body",{compositionRecoveryFails:true});
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  const latest = {...await stored(),body:"別更新 [[* 新題]]"};
+  harness.replaceStoredNote(latest);
+  harness.liveNote("B").body = latest.body;
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.compositionConflict().preserved,false);
+  assert.equal(harness.state().body,"確定 [[* 旧題]]");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"確定 [[* 旧題]]");
+  harness.openNote("A");
+  assert.equal(harness.state().currentId,"B");
+  harness.scheduleSave();
+  await assert.rejects(harness.enqueueNoteSave("B"),/IME競合/);
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+});
+
+test("P2: 既存dirty本文の改名合流がタイトルIME中に完了しても変換DOMを触らず取消後にdirtyを保存", async () => {
+  const started = deferred(), release = deferred();
+  const harness = createHarness({
+    initialNotes: [
+      {id:"A",title:"旧題",body:"",revision:0,updatedAt:1},
+      {id:"B",title:"参照元",body:"[[* 旧題]]",revision:0,updatedAt:1,bodyUpdatedAt:1}
+    ],
+    writer: async (value) => { if(Array.isArray(value)) { started.resolve(); await release.promise; } }
+  });
+  harness.edit("新題","");
+  harness.scheduleSave();
+  const write = harness.enqueueNoteSave("A");
+  await started.promise;
+  harness.openNote("B");
+  harness.edit("参照元","確定済み追加 [[* 旧題]]");
+  harness.scheduleSave();
+  harness.beginIME("title");
+  harness.edit("一時","確定済み追加 [[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().title,"一時");
+  assert.equal(harness.state().body,"確定済み追加 [[* 旧題]]");
+  assert.equal(harness.liveNote("B").body,"確定済み追加 [[* 新題]]");
+  harness.edit("参照元","確定済み追加 [[* 旧題]]");
+  await harness.endIME("title");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().body,"確定済み追加 [[* 新題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"確定済み追加 [[* 新題]]");
 });
