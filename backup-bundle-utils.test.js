@@ -76,7 +76,8 @@ test("旧ZIPの汎用MIMEで画像の表示用の型と参照を復元し、元�
   const declarations = [
     { id: "old-png", fileName: "old-png.png", mimeType: "application/octet-stream", kind: null },
     { id: "old-pdf", fileName: "old-pdf.pdf", mimeType: "application/octet-stream", kind: null },
-    { id: "old-bin", fileName: "old-bin.bin", mimeType: "application/octet-stream", kind: null }
+    { id: "old-bin", fileName: "old-bin.bin", mimeType: "application/octet-stream", kind: null },
+    { id: "known-bin", fileName: "known-bin.png", mimeType: "application/octet-stream", originalMimeKnown: true, kind: "file" }
   ];
   const files = [
     entry("manifest.json", '{"format":"memo-nexus-backup","version":6,"exportedAt":"2026-08-15T00:00:00.000Z"}'),
@@ -87,7 +88,7 @@ test("旧ZIPの汎用MIMEで画像の表示用の型と参照を復元し、元�
   const [restored] = parsePortableBackup(files, { parseNote: parseLocalNote, verifyInventory: true, idFactory: () => `new-${++next}` }).notes;
   assert.equal(restored.note.body, "![Old](attachment://new-1)");
   assert.deepEqual(restored.attachments.map(asset => [asset.mimeType, asset.originalMimeKnown]), [
-    ["image/png", false], ["application/pdf", false], ["application/octet-stream", false]
+    ["image/png", false], ["application/pdf", false], ["application/octet-stream", false], ["application/octet-stream", true]
   ]);
 });
 

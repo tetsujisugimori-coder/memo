@@ -15791,7 +15791,7 @@ async function buildPortableBackupZipFiles() {
       assetPlans.set(attachment.id, { ...attachment, fileName, updatedAt: note.updatedAt || exportedAt });
       return { id: attachment.id, fileName, originalFileName: attachment.fileName,
         mimeType: attachment.mimeType || attachment.blob?.type || "application/octet-stream", kind: attachment.kind,
-        originalMimeKnown: attachment.originalMimeKnown === false || !(attachment.mimeType || attachment.blob?.type) ? false : undefined };
+        originalMimeKnown: (attachment.mimeType || attachment.blob?.type) ? attachment.originalMimeKnown : false };
     });
     notePlans.push({
       fileName: safeStableNoteFileName(note, sanitizeWindowsName),
