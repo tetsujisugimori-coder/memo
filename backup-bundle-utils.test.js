@@ -71,6 +71,26 @@ function manifest(overrides = {}) {
   }), ...overrides };
 }
 
+test("旧ZIPの汎用MIMEで画像の表示用の型と参照を復元し、元のMIMEは不明を維持する", () => {
+  const note = { id: "legacy-mime", title: "Old export" };
+  const declarations = [
+    { id: "old-png", fileName: "old-png.png", mimeType: "application/octet-stream", kind: null },
+    { id: "old-pdf", fileName: "old-pdf.pdf", mimeType: "application/octet-stream", kind: null },
+    { id: "old-bin", fileName: "old-bin.bin", mimeType: "application/octet-stream", kind: null }
+  ];
+  const files = [
+    entry("manifest.json", '{"format":"memo-nexus-backup","version":6,"exportedAt":"2026-08-15T00:00:00.000Z"}'),
+    entry("notes/memo.md", serializeLocalNote(note, "![Old](attachment://old-png)", declarations)),
+    ...declarations.map(asset => entry("assets/" + asset.fileName, Uint8Array.of(1, 2, 3)))
+  ];
+  let next = 0;
+  const [restored] = parsePortableBackup(files, { parseNote: parseLocalNote, verifyInventory: true, idFactory: () => `new-${++next}` }).notes;
+  assert.equal(restored.note.body, "![Old](attachment://new-1)");
+  assert.deepEqual(restored.attachments.map(asset => [asset.mimeType, asset.originalMimeKnown]), [
+    ["image/png", false], ["application/pdf", false], ["application/octet-stream", false]
+  ]);
+});
+
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);

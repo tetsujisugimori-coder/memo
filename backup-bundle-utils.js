@@ -219,9 +219,10 @@
           attachmentByPath.set(assetPath, id);
           const declaredMime = sourceMetadata.mimeType;
           const validMime = typeof declaredMime === "string" && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?: *;[ -~]*)?$/i.test(declaredMime);
-          const mimeType = validMime ? declaredMime : mimeForAsset(storedName);
+          const genericMime = validMime && declaredMime.toLowerCase() === "application/octet-stream";
           const originalMimeKnown = validMime && (sourceMetadata.originalMimeKnown === true
-            || (sourceMetadata.originalMimeKnown !== false && declaredMime.toLowerCase() !== "application/octet-stream"));
+            || (sourceMetadata.originalMimeKnown !== false && !genericMime));
+          const mimeType = validMime && (!genericMime || originalMimeKnown) ? declaredMime : mimeForAsset(storedName);
           noteAssets.push({ id, fileName: sourceMetadata.originalFileName || storedName, mimeType,
             kind: sourceMetadata.kind || null, originalMimeKnown, data: assetEntry.data });
         });
