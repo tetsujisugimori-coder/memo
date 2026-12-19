@@ -7530,7 +7530,6 @@ function handleCompletedCompositionInput(field, event) {
     const expected = before && typeof before.data === "string"
       ? before.value.slice(0, before.start) + before.data + before.value.slice(before.end)
       : null;
-    completedComposition = null;
     if (!note || before?.field !== field || before.value !== current || expected !== value) {
       if (note) preserveCompositionMergeConflict(note, {
         title: field === "title" ? value : note.title,
@@ -7538,6 +7537,7 @@ function handleCompletedCompositionInput(field, event) {
       });
       return true;
     }
+    completedComposition = null;
     return false;
   }
   if (tail.noteId !== currentId || !tail.fields.includes(field) || !isExplicitCompositionCompletionInput(event)) {

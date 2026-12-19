@@ -3427,6 +3427,26 @@ test("generic late input preserves external committed body and recovery candidat
  assert.equal(h.compositionConflict().recovery.draft.body,"Initial Final");
  assert.equal(h.compositionConflict().recovery.draft.title,"Updated");
 });
+test("explicit late input after generic conflict preserves a distinct candidate once", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Updated",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ h.edit("Updated","Initial");
+ h.genericEdit("body","First candidate");
+ await Promise.resolve(); await Promise.resolve();
+ const first=h.compositionConflict().recovery.draft.requestId;
+ h.edit("Updated","Final candidate");
+ h.bodyInput("insertCompositionText");
+ await Promise.resolve(); await Promise.resolve();
+ const final=h.compositionConflict().recovery.draft.requestId;
+ assert.notEqual(final,first);
+ assert.equal(h.compositionConflict().recovery.draft.body,"Final candidate");
+ h.bodyInput("insertCompositionText");
+ assert.equal(h.compositionConflict().recovery.draft.requestId,final);
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External");
+});
 test("IND-12 ordinary IME: late explicit final must preserve competing stored external body", async () => {
  const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
  h.openNote("B"); h.beginIME("body"); await h.endIME("body");
