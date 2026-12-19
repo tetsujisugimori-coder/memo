@@ -646,6 +646,8 @@ function createHarness({
     ${sourceBetween("async function refreshMemoFromOtherWindow", "function renderNoteFlagButton")}
     ${scheduleSaveSource}
     ${typingInputSource}
+    const UNDO_INPUT_INTERVAL_MS = 800;
+    ${sourceBetween("function shouldForceUndoSnapshot", "function pushUndoSnapshot")}
     ${sourceBetween("function pushUndoSnapshot", "function undoLastEdit")}
     ${sourceBetween("function undoLastEdit", "function updateUndoButton")}
     ${updateTagsSource}
@@ -783,6 +785,15 @@ function createHarness({
       mirrorPayload() { return structuredClone(latestMirrorPayload); },
       flushPendingMemoLinkRenameSyncs,
       beforeInput(inputType) { captureUndoSnapshot({ inputType }); },
+      genericEdit(field, value) {
+        const input = field === "title" ? titleInput : editor;
+        input.selectionStart = 0;
+        input.selectionEnd = input.value.length;
+        captureUndoSnapshot({ target: input, inputType: "insertText", data: value });
+        input.value = value;
+        if (field === "title") handleTitleTypingInput({ inputType: "insertText" });
+        else handleEditorTypingInput({ inputType: "insertText" });
+      },
       bodyInput(inputType) { handleEditorTypingInput({ inputType }); },
       titleInput(inputType) { handleTitleTypingInput({ inputType }); },
       select(start, end, direction) { editor.setSelectionRange(start, end, direction); },
@@ -3091,8 +3102,7 @@ test("P2: 改名batch開始後のタイトルIME取消で最新本文を再表�
   assert.equal(harness.state().body,"[[* 新題]]");
   assert.equal(harness.state().timers,0);
   assert.equal((await stored()).revision,revision);
-  harness.edit("通常入力",harness.state().body);
-  harness.titleInput("insertText");
+  harness.genericEdit("title", "通常入力");
   await harness.enqueueNoteSave("B");
   assert.equal((await stored()).title,"通常入力");
   assert.equal((await stored()).body,"[[* 新題]]");
@@ -3336,8 +3346,7 @@ test("IND-7 後着確定inputからのUndo/Redoでも旧リンクを復活させ
   harness.redoLastEdit(); await harness.enqueueNoteSave("B");
   assert.equal((await stored()).body,"確定 [[* 新題]]");
 
-  harness.edit("参照元","確定 [[* 新題]] と意図的な [[* 旧題]]");
-  harness.bodyInput("insertText");
+  harness.genericEdit("body", "確定 [[* 新題]] と意図的な [[* 旧題]]");
   await harness.enqueueNoteSave("B");
   assert.equal((await stored()).body,"確定 [[* 新題]] と意図的な [[* 旧題]]");
 });
@@ -3392,8 +3401,7 @@ test("IND-10 後着の重複通知は追加保存を作らずその後の通常�
   await harness.enqueueNoteSave("B");
   assert.deepEqual(await stored(),first);
   assert.equal(harness.undoHistory().length,1);
-  harness.edit("参照元","確定 [[* 新題]] と意図的な [[* 旧題]]");
-  harness.bodyInput("insertText");
+  harness.genericEdit("body", "確定 [[* 新題]] と意図的な [[* 旧題]]");
   await harness.enqueueNoteSave("B");
   assert.equal((await stored()).body,"確定 [[* 新題]] と意図的な [[* 旧題]]");
 });
@@ -3405,6 +3413,19 @@ test("IND-11 ordinary IME: late explicit commit must have one undo", async () =>
  await h.enqueueNoteSave("B");
  assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"Initial Final");
  assert.equal(h.undoHistory().length,1,"missing pre-composition undo snapshot");
+});
+test("generic late input preserves external committed body and recovery candidate", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Updated",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ h.edit("Updated","Initial");
+ h.genericEdit("body","Initial Final");
+ await Promise.resolve(); await Promise.resolve();
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External");
+ assert.equal(h.compositionConflict().recovery.draft.body,"Initial Final");
+ assert.equal(h.compositionConflict().recovery.draft.title,"Updated");
 });
 test("IND-12 ordinary IME: late explicit final must preserve competing stored external body", async () => {
  const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});

@@ -7522,6 +7522,24 @@ function isExplicitCompositionCompletionInput(event) {
 function handleCompletedCompositionInput(field, event) {
   const tail = completedComposition;
   if (!tail) return false;
+  if (tail.noteId === currentId && tail.fields.includes(field) && event?.inputType === "insertText") {
+    const note = currentNote();
+    const before = tail.genericBefore;
+    const value = field === "title" ? titleInput.value : editor.value;
+    const current = field === "title" ? note?.title : note?.body;
+    const expected = before && typeof before.data === "string"
+      ? before.value.slice(0, before.start) + before.data + before.value.slice(before.end)
+      : null;
+    completedComposition = null;
+    if (!note || before?.field !== field || before.value !== current || expected !== value) {
+      if (note) preserveCompositionMergeConflict(note, {
+        title: field === "title" ? value : note.title,
+        body: field === "body" ? value : note.body
+      });
+      return true;
+    }
+    return false;
+  }
   if (tail.noteId !== currentId || !tail.fields.includes(field) || !isExplicitCompositionCompletionInput(event)) {
     completedComposition = null;
     return false;
@@ -9031,7 +9049,16 @@ function captureUndoSnapshot(event) {
   if (event?.isComposing || isNoteEditorComposing()) return;
   if (completedComposition) {
     if (completedComposition.noteId === currentId && isExplicitCompositionCompletionInput(event)) return;
-    completedComposition = null;
+    const field = event?.target === titleInput ? "title" : event?.target === editor ? "body" : null;
+    if (event?.inputType === "insertText" && completedComposition.noteId === currentId
+        && completedComposition.fields.includes(field)) {
+      const input = field === "title" ? titleInput : editor;
+      completedComposition.genericBefore = {
+        field, value: input.value, start: input.selectionStart, end: input.selectionEnd, data: event.data
+      };
+    } else {
+      completedComposition = null;
+    }
   }
   const performanceContext = typingPerformanceEnabled ? typingPerformanceContextFromEvent(event) : null;
   const performanceToken = typingPerformanceEnabled
