@@ -1259,6 +1259,9 @@ let editorCaretAnimationActive = false;
 let editorCaretCompositionActive = false;
 let editorCompositionNoteId = null;
 let titleCompositionNoteId = null;
+let compositionUndoSnapshot = null;
+let completedComposition = null;
+const noteCompositionWaiters = new Map();
 let tableEditorCompositionNoteId = null;
 let pendingImageBlockTarget = null;
 let pendingImageInsertTarget = null;
@@ -4421,12 +4424,15 @@ function saveCurrentDraftMirror(noteId = currentId) {
   const note = currentNote();
   if (!note || note.id !== noteId) return false;
   normalizeEditorFigureIdsBeforeSave(noteId);
+  const composing = isNoteEditorComposing(noteId);
+  const compositionConflict = noteConflictStates.get(noteId)?.compositionConflict
+    ? noteConflictStates.get(noteId).recovery.draft : null;
 
   const now = Date.now();
   const draft = {
     id: note.id,
-    title: titleInput.value || titleFromBody(editor.value) || "無題メモ",
-    body: editor.value,
+    title: compositionConflict ? compositionConflict.title : composing ? note.title : titleInput.value || titleFromBody(editor.value) || "無題メモ",
+    body: compositionConflict ? compositionConflict.body : composing ? note.body : editor.value,
     collectionId: note.collectionId || UNCLASSIFIED_COLLECTION_ID,
     deletedAt: note.deletedAt || null,
     createdAt: note.createdAt || now,
@@ -4434,8 +4440,8 @@ function saveCurrentDraftMirror(noteId = currentId) {
     updatedAt: now,
     isFlagged: Boolean(note.isFlagged),
     tags: normalizeTagIds(note.tags),
-    conflictBase: noteSaveBases.get(note.id),
-    conflictRequestId: noteConflictAttemptId(note),
+    conflictBase: compositionConflict ? undefined : noteSaveBases.get(note.id),
+    conflictRequestId: compositionConflict?.requestId || noteConflictAttemptId(note),
     draftSavedAt: now
   };
 
@@ -7207,6 +7213,14 @@ function openNote(id) {
   if (typeof featurePalette !== "undefined") featurePalette?.close();
   if (noteSaveFoundation.isTerminal(id)) return;
   const previousId = currentId;
+  if (noteConflictStates.get(previousId)?.compositionConflict && !noteConflictStates.get(previousId).preserved) {
+    setSaveStatusNotice("競合原稿の保全が完了していないため切替を停止しました。タブを閉じず、原稿を書き出してください。");
+    return;
+  }
+  if (isNoteEditorComposing(previousId)) {
+    if (previousId !== id) setSaveStatusNotice("入力変換を確定してからメモを切り替えてください。");
+    return;
+  }
   if (typeof setMobileWritingMode === "function"
       && typeof mobileWritingModeNoteId !== "undefined"
       && mobileWritingModeNoteId
@@ -7238,6 +7252,7 @@ function openNote(id) {
   if (layoutMode !== "wide") {
     setRelatedDrawerOpen(false, { restoreFocus: false });
   }
+  completedComposition = null;
   currentId = note.id;
   // メモ切替では旧メモの予約を破棄したあと、同期描画が共有する派生索引を無効化します。
   invalidateTermRelationIndex();
@@ -7446,13 +7461,261 @@ function normalizeEditorFigureIds() {
 // every keystroke. At a persistence boundary, update the live draft/revision
 // before taking the existing save snapshot, rather than rewriting snapshots.
 function normalizeEditorFigureIdsBeforeSave(noteId = currentId) {
-  if (noteId !== currentId || !normalizeEditorFigureIds()) return false;
+  if (noteId !== currentId || isNoteEditorComposing(noteId)
+      || noteConflictStates.get(noteId)?.compositionConflict || !normalizeEditorFigureIds()) return false;
   applyCurrentEditorDraft(currentNote());
   return true;
 }
 
+function isNoteEditorComposing(noteId = currentId) {
+  return Boolean(noteId && (editorCompositionNoteId === noteId
+    || titleCompositionNoteId === noteId || compositionUndoSnapshot?.noteId === noteId));
+}
+
+function waitForNoteEditorComposition(noteId) {
+  if (!isNoteEditorComposing(noteId)) return Promise.resolve();
+  return new Promise((resolve) => {
+    const waiters = noteCompositionWaiters.get(noteId) || [];
+    waiters.push(resolve);
+    noteCompositionWaiters.set(noteId, waiters);
+  });
+}
+
+function rememberCompositionUndoSnapshot(noteId, field) {
+  if (!noteId) return;
+  completedComposition = null;
+  if (compositionUndoSnapshot?.noteId === noteId) {
+    if (!compositionUndoSnapshot.fields.includes(field)) compositionUndoSnapshot.fields.push(field);
+    return;
+  }
+  compositionUndoSnapshot = { noteId, title: titleInput.value, body: editor.value, savedAt: Date.now(),
+    fields: [field], committedRenames: [] };
+}
+
+// A local rename may finish after compositionstart. Rebase only its known link
+// substitutions; never treat a stale, untouched DOM field as a document edit.
+function rebaseCompositionRenameBody(body, noteId, renames) {
+  return renames.reduce((value, rename) => rewriteMemoLinksFromRenameNotification(value, {
+    ...rename, sourceNoteId: noteId
+  }).body, body);
+}
+
+function rebaseMemoLinkRenameHistory(noteId, rename) {
+  if (!rename?.resolvedSourceNoteIds?.includes(noteId)) return;
+  for (const snapshot of [...undoStack, ...redoStack]) {
+    if (snapshot.noteId === noteId) snapshot.body = rebaseCompositionRenameBody(snapshot.body, noteId, [rename]);
+  }
+  const tail = completedComposition;
+  if (tail?.noteId === noteId) {
+    tail.committedRenames.push(rename);
+    tail.body = rebaseCompositionRenameBody(tail.body, noteId, [rename]);
+    tail.undoBefore.body = rebaseCompositionRenameBody(tail.undoBefore.body, noteId, [rename]);
+  }
+}
+
+// Only an explicitly composition-related final input belongs to this tail.
+// Do not reinterpret subsequent ordinary typing as a continued IME edit.
+function isExplicitCompositionCompletionInput(event) {
+  return ["insertFromComposition", "insertCompositionText", "deleteCompositionText"].includes(event?.inputType);
+}
+
+function handleCompletedCompositionInput(field, event) {
+  const tail = completedComposition;
+  if (!tail) return false;
+  if (tail.noteId === currentId && tail.fields.includes(field) && event?.inputType === "insertText") {
+    const note = currentNote();
+    const before = tail.genericBefore;
+    const value = field === "title" ? titleInput.value : editor.value;
+    const current = field === "title" ? note?.title : note?.body;
+    const expected = before && typeof before.data === "string"
+      ? before.value.slice(0, before.start) + before.data + before.value.slice(before.end)
+      : null;
+    if (!note || before?.field !== field || before.value !== current || expected !== value) {
+      if (note) preserveCompositionMergeConflict(note, {
+        title: field === "title" ? value : note.title,
+        body: field === "body" ? value : note.body
+      });
+      return true;
+    }
+    completedComposition = null;
+    return false;
+  }
+  if (tail.noteId !== currentId || !tail.fields.includes(field) || !isExplicitCompositionCompletionInput(event)) {
+    completedComposition = null;
+    return false;
+  }
+  const note = currentNote();
+  if (!note || note.deletedAt || noteSaveFoundation.isTerminal(note.id)) return true;
+  const held = noteConflictStates.get(note.id);
+  if (held?.compositionConflict) {
+    // A distinct late final value is another recovery candidate, never a
+    // normal save. Preserve the unedited field from the existing recovery.
+    const draft = held.recovery.draft;
+    const title = field === "title" ? titleInput.value : draft.title;
+    const body = field === "body" ? editor.value : draft.body;
+    if (title !== draft.title || body !== draft.body) {
+      preserveCompositionMergeConflict(note, { title, body });
+    } else {
+      titleInput.value = draft.title;
+      editor.value = draft.body;
+    }
+    return true;
+  }
+  // The browser may deliver the final IME value after our first projection.
+  // Reapply only known committed link changes; the other field comes from
+  // the latest model. An unrelated same-field update must not be overwritten.
+  const nextTitle = field === "title" ? titleInput.value : note.title;
+  const nextBody = field === "body" ? rebaseCompositionRenameBody(editor.value, note.id, tail.committedRenames) : note.body;
+  if ((field === "title" && note.title !== tail.title && nextTitle !== note.title)
+      || (field === "body" && note.body !== tail.body && nextBody !== note.body)) {
+    preserveCompositionMergeConflict(note, { title: nextTitle, body: field === "body" ? editor.value : note.body });
+    return true;
+  }
+  const changed = nextTitle !== note.title || nextBody !== note.body;
+  titleInput.value = nextTitle;
+  const bodyProjected = editor.value !== nextBody;
+  if (bodyProjected) {
+    editor.value = nextBody;
+    renderTableBlockEditors();
+    globalThis.renderChartBlockEditors?.();
+    globalThis.renderGeometryBlockEditors?.();
+    renderPreview();
+  }
+  // A later, unrelated update to the untouched field is not part of the
+  // composition's undo. Keep that field on the latest model.
+  if (tail.historyRecorded && tail.fields.length === 1) {
+    if (field === "title") tail.undoBefore.body = note.body;
+    else tail.undoBefore.title = note.title;
+  }
+  if (changed) {
+    if (!tail.historyRecorded) {
+      redoStack = redoStack.filter((snapshot) => snapshot.noteId !== note.id);
+      tail.undoBefore = { noteId: note.id, title: note.title, body: note.body, savedAt: tail.undoBefore.savedAt };
+      pushUndoSnapshot(tail.undoBefore);
+      tail.historyRecorded = true;
+    }
+    scheduleSave();
+  }
+  tail.title = titleInput.value;
+  tail.body = editor.value;
+  return true;
+}
+
+function reconcileCompositionBatch(before) {
+  const note = currentNote();
+  if (!note || note.id !== before.noteId || note.deletedAt || noteSaveFoundation.isTerminal(note.id)) return null;
+  const latest = { noteId: note.id, title: note.title, body: note.body, savedAt: before.savedAt };
+  const titleEdited = titleInput.value !== before.title;
+  const bodyEdited = editor.value !== before.body;
+  const rebasedBefore = rebaseCompositionRenameBody(before.body, note.id, before.committedRenames);
+  const rebasedBody = rebaseCompositionRenameBody(editor.value, note.id, before.committedRenames);
+  const nextTitle = titleEdited ? titleInput.value : note.title;
+  const nextBody = bodyEdited ? rebasedBody : note.body;
+
+  // Simultaneous changes outside our known rename transformation are not safe
+  // to overwrite. Keep the confirmed input separately as a recovery draft.
+  if ((titleEdited && note.title !== before.title && nextTitle !== note.title)
+      || (bodyEdited && note.body !== rebasedBefore && nextBody !== note.body)) {
+    preserveCompositionMergeConflict(note, {
+      title: titleEdited ? titleInput.value : note.title,
+      body: bodyEdited ? editor.value : note.body
+    });
+    return null;
+  }
+
+  const bodyProjected = editor.value !== nextBody;
+  if (titleInput.value !== nextTitle) titleInput.value = nextTitle;
+  if (bodyProjected) editor.value = nextBody;
+  if (bodyProjected) {
+    renderTableBlockEditors();
+    globalThis.renderChartBlockEditors?.();
+    globalThis.renderGeometryBlockEditors?.();
+    renderPreview();
+  }
+  if (isPopoutWindow) document.title = `${nextTitle || "メモ"} — Memo Nexus`;
+  const changed = nextTitle !== note.title || nextBody !== note.body;
+  if (!changed && !noteSaveFoundation.isDirty(note.id)) removeDraftMirrorForNote(note.id);
+  return { latest, changed };
+}
+
+function preserveCompositionMergeConflict(note, input) {
+  const candidate = { ...cloneNoteSnapshot(note), ...input, updatedAt: Date.now() };
+  const requestId = noteConflictAttemptId(candidate);
+  // An undefined expected base cannot match any committed record. The existing
+  // conflict writer therefore stores only recovery records, never the note.
+  const recovery = noteConflictStore.conflictRecords(candidate, undefined, noteSaveBases.get(note.id), requestId, noteConflictOwnerId);
+  const state = { recovery, preserved: false, compositionConflict: true };
+  noteConflictStates.set(note.id, state);
+  clearScheduledNoteSave(note.id);
+  titleInput.value = candidate.title;
+  editor.value = candidate.body;
+  titleInput.readOnly = true;
+  editor.readOnly = true;
+  setSaveStatus("preservation-error");
+  // A conflict draft is a different payload even at the same note revision.
+  // Invalidate the ordinary/model mirror receipt before forcing the recovery
+  // payload; a failed write leaves the next forceFlush eligible to retry.
+  globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(note.id);
+  forceFlushDraftMirror(note.id);
+  void putNote(candidate, { preserveStoredCodexThread: true, expectedBase: undefined, conflictRequestId: requestId })
+    .catch((error) => {
+      if (noteConflictStates.get(note.id) !== state) return;
+      if (error?.conflictDetected) {
+        state.recovery = error.recovery;
+        state.preserved = error.preserved;
+      }
+      if (note.id === currentId) {
+        setSaveStatus(state.preserved ? "conflict" : "preservation-error");
+        refreshNoteConflictUi();
+      }
+    });
+}
+
+function finishNoteEditorComposition(noteId) {
+  queueMicrotask(() => {
+    if (!noteId || editorCompositionNoteId === noteId || titleCompositionNoteId === noteId) return;
+    const before = compositionUndoSnapshot?.noteId === noteId ? compositionUndoSnapshot : null;
+    if (before) compositionUndoSnapshot = null;
+    try {
+      if (before && noteId === currentId) {
+        let undoBefore = { noteId, title: before.title, body: before.body, savedAt: before.savedAt };
+        let changed = titleInput.value !== before.title || editor.value !== before.body;
+        if (before.committedRenames.length) {
+          const reconciled = reconcileCompositionBatch(before);
+          if (!reconciled) {
+            if (noteConflictStates.get(noteId)?.compositionConflict) {
+              completedComposition = { noteId, fields: before.fields, committedRenames: [...before.committedRenames],
+                title: titleInput.value, body: editor.value, undoBefore, historyRecorded: false };
+            }
+            return;
+          }
+          undoBefore = reconciled.latest;
+          changed = reconciled.changed;
+          // A pre-existing dirty draft merged by the batch still needs saving,
+          // even when the user cancels composition without a new edit.
+          if (!changed && noteSaveFoundation.isDirty(noteId)) scheduleSave();
+        }
+        if (changed) {
+          redoStack = redoStack.filter((snapshot) => snapshot.noteId !== noteId);
+          pushUndoSnapshot(undoBefore);
+          updateUndoButton();
+          scheduleSave();
+        }
+        completedComposition = { noteId, fields: before.fields, committedRenames: [...before.committedRenames],
+          title: titleInput.value, body: editor.value, undoBefore, historyRecorded: changed };
+      }
+    } finally {
+      for (const resolve of noteCompositionWaiters.get(noteId) || []) resolve();
+      noteCompositionWaiters.delete(noteId);
+      void flushPendingMemoLinkRenameSyncs(noteId)
+        .catch((error) => console.warn("Deferred memo link rename sync failed", error));
+    }
+  });
+}
+
 function applyCurrentEditorDraft(note = currentNote()) {
-  if (!note || note.id !== currentId) return false;
+  if (!note || note.id !== currentId || isNoteEditorComposing(note.id)
+      || noteConflictStates.get(note.id)?.compositionConflict) return false;
   if (noteSaveFoundation.isTerminal(note.id)) return false;
   const nextBody = editor.value;
   const nextTitle = titleInput.value || titleFromBody(nextBody) || "無題メモ";
@@ -7687,6 +7950,8 @@ function enqueueMemoLinkTitleRename(noteId, uiChanges) {
 }
 
 function enqueueNoteSaveSnapshot(noteId) {
+  const conflict = noteConflictStates.get(noteId);
+  if (conflict?.compositionConflict) return Promise.reject(Object.assign(new Error("IME競合原稿を保全中です"), { preserved: conflict.preserved }));
   const note = noteForSave(noteId);
   if (!note) return Promise.resolve(null);
   registerNoteSaveState(note);
@@ -7712,6 +7977,7 @@ function enqueueNoteSaveSnapshot(noteId) {
 }
 
 function enqueueNoteSave(noteId) {
+  if (noteConflictStates.get(noteId)?.compositionConflict) return enqueueNoteSaveSnapshot(noteId);
   if (noteSaveFoundation.isTerminal(noteId)) return Promise.resolve(null);
   normalizeEditorFigureIdsBeforeSave(noteId);
   const note = noteForSave(noteId);
@@ -7776,6 +8042,7 @@ function adjustedMemoLinkRenameOffset(offset, replacements) {
 }
 
 function mergeMemoLinkRenameIntoLiveDraft(noteId, rename, updatedAt = Date.now()) {
+  if (noteConflictStates.get(noteId)?.compositionConflict) return false;
   const rewritesBody = Boolean(rename?.resolvedSourceNoteIds?.includes(noteId));
   const mayRewriteTitle = noteId === rename?.targetNoteId;
   if (!rewritesBody && !mayRewriteTitle) return false;
@@ -7805,6 +8072,7 @@ function mergeMemoLinkRenameIntoLiveDraft(noteId, rename, updatedAt = Date.now()
   );
   markLocalMemoDirty(note);
   if (noteId === currentId) {
+    if (isNoteEditorComposing(noteId)) return true;
     if (titleChanged) titleInput.value = note.title;
     if (rewritten.changed) editor.value = rewritten.body;
     if (rewritten.changed && typeof editor.setSelectionRange === "function") {
@@ -8029,7 +8297,7 @@ function handleNoteSaveSuccess(request, state, context = {}) {
   }
 }
 
-function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, render = "auto", syncCurrentEditorAfterBatch = false } = {}) {
+function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, render = "auto", syncCurrentEditorAfterBatch = false, memoLinkRename = null } = {}) {
   console.log("Memo batch saved", { notes: results.length });
   results.forEach(({ request, state }) => {
     if (pendingMemoSync?.memoId === request.noteId && !state.dirty) {
@@ -8037,6 +8305,15 @@ function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, r
       renderMemoSyncNotice();
     }
   });
+  if (syncCurrentEditorAfterBatch && memoLinkRename) {
+    for (const { request } of results) {
+      const noteId = request.noteId;
+      if (compositionUndoSnapshot?.noteId === noteId) {
+        compositionUndoSnapshot.committedRenames.push(memoLinkRename);
+      }
+      rebaseMemoLinkRenameHistory(noteId, memoLinkRename);
+    }
+  }
   if (invalidateTermRelations) invalidateTermRelationIndex();
   if (render === "none") return;
 
@@ -8047,7 +8324,8 @@ function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, r
   }
   syncLegacyDirtyState(currentId);
   const currentResult = results.find(({ request }) => request.noteId === currentId);
-  const shouldSyncCurrentEditor = syncCurrentEditorAfterBatch && currentResult && !currentResult.state.dirty;
+  const shouldSyncCurrentEditor = syncCurrentEditorAfterBatch && currentResult && !currentResult.state.dirty
+    && !isNoteEditorComposing() && !noteConflictStates.get(currentId)?.compositionConflict;
   if (shouldSyncCurrentEditor) {
     const note = currentResult.savedSnapshot || currentResult.request.snapshot;
     if (note) {
@@ -8291,8 +8569,9 @@ function memoLinkRenameSyncNoteIds(message) {
 }
 
 function memoLinkRenameSyncTouchesComposition(message) {
-  return (editorCompositionNoteId === currentId && message?.resolvedSourceNoteIds?.includes(currentId))
-    || (titleCompositionNoteId === currentId && message?.targetNoteId === currentId);
+  // Both fields are replaced by the clean snapshot path, regardless of which
+  // field actually changed in the incoming rename.
+  return isNoteEditorComposing() && memoLinkRenameSyncNoteIds(message).includes(currentId);
 }
 
 function hasMemoLinkRenameLiveWork(noteId) {
@@ -8314,7 +8593,7 @@ function advanceMemoLinkRenameLiveRevision(noteId, storedRevision) {
 }
 
 function syncCleanMemoLinkRenameSnapshot(noteId, savedNote) {
-  if (!savedNote || savedNote.deletedAt || hasMemoLinkRenameLiveWork(noteId)) return false;
+  if (!savedNote || savedNote.deletedAt || hasMemoLinkRenameLiveWork(noteId) || noteConflictStates.get(noteId)?.compositionConflict) return false;
   const snapshot = cloneNoteSnapshot(savedNote);
   const index = notes.findIndex((note) => note.id === noteId);
   if (index === -1) notes.unshift(snapshot); else notes[index] = snapshot;
@@ -8342,6 +8621,11 @@ function syncCleanMemoLinkRenameSnapshot(noteId, savedNote) {
 
 async function drainMemoLinkRenameLiveWork(noteId, message) {
   while (hasMemoLinkRenameLiveWork(noteId)) {
+    if (noteConflictStates.get(noteId)?.compositionConflict) throw new Error("IME競合原稿を保全中です");
+    if (isNoteEditorComposing(noteId)) {
+      await waitForNoteEditorComposition(noteId);
+      continue;
+    }
     mergeMemoLinkRenameIntoLiveDraft(noteId, message, message.updatedAt);
     const state = noteSaveFoundation.getState(noteId);
     if (state?.dirty && noteForSave(noteId)) await enqueueNoteSaveSnapshot(noteId);
@@ -8351,7 +8635,13 @@ async function drainMemoLinkRenameLiveWork(noteId, message) {
 
 async function reconcileMemoLinkRenameSyncNote(noteId, message) {
   while (true) {
+    if (noteConflictStates.get(noteId)?.compositionConflict) throw new Error("IME競合原稿を保全中です");
     await drainMemoLinkRenameLiveWork(noteId, message);
+    if (noteConflictStates.get(noteId)?.compositionConflict) throw new Error("IME競合原稿を保全中です");
+    if (isNoteEditorComposing(noteId)) {
+      await waitForNoteEditorComposition(noteId);
+      continue;
+    }
     const stateBeforeRepair = noteSaveFoundation.getState(noteId);
     const repairMessage = {
       ...message,
@@ -8368,6 +8658,13 @@ async function reconcileMemoLinkRenameSyncNote(noteId, message) {
       reconcileMemoLinkRenameStoredNote(noteId, repairMessage)
     ));
     if (!result.savedNote) return;
+    if (noteConflictStates.get(noteId)?.compositionConflict) throw new Error("IME競合原稿を保全中です");
+    // Composition can start while the IndexedDB transaction is in flight.
+    // Wait outside the transaction and obtain a fresh snapshot afterwards.
+    if (isNoteEditorComposing(noteId)) {
+      await waitForNoteEditorComposition(noteId);
+      continue;
+    }
 
     if (hasMemoLinkRenameLiveWork(noteId)) {
       const revisions = { ...(message.revisions || {}), [noteId]: result.savedNote.revision };
@@ -8375,7 +8672,7 @@ async function reconcileMemoLinkRenameSyncNote(noteId, message) {
       advanceMemoLinkRenameLiveRevision(noteId, result.savedNote.revision);
       continue;
     }
-    syncCleanMemoLinkRenameSnapshot(noteId, result.savedNote);
+    if (syncCleanMemoLinkRenameSnapshot(noteId, result.savedNote)) rebaseMemoLinkRenameHistory(noteId, message);
     return;
   }
 }
@@ -8464,7 +8761,8 @@ async function refreshMemoFromOtherWindow(message) {
     showPopoutUnavailable();
     return;
   }
-  if (decision === "pending") {
+  if (decision === "pending" || (decision === "apply" && (isNoteEditorComposing()
+      || noteConflictStates.get(currentId)?.compositionConflict))) {
     pendingMemoSync = { memoId: message.memoId, updatedAt: timestampValue(message.updatedAt) ?? Date.now() };
     renderMemoSyncNotice();
     return;
@@ -8636,7 +8934,7 @@ function renderMemoSyncNotice() {
 }
 
 function loadPendingMemoSync() {
-  if (!pendingMemoSync || pendingMemoSync.memoId !== currentId) return;
+  if (!pendingMemoSync || pendingMemoSync.memoId !== currentId || isNoteEditorComposing()) return;
   const note = notes.find((item) => item.id === currentId);
   if (!note || note.deletedAt) {
     if (isPopoutWindow) showPopoutUnavailable();
@@ -8649,7 +8947,7 @@ function loadPendingMemoSync() {
 function scheduleSave({ render = true, typingPerformanceMeasurement: performanceMeasurement = null } = {}) {
   if (startupRecoveryActive) return;
   const note = currentNote();
-  if (!note) return;
+  if (!note || isNoteEditorComposing(note.id) || noteConflictStates.get(note.id)?.compositionConflict) return;
   if (noteSaveFoundation.isTerminal(note.id)) return;
   const performanceDurations = performanceMeasurement?.durations || null;
   measureTypingPerformanceOperation(performanceDurations, "applyCurrentEditorDraft", () => applyCurrentEditorDraft(note));
@@ -8746,6 +9044,22 @@ function renderTypingDerivedUiAfterStructuredEdit(noteId, revision) {
 }
 
 function captureUndoSnapshot(event) {
+  // An IME update is not an undoable document edit. The pre-composition
+  // snapshot is published to history only when the final value changes.
+  if (event?.isComposing || isNoteEditorComposing()) return;
+  if (completedComposition) {
+    if (completedComposition.noteId === currentId && isExplicitCompositionCompletionInput(event)) return;
+    const field = event?.target === titleInput ? "title" : event?.target === editor ? "body" : null;
+    if (event?.inputType === "insertText" && completedComposition.noteId === currentId
+        && completedComposition.fields.includes(field)) {
+      const input = field === "title" ? titleInput : editor;
+      completedComposition.genericBefore = {
+        field, value: input.value, start: input.selectionStart, end: input.selectionEnd, data: event.data
+      };
+    } else {
+      completedComposition = null;
+    }
+  }
   const performanceContext = typingPerformanceEnabled ? typingPerformanceContextFromEvent(event) : null;
   const performanceToken = typingPerformanceEnabled
     ? (event?.typingPerformanceToken ?? (performanceContext ? typingPerformance.beginInput(performanceContext) : null))
@@ -8778,6 +9092,8 @@ function captureUndoSnapshot(event) {
 }
 
 function handleTitleTypingInput(event) {
+  if (event?.isComposing || isNoteEditorComposing()) return;
+  if (handleCompletedCompositionInput("title", event)) return;
   const performanceMeasurement = createTypingPerformanceMeasurement("title", event);
   const performanceStartedAt = performanceMeasurement ? typingPerformance.start() : null;
   scheduleSave({ typingPerformanceMeasurement: performanceMeasurement });
@@ -8788,6 +9104,8 @@ function handleTitleTypingInput(event) {
 }
 
 function handleEditorTypingInput(event) {
+  if (event?.isComposing || isNoteEditorComposing()) return;
+  if (handleCompletedCompositionInput("body", event)) return;
   const performanceMeasurement = createTypingPerformanceMeasurement("body", event);
   const performanceStartedAt = performanceMeasurement ? typingPerformance.start() : null;
   resetEditorCaretIdle();
@@ -8831,7 +9149,8 @@ function pushUndoSnapshot(snapshot) {
 }
 
 function undoLastEdit() {
-  if (editor.readOnly) return false;
+  if (editor.readOnly || isNoteEditorComposing()) return false;
+  completedComposition = null;
   if (!currentId) return;
 
   const index = undoStack.map((snapshot) => snapshot.noteId).lastIndexOf(currentId);
@@ -8855,7 +9174,8 @@ function undoLastEdit() {
 }
 
 function redoLastEdit() {
-  if (editor.readOnly) return false;
+  if (editor.readOnly || isNoteEditorComposing()) return false;
+  completedComposition = null;
   if (!currentId) return;
   const index = redoStack.map((snapshot) => snapshot.noteId).lastIndexOf(currentId);
   if (index === -1) return;
@@ -18710,6 +19030,7 @@ document.addEventListener("pointerdown", (event) => {
 titleInput.addEventListener("beforeinput", captureUndoSnapshot);
 editor.addEventListener("beforeinput", captureUndoSnapshot);
 titleInput.addEventListener("compositionstart", () => {
+  rememberCompositionUndoSnapshot(currentId, "title");
   titleCompositionNoteId = currentId;
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(titleCompositionNoteId);
 });
@@ -18717,10 +19038,7 @@ titleInput.addEventListener("compositionend", () => {
   const noteId = titleCompositionNoteId;
   titleCompositionNoteId = null;
   globalThis.MemoNexusTypingDerivedUiScheduler?.endComposition(noteId);
-  queueMicrotask(() => {
-    void flushPendingMemoLinkRenameSyncs(noteId)
-      .catch((error) => console.warn("Deferred memo link rename sync failed", error));
-  });
+  finishNoteEditorComposition(noteId);
 });
 editor.addEventListener("beforeinput", resetEditorCaretIdle);
 editor.addEventListener("focus", () => {
@@ -18733,6 +19051,7 @@ editor.addEventListener("pointerdown", resetEditorCaretIdle);
 editor.addEventListener("touchstart", resetEditorCaretIdle, { passive: true });
 editor.addEventListener("scroll", resetEditorCaretIdle, { passive: true });
 editor.addEventListener("compositionstart", () => {
+  rememberCompositionUndoSnapshot(currentId, "body");
   editorCompositionNoteId = currentId;
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(editorCompositionNoteId);
   editorCaretCompositionActive = true;
@@ -18744,10 +19063,7 @@ editor.addEventListener("compositionend", () => {
   globalThis.MemoNexusTypingDerivedUiScheduler?.endComposition(noteId);
   editorCaretCompositionActive = false;
   resetEditorCaretIdle();
-  queueMicrotask(() => {
-    void flushPendingMemoLinkRenameSyncs(noteId)
-      .catch((error) => console.warn("Deferred memo link rename sync failed", error));
-  });
+  finishNoteEditorComposition(noteId);
 });
 editor.addEventListener("paste", resetEditorCaretIdle);
 editor.addEventListener("paste", handleEditorPaste);
