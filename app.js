@@ -2538,7 +2538,7 @@ function getStoredNoteSnapshots(noteIds) {
 
 function noteConflictAttemptId(note) {
   const previous = noteConflictAttempts.get(note.id);
-  if (previous?.revision === note.revision && previous.body === note.body && previous.title === note.title) return previous.id;
+  if (previous && previous.revision === note.revision && previous.body === note.body && previous.title === note.title) return previous.id;
   const attempt = { id: crypto.randomUUID(), revision: note.revision, body: note.body, title: note.title };
   noteConflictAttempts.set(note.id, attempt);
   return attempt.id;
@@ -4549,6 +4549,7 @@ async function restoreCurrentDraftMirror(signal) {
     bodyUpdatedAt: draft.bodyUpdatedAt || restoredUpdatedAt,
     updatedAt: restoredUpdatedAt,
     isFlagged: Boolean(draft.isFlagged),
+    revision: Object.hasOwn(draft, "revision") ? draft.revision : 0,
     tags: normalizeTagIds(draft.tags || existingNote?.tags)
   };
 
