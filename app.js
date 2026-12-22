@@ -349,7 +349,7 @@ const {
   updateTagDefinitionColor
 } = window.MemoNexusTags;
 const { buildMemoListView } = window.MemoNexusMemoListUtils;
-const { buildMarkdownBundleImport, parseStoredZipEntries } = window.MemoNexusMarkdownBundleUtils;
+const { buildMarkdownBundleImport, crc32, MAX_IMPORT_ZIP_BYTES, parseStoredZipEntries } = window.MemoNexusMarkdownBundleUtils;
 const { attachmentIdsToReplace, buildPortableBackupFiles, importedWins, isPortableBackup, parsePortableBackup } = window.MemoNexusBackupBundleUtils;
 const { parseFlaggedMarkdown, serializeNoteForMarkdown, withNormalizedFlag } = window.MemoNexusNoteFlagUtils;
 const {
@@ -4608,16 +4608,17 @@ async function importMarkdownZip(file) {
   const session = ++backupImportSession;
   cancelBackupReadBtn.hidden = false;
   if (backupImportStatus) backupImportStatus.textContent = "ZIPを読み込んでいます…";
-  await saveCurrentNote();
-  if (session !== backupImportSession) return false;
+  if (file.size > MAX_IMPORT_ZIP_BYTES) throw new Error("ZIPは100MB以下にしてください");
   const entries = parseStoredZipEntries(new Uint8Array(await file.arrayBuffer()));
   if (session !== backupImportSession) return false;
   if (isPortableBackup(entries)) {
     const imported = parsePortableBackup(entries, {
       parseNote: parseLocalNote,
       normalizeTagDefinitions,
+      verifyInventory: true,
       idFactory: () => crypto.randomUUID()
     });
+    if (!imported) throw new Error("バックアップのmanifest.jsonが見つかりません");
     const plan = await createPortableBackupPlan(imported, file.name);
     if (session !== backupImportSession) return false;
     activeBackupPreview = { session, imported, plan, busy: false, committed: false };
@@ -4631,6 +4632,8 @@ async function importMarkdownZip(file) {
   cancelBackupReadBtn.hidden = true;
   if (backupImportStatus) backupImportStatus.textContent = "Markdown ZIPを取り込んでいます…";
   const plans = buildMarkdownBundleImport(entries, () => crypto.randomUUID());
+  await saveCurrentNote();
+  if (session !== backupImportSession) return false;
   const importedNotes = [];
   let failedImages = 0;
 
@@ -4768,6 +4771,14 @@ function restoreMissingBackupAttachmentReferences(note, existingAttachments, mis
   return body === note.body ? note : { ...note, body };
 }
 
+function attachmentRestoreKind(mimeType, bytes) {
+  const mediaType = mimeType.split(";", 1)[0].trim().toLowerCase();
+  if (/^image\/(png|jpeg|gif|webp|svg\+xml)$/.test(mediaType)) return "image";
+  if (mediaType === "application/pdf" && bytes?.length >= 5
+      && new TextDecoder().decode(bytes.subarray(0, 5)) === "%PDF-") return "pdf";
+  return "file";
+}
+
 async function createPortableBackupPlan(imported, fileName) {
   const state = await readPortableBackupState();
   const attachmentComparison = {
@@ -4827,8 +4838,18 @@ async function createPortableBackupPlan(imported, fileName) {
     }
     return { ...plan, note: restoreMissingBackupAttachmentReferences(plan.note, existingAttachments, plan.missingAttachmentPaths) };
   });
+  const existingAssetsById = new Map(state[ATTACHMENT_STORE_NAME].map(item => [item.id, item]));
+  for (const plan of notePlans) {
+    for (const asset of plan.attachments) {
+      const existing = existingAssetsById.get(asset.id);
+      if (existing && (existing.memoId !== plan.note.id || !plan.attachmentsComplete)) {
+        throw new Error("端末内の添付IDまたは所有メモが競合しています");
+      }
+    }
+  }
   const attachmentRecords = notePlans.flatMap((plan) => plan.attachments.map((asset) => ({
-    id: asset.id, memoId: plan.note.id, fileName: asset.fileName, kind: asset.mimeType === "application/pdf" ? "pdf" : "image",
+    id: asset.id, memoId: plan.note.id, fileName: asset.fileName, kind: asset.kind === "file" ? "file" : attachmentRestoreKind(asset.mimeType, asset.data),
+    originalMimeKnown: asset.originalMimeKnown,
     mimeType: asset.mimeType, size: asset.data.byteLength, blob: new Blob([asset.data], { type: asset.mimeType }), createdAt: plan.note.updatedAt
   })));
   const importedTags = normalizeTagDefinitions(imported.tags);
@@ -12921,7 +12942,7 @@ function renderAttachmentList() {
       const icon = document.createElement("div");
       icon.className = "attachment-pdf-icon";
       icon.setAttribute("aria-hidden", "true");
-      icon.textContent = "PDF";
+      icon.textContent = attachment.kind === "pdf" ? "PDF" : "FILE";
       card.appendChild(icon);
     }
 
@@ -12929,9 +12950,14 @@ function renderAttachmentList() {
     actions.className = "attachment-actions";
     const openButton = document.createElement("button");
     openButton.type = "button";
-    openButton.textContent = "開く";
-    openButton.setAttribute("aria-label", `${attachment.fileName}を開く`);
-    openButton.addEventListener("click", () => attachment.kind === "image" ? openImagePreview(attachment) : openPdfAttachment(attachment));
+    const actionLabel = attachment.kind === "file" ? "ダウンロード" : "開く";
+    openButton.textContent = actionLabel;
+    openButton.setAttribute("aria-label", `${attachment.fileName}を${actionLabel}`);
+    openButton.addEventListener("click", () => {
+      if (attachment.kind === "image") openImagePreview(attachment);
+      else if (attachment.kind === "pdf") openPdfAttachment(attachment);
+      else downloadBlob(attachment.blob, attachment.fileName);
+    });
     const deleteButton = document.createElement("button");
     deleteButton.type = "button";
     deleteButton.className = "danger-button";
@@ -16077,10 +16103,16 @@ async function buildPortableBackupZipFiles() {
   const notePlans = [];
   for (const note of storedNotes) {
     const attachments = await getAttachmentsForMemo(note.id);
+    const assetIds = new Set(attachments.map(item => item.id));
+    if ([...extractAttachmentReferenceIds(note.body)].some(id => !assetIds.has(id))) {
+      throw new Error("添付本体がないメモがあります。ZIP出力を中止しました");
+    }
     const attachmentFiles = attachments.map((attachment) => {
       const fileName = `${attachment.id}.${attachmentExtension(attachment)}`;
       assetPlans.set(attachment.id, { ...attachment, fileName, updatedAt: note.updatedAt || exportedAt });
-      return { id: attachment.id, fileName };
+      return { id: attachment.id, fileName, originalFileName: attachment.fileName,
+        mimeType: attachment.mimeType || attachment.blob?.type || "application/octet-stream", kind: attachment.kind,
+        originalMimeKnown: (attachment.mimeType || attachment.blob?.type) ? attachment.originalMimeKnown : false };
     });
     notePlans.push({
       fileName: safeStableNoteFileName(note, sanitizeWindowsName),
@@ -16089,6 +16121,7 @@ async function buildPortableBackupZipFiles() {
     });
   }
   const manifest = buildManifest({ appVersion: APP_VERSION, savedAt: exportedAt, exportedAt, notes: storedNotes, collections: storedCollections, tags: storedTags, assetsCount: assetPlans.size });
+  manifest.attachmentIdentity = 1;
   return buildPortableBackupFiles({
     manifest,
     collections: JSON.parse(serializeCollections(storedCollections)),
@@ -16141,24 +16174,6 @@ async function exportFileBytes(content, encoder = new TextEncoder()) {
   if (content instanceof Blob) return new Uint8Array(await content.arrayBuffer());
   return encoder.encode(String(content == null ? "" : content));
 }
-
-// ZIP形式で必要になるCRC32チェックサムを計算します。
-function crc32(data) {
-  let crc = -1;
-  for (let i = 0; i < data.length; i += 1) {
-    crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ data[i]) & 0xff];
-  }
-  return (crc ^ -1) >>> 0;
-}
-
-// CRC32計算を速くするための事前計算テーブルです。
-const CRC_TABLE = Array.from({ length: 256 }, (_, index) => {
-  let value = index;
-  for (let bit = 0; bit < 8; bit += 1) {
-    value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
-  }
-  return value >>> 0;
-});
 
 // 16bit整数をZIP仕様のリトルエンディアン形式にします。
 function u16(value) {
