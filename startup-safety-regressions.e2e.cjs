@@ -66,11 +66,16 @@ async function fixture(t) {
   return { app, restore, context };
 }
 
-async function upload(restore, stores, name = "synthetic.json") {
+async function upload(restore, stores, name = "synthetic.json", mark = () => {}) {
+  mark("setting synthetic file");
   await restore.locator("#emergencyFile").setInputFiles(file(name, stores));
+  mark("awaiting format validation");
   await restore.getByText("形式検証OK").waitFor();
+  mark("checking consent");
   await restore.locator("#restoreConfirm").check();
+  mark("clicking restore");
   await restore.locator("#restoreRun").click();
+  mark("restore click complete");
 }
 
 async function exists(app, id) {
@@ -165,7 +170,10 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
   ];
   for (const [index, bad] of badReferences.entries()) {
     await t.test("reference control " + index, async subtest => {
+      const mark = phase => console.log(`reference control ${index}: ${phase}`);
+      mark("fixture start");
       const { app, restore } = await fixture(subtest);
+      mark("fixture ready");
       const id = "control-" + index;
       const observeOrphanWrite = index === 3 && browserName !== "webkit";
       if (observeOrphanWrite) {
@@ -177,23 +185,31 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
           };
         });
       }
-      await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json");
+      mark("upload start");
+      await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json", mark);
+      mark("upload complete; awaiting terminal status");
       const status = restore.locator("#restoreStatus");
       await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
       const message = await status.textContent();
+      mark("terminal status observed");
       if (observeOrphanWrite) assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
       if (index === 3 && browserName === "webkit" && baseline && /復元トランザクションが失敗/.test(message)) {
+        mark("checking rolled-back note");
         assert.equal(await exists(app, id), false);
+        mark("checking rolled-back attachment");
         assert.equal(await attachmentExists(app, "orphan"), false);
         console.log("WebKit baseline rolled back the orphan attachment case; the add call was not instrumented");
         return;
       }
       assert.match(message, baseline ? /復元完了/ : /復元失敗/);
+      mark("checking note");
       assert.equal(await exists(app, id), baseline);
       if (index === 3) {
+        mark("checking attachment");
         if (!baseline) assert.match(message, /添付の所有メモが見つかりません/);
         assert.equal(await attachmentExists(app, "orphan"), baseline);
       }
+      mark("checks complete");
     });
   }
 });

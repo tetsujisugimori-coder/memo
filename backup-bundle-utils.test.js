@@ -513,3 +513,39 @@ test("同じタイトルでも異なるメモIDを別々に解析する", () => 
     ["first-id", "同じタイトル"], ["second-id", "同じタイトル"]
   ]);
 });
+
+test("完全バックアップの目録と実読込でメモパスの大文字小文字判定を統一する", () => {
+  const header = entry("manifest.json", JSON.stringify(manifest({ attachmentIdentity: 1, notesCount: 1, assetsCount: 0, collectionsCount: 0, tagsCount: 0 })));
+  const metadata = [entry("collections.json", "[]"), entry("tags.json", "[]")];
+  const markdown = serializeLocalNote({ id: "fixture", title: "合成" }, "本文", []);
+  for (const verifyInventory of [true, false]) {
+    const options = { parseNote: parseLocalNote, normalizeTagDefinitions, verifyInventory };
+    const restored = parsePortableBackup([header, ...metadata, entry("notes/fixture.MD", markdown)], options);
+    assert.deepEqual(restored.notes.map(plan => plan.note.id), ["fixture"]);
+    assert.throws(() => parsePortableBackup([header, ...metadata, entry("Notes/fixture.md", markdown)], options), /メモ収録パス/);
+    const emptyHeader = entry("manifest.json", JSON.stringify(manifest({ attachmentIdentity: 1, notesCount: 0, assetsCount: 0, collectionsCount: 0, tagsCount: 0 })));
+    assert.throws(() => parsePortableBackup([emptyHeader, ...metadata, entry("notes/.md", markdown)], options), /メモ収録パス/);
+  }
+});
+
+test("新形式では収録件数が一致しても不正・重複メタデータの読込欠落を拒否する", () => {
+  const cases = [
+    { collections: [null], tags: [], key: "collectionsCount" },
+    { collections: [], tags: [null], key: "tagsCount" },
+    { collections: [], tags: [{ id: "TAG", name: "TAG" }, { id: "tag", name: "tag" }], key: "tagsCount" }
+  ];
+  for (const { collections, tags, key } of cases) {
+    const files = [entry("manifest.json", JSON.stringify(manifest({ attachmentIdentity: 1, notesCount: 0, assetsCount: 0, collectionsCount: collections.length, tagsCount: tags.length }))),
+      entry("collections.json", JSON.stringify(collections)), entry("tags.json", JSON.stringify(tags))];
+    assert.throws(() => parsePortableBackup(files, { parseNote: parseLocalNote, normalizeTagDefinitions }), new RegExp(`読込件数.*${key}`));
+  }
+});
+
+test("旧形式の明示的救済を維持し、完全検証では既知のメモ件数欠落を拒否する", () => {
+  const files = [entry("manifest.json", JSON.stringify(manifest({ version: 1, notesCount: 1 }))),
+    entry("notes/invalid.md", "IDを持たない本文")];
+  assert.throws(() => parsePortableBackup(files, { parseNote: parseLocalNote, normalizeTagDefinitions, verifyInventory: true }), /読込件数.*notesCount/);
+  const rescued = parsePortableBackup(files, { parseNote: parseLocalNote, normalizeTagDefinitions, verifyInventory: false });
+  assert.deepEqual(rescued.notes, []);
+  assert.ok(rescued.skipped.includes("notes/invalid.md"));
+});

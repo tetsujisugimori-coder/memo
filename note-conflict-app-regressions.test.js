@@ -10,6 +10,16 @@ function between(start, end) {
 }
 const oldBase = { id: "memo", title: "base", body: "same body", revision: 7, collectionId: "collection", tags: [], isFlagged: false, deletedAt: null, updatedAt: 1000 };
 const remote = { ...oldBase, title: "REMOTE TITLE", revision: 8, updatedAt: 2000 };
+test("first save attempt accepts a legacy note without a revision and reuses only matching attempts", () => {
+  let nextId = 0;
+  const context = vm.createContext({ noteConflictAttempts: new Map(), crypto: { randomUUID: () => `attempt-${++nextId}` } });
+  vm.runInContext(`${between("function noteConflictAttemptId", "// UI mutation boundary")}\nglobalThis.attemptId = noteConflictAttemptId;`, context);
+  const note = { id: "synthetic-note", title: "draft", body: "synthetic" };
+  assert.equal(context.attemptId(note), "attempt-1");
+  assert.equal(context.attemptId({ ...note }), "attempt-1");
+  assert.equal(context.attemptId({ ...note, body: "changed" }), "attempt-2");
+  assert.equal(context.attemptId({ ...note, revision: 1 }), "attempt-3");
+});
 async function restore(mirror, held = []) {
   const calls = [], states = new Map();
   const context = vm.createContext({ db: {}, notes: [structuredClone(remote)], Date: class extends Date { static now() { return 4000; } },

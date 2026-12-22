@@ -105,13 +105,20 @@
     ));
   }
 
+  function isPortableNotePath(path) {
+    return /^notes\/.+\.[mM][dD]$/.test(path);
+  }
+
   function validateInventory(manifest, files) {
     if (manifest.attachmentIdentity != null && manifest.attachmentIdentity !== 1) throw new Error("未対応の添付管理形式です");
     const names = [...files.keys()];
     if (manifest.attachmentIdentity === 1 && (!files.has("collections.json") || !files.has("tags.json"))) {
       throw new Error("バックアップのメタデータがありません");
     }
-    const notesCount = names.filter(name => /^notes\/.+\.md$/i.test(name)).length;
+    if (names.some(name => /^notes\/.*\.md$/i.test(name) && !isPortableNotePath(name))) {
+      throw new Error("バックアップのメモ収録パスが不正です");
+    }
+    const notesCount = names.filter(isPortableNotePath).length;
     const assetsCount = names.filter(name => /^assets\/[^/]+$/.test(name)).length;
     const countMetadata = name => {
       if (!files.has(name)) return 0;
@@ -180,7 +187,10 @@
     const claimedIds = new Set();
     const preservesAttachmentIds = manifest.attachmentIdentity === 1;
     for (const [path, entry] of files) {
-      if (!path.startsWith("notes/") || !/\.md$/i.test(path)) continue;
+      if (!isPortableNotePath(path)) {
+        if (/^notes\/.*\.md$/i.test(path)) skipped.push(path);
+        continue;
+      }
       try {
         const firstPass = parseNote(asText(entry), {});
         const attachmentByPath = new Map();
@@ -266,6 +276,14 @@
     }
     if (verifyInventory && notes.some(plan => !plan.attachmentsComplete)) {
       throw new Error("バックアップに必要な添付本体がありません");
+    }
+    // ZIPの収録数だけでは、不正行や正規化時の重複除外による欠落を検出できない。
+    const parsedCounts = { notesCount: notes.length, collectionsCount: collections.length, tagsCount: tags.length };
+    for (const [key, count] of Object.entries(parsedCounts)) {
+      const required = preservesAttachmentIds || (verifyInventory && key === "notesCount" && Object.hasOwn(manifest, key));
+      if (required && manifest[key] !== count) {
+        throw new Error(`バックアップmanifestと読込件数が一致しません (${key})`);
+      }
     }
     return { ...migrateBackup(manifest, { collections, tags, tagsFilePresent, notes, skipped }), sourceVersion: manifest.version };
   }
