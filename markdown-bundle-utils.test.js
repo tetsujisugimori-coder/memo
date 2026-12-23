@@ -1,24 +1,60 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { buildMemoExportBundle } = require("./attachment-utils.js");
-const { buildMarkdownBundleImport, parseStoredZipEntries } = require("./markdown-bundle-utils.js");
+const { buildMarkdownBundleImport, crc32, parseStoredZipEntries } = require("./markdown-bundle-utils.js");
 const { parseLocalNote, serializeLocalNote } = require("./local-markdown.js");
 
 function u16(value) { return Uint8Array.from([value & 255, value >>> 8 & 255]); }
 function u32(value) { return Uint8Array.from([value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255]); }
 function concat(parts) { const result = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0)); let offset = 0; parts.forEach((part) => { result.set(part, offset); offset += part.length; }); return result; }
-function storedEntry(name, data) {
+function storedZip(files) {
   const encoder = new TextEncoder();
-  const nameBytes = encoder.encode(name);
-  const body = typeof data === "string" ? encoder.encode(data) : data;
-  return concat([u32(0x04034b50), u16(20), u16(0x0800), u16(0), u16(0), u16(0), u32(0), u32(body.length), u32(body.length), u16(nameBytes.length), u16(0), nameBytes, body]);
+  const local = [], central = [];
+  let offset = 0;
+  for (const [name, data] of files) {
+    const nameBytes = encoder.encode(name);
+    const body = typeof data === "string" ? encoder.encode(data) : data;
+    const header = [u16(20), u16(0x0800), u16(0), u16(0), u16(0), u32(crc32(body)), u32(body.length), u32(body.length), u16(nameBytes.length), u16(0)];
+    const record = concat([u32(0x04034b50), ...header, nameBytes, body]);
+    local.push(record);
+    central.push(concat([u32(0x02014b50), u16(20), ...header, u16(0), u16(0), u16(0), u32(0), u32(offset), nameBytes]));
+    offset += record.length;
+  }
+  const directory = concat(central);
+  return concat([...local, directory, u32(0x06054b50), u32(0), u16(files.length), u16(files.length), u32(directory.length), u32(offset), u16(0)]);
 }
 
 test("Memo-Nexusの無圧縮ZIPエントリを安全に読み取る", () => {
-  const zip = concat([storedEntry("記事/記事.md", "本文"), storedEntry("記事/attachments/photo.png", Uint8Array.from([1, 2, 3]))]);
+  const zip = storedZip([["記事/記事.md", "本文"], ["記事/attachments/photo.png", Uint8Array.from([1, 2, 3])]]);
   const entries = parseStoredZipEntries(zip);
   assert.deepEqual(entries.map((entry) => entry.name), ["記事/記事.md", "記事/attachments/photo.png"]);
-  assert.throws(() => parseStoredZipEntries(storedEntry("../outside.md", "x")), /安全でないパス/);
+  assert.throws(() => parseStoredZipEntries(storedZip([["../outside.md", "x"]])), /安全でないパス/);
+});
+
+test("CRC・切断・サイズ・ローカルと中央の名前の不一致を読み込み前に拒否する", () => {
+  const archive = storedZip([["memo.md", "本文"]]);
+  const view = new DataView(archive.buffer);
+  const central = view.getUint32(archive.length - 6, true);
+  const damages = [
+    [30 + "memo.md".length, /CRC/],
+    [18, /ヘッダと中央/],
+    [central + 20, /無圧縮/],
+    [central + 46, /名前またはサイズ/]
+  ];
+  for (const [offset, error] of damages) {
+    const damaged = archive.slice();
+    damaged[offset] ^= 1;
+    assert.throws(() => parseStoredZipEntries(damaged), error);
+  }
+  assert.throws(() => parseStoredZipEntries(archive.slice(0, -1)), /途中で切れ/);
+  assert.throws(() => parseStoredZipEntries(archive.slice(0, 14)), /途中で切れ/);
+});
+
+test("同名・正規化後の重複とファイル／ディレクトリの衝突を拒否する", () => {
+  for (const paths of [["memo.md", "memo.md"], ["Memo.md", "memo.md"], ["./memo.md", "memo.md"], ["文書", "文書/note.md"]]) {
+    const archive = storedZip(paths.map(path => [path, "x"]));
+    assert.throws(() => parseStoredZipEntries(archive), /衝突/);
+  }
 });
 
 test("画像ブロックを書き出して再取り込みしてもローカル参照と位置を維持する", async () => {
@@ -62,4 +98,9 @@ test("通常Markdown ZIPのfront matterタグを取り込み経路へ渡せる",
   assert.equal(parsed.metadata.title, "タグ付き");
   assert.deepEqual(parsed.metadata.tags, ["ai", "資料"]);
   assert.equal(parsed.body, "本文");
+});
+
+test("Markdown ZIPの収録対象画像が欠けている場合は書き込み計画を作らない", () => {
+  const entries = parseStoredZipEntries(storedZip([["memo.md", "![画像](<attachments/photo.png>)"]]));
+  assert.throws(() => buildMarkdownBundleImport(entries), /添付本体/);
 });

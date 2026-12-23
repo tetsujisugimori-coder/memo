@@ -66,11 +66,16 @@ async function fixture(t) {
   return { app, restore, context };
 }
 
-async function upload(restore, stores, name = "synthetic.json") {
+async function upload(restore, stores, name = "synthetic.json", mark = () => {}) {
+  mark("setting synthetic file");
   await restore.locator("#emergencyFile").setInputFiles(file(name, stores));
+  mark("awaiting format validation");
   await restore.getByText("形式検証OK").waitFor();
+  mark("checking consent");
   await restore.locator("#restoreConfirm").check();
+  mark("clicking restore");
   await restore.locator("#restoreRun").click();
+  mark("restore click complete");
 }
 
 async function exists(app, id) {
@@ -165,8 +170,52 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
   ];
   for (const [index, bad] of badReferences.entries()) {
     await t.test("reference control " + index, async subtest => {
+      const mark = phase => console.log(`reference control ${index}: ${phase}`);
+      mark("fixture start");
       const { app, restore } = await fixture(subtest);
+      mark("fixture ready");
       const id = "control-" + index;
+      const verifyWebKitRollback = index === 3 && browserName === "webkit" && baseline;
+      const existingNote = verifyWebKitRollback ? note("existing-before-rollback") : null;
+      async function withinRollbackDeadline(phase, check) {
+        let timer;
+        try {
+          return await Promise.race([
+            check(),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`WebKit baseline: ${phase} exceeded 12 seconds`)), 12000);
+            })
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (verifyWebKitRollback) {
+        await withinRollbackDeadline("seed existing note", () => app.evaluate(record => new Promise((resolve, reject) => {
+          const transaction = db.transaction("notes", "readwrite");
+          transaction.oncomplete = resolve;
+          transaction.onabort = () => reject(transaction.error || new Error("Existing note seed aborted"));
+          transaction.objectStore("notes").add(record);
+        }), existingNote));
+        await withinRollbackDeadline("arm restore transaction observation", () => restore.evaluate(() => {
+          const prototype = IDBDatabase.prototype;
+          const openTransaction = prototype.transaction;
+          window.rollbackTransactionEvents = [];
+          prototype.transaction = function (stores, mode) {
+            const transaction = Reflect.apply(openTransaction, this, arguments);
+            if (this.name === "memo-nexus" && mode === "readwrite" && Array.isArray(stores) &&
+                stores.includes("notes") && stores.includes("attachments")) {
+              prototype.transaction = openTransaction;
+              for (const type of ["error", "abort", "complete"]) {
+                transaction.addEventListener(type, event => {
+                  window.rollbackTransactionEvents.push({ type, error: event.target.error?.name ?? null });
+                });
+              }
+            }
+            return transaction;
+          };
+        }));
+      }
       const observeOrphanWrite = index === 3 && browserName !== "webkit";
       if (observeOrphanWrite) {
         await restore.evaluate(() => {
@@ -177,23 +226,53 @@ test("P3-01 missing parent, tag, attachment, or owner rolls back", async t => {
           };
         });
       }
-      await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json");
+      mark("upload start");
+      await upload(restore, { ...bad, notes: [note(id), ...(bad.notes ?? [])] }, id + ".json", mark);
+      mark("upload complete; awaiting terminal status");
       const status = restore.locator("#restoreStatus");
       await restore.waitForFunction(() => /復元(?:完了|失敗)/.test(document.getElementById("restoreStatus").textContent));
       const message = await status.textContent();
+      mark("terminal status observed");
       if (observeOrphanWrite) assert.equal(await restore.evaluate(() => Boolean(window.orphanWriteAttempted)), baseline);
-      if (index === 3 && browserName === "webkit" && baseline && /復元トランザクションが失敗/.test(message)) {
-        assert.equal(await exists(app, id), false);
-        assert.equal(await attachmentExists(app, "orphan"), false);
-        console.log("WebKit baseline rolled back the orphan attachment case; the add call was not instrumented");
+      if (verifyWebKitRollback) {
+        assert.match(message, /復元失敗/);
+        mark("waiting for restore transaction to settle");
+        const terminal = await restore.waitForFunction(() => window.rollbackTransactionEvents
+          .find(event => event.type === "abort" || event.type === "complete")?.type, null, { timeout: 12000 });
+        const outcome = await terminal.jsonValue();
+        assert.equal(outcome, "abort", "The attempted restore must abort before peer readback");
+        mark("restore transaction aborted");
+
+        mark("reading note, attachment, and existing note from peer tab");
+        const result = await withinRollbackDeadline("peer IndexedDB readback", () => app.evaluate(
+          ({ noteId, existingId }) => new Promise((resolve, reject) => {
+            const transaction = db.transaction(["notes", "attachments"], "readonly");
+            const notes = transaction.objectStore("notes");
+            const restoredNote = notes.get(noteId);
+            const restoredAttachment = transaction.objectStore("attachments").get("orphan");
+            const preservedNote = notes.get(existingId);
+            transaction.onabort = () => reject(transaction.error || new Error("Peer readback aborted"));
+            transaction.oncomplete = () => resolve({
+              notePresent: restoredNote.result !== undefined,
+              attachmentPresent: restoredAttachment.result !== undefined,
+              existingNote: preservedNote.result
+            });
+          }), { noteId: id, existingId: existingNote.id }));
+        assert.equal(result.notePresent, false, "The restored note must be absent after abort");
+        assert.equal(result.attachmentPresent, false, "The orphan attachment must be absent after abort");
+        assert.deepEqual(result.existingNote, existingNote, "The existing note must retain its original values");
+        mark("rolled-back keys absent and existing note preserved");
         return;
       }
       assert.match(message, baseline ? /復元完了/ : /復元失敗/);
+      mark("checking note");
       assert.equal(await exists(app, id), baseline);
       if (index === 3) {
+        mark("checking attachment");
         if (!baseline) assert.match(message, /添付の所有メモが見つかりません/);
         assert.equal(await attachmentExists(app, "orphan"), baseline);
       }
+      mark("checks complete");
     });
   }
 });
