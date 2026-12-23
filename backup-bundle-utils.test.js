@@ -95,7 +95,7 @@ test("旧ZIPの汎用MIMEで画像の表示用の型と参照を復元し、元�
 test("タグバックアップ関連スクリプトのキャッシュ番号を更新する", () => {
   const html = fs.readFileSync("index.html", "utf8");
   assert.match(html, /tags\.js\?v=0\.5\.0-4/);
-  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-14/);
+  assert.match(html, /local-sync-utils\.js\?v=0\.5\.0-16/);
   assert.match(html, /backup-bundle-utils\.js\?v=0\.5\.0-11/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
 });

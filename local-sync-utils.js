@@ -99,7 +99,8 @@
       savedAt: value?.savedAt || null,
       notes: value?.notes && typeof value.notes === "object" ? value.notes : {},
       assets: value?.assets && typeof value.assets === "object" ? value.assets : {},
-      excluded: Array.isArray(value?.excluded) ? value.excluded.map(String) : []
+      excluded: Array.isArray(value?.excluded) ? value.excluded.map(String) : [],
+      ...(value?.metadataHashes && { metadataHashes: value.metadataHashes })
     };
   }
 

@@ -53,6 +53,8 @@
   }
 
   function resolveLocalScanState(current, candidates = []) {
+    // The Markdown scan cannot clear a conflict in the planned output paths.
+    if (current?.status === "conflict" && current.errorCode === "local-output-conflict") return null;
     const types = new Set(candidates.map((candidate) => candidate?.classification?.type));
     const hasConflict = types.has("conflict");
     const hasRestore = types.has("restore");
@@ -106,6 +108,9 @@
   }
 
   function classifyLocalSaveFailure(error) {
+    if (error?.code === "local-output-conflict") {
+      return { status: "conflict", errorCode: error.code, errorMessage: error.message };
+    }
     if (error?.code === "conflict") {
       return {
         status: "conflict",
