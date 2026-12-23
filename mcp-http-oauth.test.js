@@ -497,6 +497,7 @@ test("real connection close before authentication response records response_abor
 });
 test("authenticated mode requires explicit configuration and subjects, preserves public path/case/slash", async () => {
   assert.equal(validateConfig(config).resource, config.resource);
+  assert.throws(() => validateConfig(require("./mcp-http-oauth.config.example.json")), /invalid_configuration/);
   assert.throws(() => loadConfig(require("node:path").join(__dirname, "mcp-http-oauth.config.example.json")), /invalid_configuration/);
   assert.equal(validateConfig({ ...config, resource: config.resource + "/" }).resource, config.resource + "/");
   assert.equal(validateConfig({ ...config, audience: config.audience + "/Case" }).audience, config.audience + "/Case");
