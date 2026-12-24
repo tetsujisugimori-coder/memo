@@ -15,6 +15,17 @@ function entry(name, content) {
   return { name, data: typeof content === "string" ? new TextEncoder().encode(content) : content };
 }
 
+test("ZIPから読み取る原稿は省略された任意メタデータを持たない", () => {
+  const markdown = serializeLocalNote({ id: "rescue", title: "救済する合成原稿" }, "本文")
+    .replace(/^explanations:.*\n/m, "");
+  const entries = [entry("manifest.json", JSON.stringify(manifest({ version: 2 }))),
+    entry("collections.json", "[]"), entry("notes/rescue.md", markdown)];
+  const { notes } = parsePortableBackup(entries, { parseNote: parseLocalNote, normalizeTagDefinitions });
+  const { note } = notes[0];
+  assert.equal(note.body, "本文");
+  for (const field of ["source", "explanations", "fontSettings"]) assert.equal(Object.hasOwn(note, field), false);
+});
+
 test("新形式は6種類の添付ID・所有・原名・指定MIME・種類・本体と本文参照を保持する", () => {
   const formats = [
     ["png", "image/png", "image"], ["jpg", "image/jpeg", "image"],
