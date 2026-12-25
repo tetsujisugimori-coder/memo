@@ -59,7 +59,7 @@ test("下部保存チップは実際のブラウザ状態と未設定ローカ�
 test("ブラウザ保存状態の遷移とローカル未設定状態を実際の状態モデルで表示する", () => {
   const browserSaveStatusModel = extractFunction(app, "browserSaveStatusModel");
   const localSaveStatusModel = extractFunction(app, "localSaveStatusModel");
-  const modelFor = new Function("saveStatusState", "saveStatusTime", "saveStatusNotice", `${browserSaveStatusModel}\nreturn browserSaveStatusModel();`);
+  const modelFor = new Function("saveStatusState", "saveStatusTime", "saveStatusNotice", `const currentId = "synthetic"; const isNoteEditorComposing = () => false; ${browserSaveStatusModel}\nreturn browserSaveStatusModel();`);
   assert.deepEqual(modelFor("saving", null, ""), { state: "saving", label: "保存中", savedAt: null, notice: "" });
   assert.deepEqual(modelFor("saved", "2026-08-14T12:34:56.000Z", ""), { state: "saved", label: "保存済み", savedAt: "2026-08-14T12:34:56.000Z", notice: "" });
   assert.deepEqual(modelFor("error", null, "保存できません"), { state: "error", label: "保存失敗", savedAt: null, notice: "保存できません" });
@@ -67,6 +67,21 @@ test("ブラウザ保存状態の遷移とローカル未設定状態を実際�
   assert.deepEqual(localModel({ status: "unconfigured", lastSuccessAt: null, errorMessage: "", directoryName: "", requiresUserAction: false }, () => "未設定"), {
     state: "unconfigured", label: "未設定", savedAt: null, notice: "", directoryName: "", requiresUserAction: false
   });
+});
+
+test("競合・保全失敗・変換中の詳細説明を保存済みと表示しない", () => {
+  const render = extractFunction(app, "renderSaveStatusPopovers");
+  const describe = new Function("state", `
+    const browserSavePopoverBody = {innerHTML:""}, localSavePopoverBody = null, combinedSavePopoverBody = null;
+    const statusPopoverMarkup = (_title,_model,description) => description;
+    ${render}
+    renderSaveStatusPopovers({state,label:state},{state:"unconfigured",label:"未設定"});
+    return browserSavePopoverBody.innerHTML;
+  `);
+  assert.match(describe("conflict"), /競合.*保全/);
+  assert.match(describe("preservation-error"), /保全に失敗/);
+  assert.match(describe("composing"), /変換中.*確定していません/);
+  for (const state of ["conflict", "preservation-error", "composing", "unknown"]) assert.doesNotMatch(describe(state), /IndexedDBへ保存済み/);
 });
 
 test("保存状態バーは狭幅で詳細を統合し、ライト・ダーク共通テーマ変数と状態色を使う", () => {

@@ -1636,7 +1636,7 @@ test("IndexedDB成功後は要保存だけを記録し、ローカル書込み�
   assert.match(app, /transaction\.oncomplete = \(\) => \{\s*notifyMemoChanged\(savedNote\);\s*markLocalWorkspacePending\(\)/);
   assert.equal((app.match(/queueLocalWorkspaceSave\(/g) || []).length, 2);
   assert.match(app, /async function saveLocalWorkspaceNow[\s\S]*queueLocalWorkspaceSave\(reason\)/);
-  assert.match(app, /await putNote\(note\)[\s\S]*setSaveStatus\("saved", note\.updatedAt\)/);
+  assert.match(app, /async function createNote\([\s\S]*?await putNote\(note\);[\s\S]*?notes\.unshift\(note\);[\s\S]*?registerNoteSaveState\(note\)/);
   assert.doesNotMatch(extractFunction(app, "performLocalWorkspaceSave"), /deleteAttachmentRecord|deleteCurrentNote/);
 });
 
