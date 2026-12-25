@@ -390,6 +390,7 @@ function createHarness({
     const noteSaveBases = new Map();
     const noteStoredSnapshots = new WeakMap();
     const noteConflictStates = new Map();
+    const confirmedSaveRevisions = new Map();
     const noteConflictOwnerId = "synthetic-ime-tab";
     const putNote = async (candidate, options) => {
       if (options.expectedBase !== undefined) throw new Error("unexpected writable conflict base");

@@ -1124,7 +1124,8 @@ let linkStatsVisible = false;
 const termRelationCache = createTermRelationCache();
 const memoLinkRelationCache = createMemoLinkRelationCache();
 let previewAutomaticTerms = [];
-let saveStatusState = "saved";
+let saveStatusState = "unknown";
+const confirmedSaveRevisions = new Map();
 let saveStatusTime = null;
 let saveStatusNotice = "";
 let activeSaveStatusPopoverButton = null;
@@ -7574,7 +7575,17 @@ function registerNoteSaveState(note, { adoptStoredBase = false } = {}) {
     noteSaveBases.set(note.id, cloneNoteSnapshot(stored));
   }
   note.revision = normalizeNoteRevision(note.revision);
-  return noteSaveFoundation.registerNote(note.id, note.revision);
+  const registered = noteSaveFoundation.registerNote(note.id, note.revision);
+  if (stored && registered && !registered.dirty && registered.status !== "error"
+    && registered.activeRevision == null && registered.pendingRevision == null
+    && !noteConflictStates.has(note.id) && Number.isSafeInteger(stored.revision)
+    && stored.revision === note.revision && stored.id === note.id
+    && stored.title === note.title && stored.body === note.body) {
+    confirmedSaveRevisions.set(note.id, note.revision);
+  } else if (stored || registered?.dirty || registered?.status === "error") {
+    confirmedSaveRevisions.delete(note.id);
+  }
+  return registered;
 }
 
 function rememberNoteDraft(note) {
@@ -7891,6 +7902,9 @@ function finishNoteEditorComposition(noteId) {
       noteCompositionWaiters.delete(noteId);
       void flushPendingMemoLinkRenameSyncs(noteId)
         .catch((error) => console.warn("Deferred memo link rename sync failed", error));
+      if (noteId === currentId) {
+        try { renderSaveStatus(); } catch (error) { console.warn("Save status rendering failed", error); }
+      }
     }
   });
 }
@@ -8392,7 +8406,8 @@ function handleNoteSaveStateChange(noteId, state) {
   if (state.status === "saving") setSaveStatus("saving");
   else if (state.status === "error") setSaveStatus("error");
   else if (state.dirty) setSaveStatus("editing");
-  else setSaveStatus("saved", noteForSave(noteId)?.updatedAt || Date.now());
+  else if (confirmedSaveRevisions.get(noteId) === state.currentRevision) setSaveStatus("saved", noteForSave(noteId)?.updatedAt);
+  else setSaveStatus("unknown");
 }
 
 function applyNoteBatchSaveSuccess(results, liveNotesById = null) {
@@ -8421,7 +8436,16 @@ function applyNoteBatchSaveSuccess(results, liveNotesById = null) {
   }
 }
 
+function confirmBrowserSave(request, state) {
+  if (!request || !state || state.dirty || state.currentRevision !== request.revision || noteConflictStates.has(request.noteId)) return;
+  confirmedSaveRevisions.set(request.noteId, request.revision);
+  if (request.noteId === currentId) {
+    setSaveStatus("saved", noteForSave(request.noteId)?.updatedAt);
+  }
+}
+
 function handleNoteSaveSuccess(request, state, context = {}) {
+  confirmBrowserSave(request, state);
   if (context.batch) return;
   console.log("Memo saved", { id: request.noteId, revision: request.revision, saveRequestId: request.saveRequestId });
   const savedCurrentRevision = state.currentRevision === request.revision;
@@ -8968,7 +8992,8 @@ function applyMemoSync(note) {
   clearLocalMemoDirty(note.id);
   pendingMemoSync = null;
   renderMemoSyncNotice();
-  setSaveStatus("saved", note.updatedAt);
+  confirmedSaveRevisions.delete(note.id);
+  setSaveStatus("unknown");
   if (normalizeEditorFigureIds()) scheduleSave({ render: false });
   if (isPopoutWindow) {
     renderNoteMeta();
@@ -16514,8 +16539,9 @@ function setSaveStatusNotice(message) {
 }
 
 function browserSaveStatusModel() {
-  const labels = { editing: "編集あり", saving: "保存中", error: "保存失敗", saved: "保存済み", conflict: "競合・原稿保全済み", "preservation-error": "競合・保全失敗" };
-  const state = Object.hasOwn(labels, saveStatusState) ? saveStatusState : "error";
+  const labels = { unknown: "保存状態を確認できません", composing: "変換中・未確定", editing: "編集あり", saving: "保存中", error: "保存失敗", saved: "保存済み", conflict: "競合・原稿保全済み", "preservation-error": "競合・保全失敗" };
+  const baseState = Object.hasOwn(labels, saveStatusState) ? saveStatusState : "error";
+  const state = isNoteEditorComposing(currentId) && ["unknown", "editing", "saving", "saved"].includes(baseState) ? "composing" : baseState;
   return { state, label: labels[state], savedAt: saveStatusTime, notice: saveStatusNotice };
 }
 
@@ -16537,7 +16563,11 @@ function statusPopoverMarkup(title, model, description, action = "") {
 
 function renderSaveStatusPopovers(browser, local) {
   if (browserSavePopoverBody) {
-    const description = browser.state === "error" ? "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。"
+    const description = browser.state === "conflict" ? "保存内容の競合を検出し、原稿を保全しました。競合内容を確認してください。"
+      : browser.state === "preservation-error" ? "保存内容の競合を検出しましたが、原稿の保全に失敗しました。内容を確認してください。"
+      : browser.state === "composing" ? "変換中の入力はまだ確定していません。"
+      : browser.state === "unknown" ? "このブラウザの保存状態はまだ確認できていません。"
+      : browser.state === "error" ? "ブラウザ内への保存に失敗しました。内容を確認して、もう一度編集または保存操作をしてください。"
       : browser.state === "saving" ? "ブラウザ内へ保存しています。完了までこの画面を閉じないでください。"
         : browser.state === "editing" ? "変更があります。まもなくブラウザ内へ保存します。" : "このブラウザのIndexedDBへ保存済みです。";
     browserSavePopoverBody.innerHTML = statusPopoverMarkup("ブラウザ保存", browser, description);
@@ -19208,6 +19238,7 @@ editor.addEventListener("beforeinput", captureUndoSnapshot);
 titleInput.addEventListener("compositionstart", () => {
   rememberCompositionUndoSnapshot(currentId, "title");
   titleCompositionNoteId = currentId;
+  renderSaveStatus();
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(titleCompositionNoteId);
 });
 titleInput.addEventListener("compositionend", () => {
@@ -19229,6 +19260,7 @@ editor.addEventListener("scroll", resetEditorCaretIdle, { passive: true });
 editor.addEventListener("compositionstart", () => {
   rememberCompositionUndoSnapshot(currentId, "body");
   editorCompositionNoteId = currentId;
+  renderSaveStatus();
   globalThis.MemoNexusTypingDerivedUiScheduler?.beginComposition(editorCompositionNoteId);
   editorCaretCompositionActive = true;
   stopEditorCaretAnimation();

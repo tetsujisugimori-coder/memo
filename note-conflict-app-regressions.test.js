@@ -82,7 +82,7 @@ test("readonly DB/backup read cannot advance the displayed editor's CAS baseline
 test("explicitly adopting a stored snapshot advances the baseline; ordinary register does not", () => {
   const rawNote = { ...remote, body: "REMOTE BODY" }, snapshots = new WeakMap([[rawNote, { ...rawNote }]]);
   const bases = new Map([["memo", { ...oldBase }]]);
-  const context = vm.createContext({ noteStoredSnapshots: snapshots, noteSaveBases: bases, noteConflictStates: new Map(),
+  const context = vm.createContext({ noteStoredSnapshots: snapshots, noteSaveBases: bases, noteConflictStates: new Map(), confirmedSaveRevisions: new Map(),
     cloneNoteSnapshot: structuredClone, normalizeNoteRevision: (value) => value || 0,
     noteSaveFoundation: { getState: () => ({ dirty: false, activeRevision: null, pendingRevision: null }), registerNote: () => ({ dirty: false }) } });
   vm.runInContext(`${between("function registerNoteSaveState", "function rememberNoteDraft")}\nglobalThis.register = registerNoteSaveState;`, context);

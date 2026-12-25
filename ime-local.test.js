@@ -16,7 +16,7 @@ function fixture() {
     Date:{now:()=>time}, queueMicrotask, console,
     typingPerformanceEnabled:false,
     editorCaretCompositionActive:false, stopEditorCaretAnimation(){}, resetEditorCaretIdle(){},
-    normalizeEditorFigureIds(){}, renderTableBlockEditors(){}, renderNoteMeta(){},
+    normalizeEditorFigureIds(){}, renderTableBlockEditors(){}, renderNoteMeta(){}, renderSaveStatus(){},
     scheduleSave(){ctx.saved.push([ctx.titleInput.value,ctx.editor.value]);},
     flushPendingMemoLinkRenameSyncs:async()=>{},
   });

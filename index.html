@@ -264,7 +264,7 @@
             <time id="localSaveSuccessTime" class="save-success-time" aria-label="ローカル最終保存成功時刻">—</time>
           </span>
           <span class="save-status-group">
-            <button id="browserSaveStatusBtn" class="status-chip save-status-chip" type="button" data-state="saved" aria-haspopup="dialog" aria-expanded="false" aria-controls="browserSavePopover">◉ ブラウザ 保存済み</button>
+            <button id="browserSaveStatusBtn" class="status-chip save-status-chip" type="button" data-state="unknown" aria-haspopup="dialog" aria-expanded="false" aria-controls="browserSavePopover">◉ ブラウザ 保存状態を確認できません</button>
             <time id="browserSaveSuccessTime" class="save-success-time" aria-label="ブラウザ最終保存成功時刻">—</time>
           </span>
           <button id="combinedSaveStatusBtn" class="status-chip save-status-chip combined-save-status" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="combinedSavePopover">保存状態</button>
@@ -281,7 +281,7 @@
             <div id="combinedSavePopoverBody" class="status-popover-body"></div>
           </section>
         </div>
-        <span id="saveStatus" class="sr-only" role="status" aria-live="polite">保存済み</span>
+        <span id="saveStatus" class="sr-only" role="status" aria-live="polite">保存状態を確認できません</span>
       </div>
     </section>
     <div id="editorCardSeparator" class="layout-separator workspace-separator" role="separator" aria-orientation="vertical" aria-label="本文編集欄とカード表示の幅を変更" aria-controls="editor previewCard" aria-valuemin="320" aria-valuenow="320" tabindex="0"></div>
@@ -1092,7 +1092,7 @@
   <script src="layout-resize-utils.js?v=0.5.0-2"></script>
   <script src="feature-palette.js?v=0.5.0-2"></script>
   <script src="startup-resilience.js?v=20261129-3"></script>
-  <script src="app.js?v=0.5.0-239"></script>
+  <script src="app.js?v=0.5.0-240"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>

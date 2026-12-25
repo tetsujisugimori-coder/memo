@@ -207,7 +207,7 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
   const saveCurrentNote = extractFunction(app, "saveCurrentNote");
   assert.match(toggleFlag, /const noteId = note\.id[\s\S]*markLocalMemoDirty\(note\)[\s\S]*await enqueueNoteSave\(noteId\)/);
   assert.match(saveCurrentNote, /applyCurrentEditorDraft\(note\)[\s\S]*return flushScheduledNoteSave\(note\.id\)/);
-  assert.match(app, /function handleNoteSaveStateChange\([\s\S]*?state\.status === "error"\) setSaveStatus\("error"\)[\s\S]*?else if \(state\.dirty\) setSaveStatus\("editing"\)[\s\S]*?else setSaveStatus\("saved"/);
+  assert.match(app, /function handleNoteSaveStateChange\([\s\S]*?state\.status === "error"\) setSaveStatus\("error"\)[\s\S]*?else if \(state\.dirty\) setSaveStatus\("editing"\)[\s\S]*?confirmedSaveRevisions\.get\(noteId\) === state\.currentRevision\) setSaveStatus\("saved"[\s\S]*?else setSaveStatus\("unknown"/);
 });
 
 test("ローカル成功時刻は実保存成功以外の状態遷移で更新しない", () => {
