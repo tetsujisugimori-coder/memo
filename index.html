@@ -271,6 +271,14 @@
           <section id="browserSavePopover" class="status-popover" role="dialog" aria-labelledby="browserSaveTitle" hidden>
             <div class="text-stats-head"><strong id="browserSaveTitle">ブラウザ保存</strong><button data-close-status-popover type="button" aria-label="ブラウザ保存の詳細を閉じる">×</button></div>
             <div id="browserSavePopoverBody" class="status-popover-body"></div>
+            <div class="status-popover-body">
+              <button type="button" id="editorRescueZipBtn">編集中の本文と表示中の添付を退避</button>
+              <button type="button" id="editorRescueTextBtn">本文だけ退避</button>
+              <button type="button" id="editorRescueVerifyBtn" disabled>出力した救済ファイルを照合</button>
+              <input id="editorRescueVerifyInput" type="file" accept=".zip,.txt" hidden>
+              <p>添付処理中や追加に失敗したファイルは含まれない場合があります。復元と最新性は未確認です。</p>
+              <p id="editorRescueStatus" role="status" aria-live="polite" data-state="unknown">このタブでの救済ファイル照合は未確認です。</p>
+            </div>
           </section>
           <section id="localSavePopover" class="status-popover" role="dialog" aria-labelledby="localSaveTitle" hidden>
             <div class="text-stats-head"><strong id="localSaveTitle">ローカル保存</strong><button data-close-status-popover type="button" aria-label="ローカル保存の詳細を閉じる">×</button></div>
@@ -1092,7 +1100,7 @@
   <script src="layout-resize-utils.js?v=0.5.0-2"></script>
   <script src="feature-palette.js?v=0.5.0-2"></script>
   <script src="startup-resilience.js?v=20261129-3"></script>
-  <script src="app.js?v=0.5.0-240"></script>
+  <script src="app.js?v=0.5.0-241"></script>
   <script src="codex-chat.js?v=0.5.0-6"></script>
   <dialog id="dummyPreviewDialog" class="dummy-preview-dialog" aria-labelledby="dummyPreviewHeading" aria-describedby="dummyPreviewHelp">
     <h2 id="dummyPreviewHeading">文章の受信確認 <small id="dummyPreviewBadge">未保存プレビュー</small></h2>
