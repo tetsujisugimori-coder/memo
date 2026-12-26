@@ -39,10 +39,9 @@ const server = http.createServer((request, response) => {
     const page = await context.newPage();
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => typeof currentNote === "function" && typeof db !== "undefined" && db);
-    await page.evaluate(() => {
-      const item = { id: "synthetic-rescue", title: "Synthetic", body: "synthetic body", revision: 1, tags: [], collectionId: "unclassified" };
-      notes.push(item); currentId = item.id; titleInput.value = item.title; editor.value = item.body;
-      currentAttachments = [];
+    await page.evaluate(async () => {
+      const item = await createNote("Synthetic", "synthetic body", { id: "synthetic-rescue", revision: 1 });
+      openNote(item.id);
     });
     const state = async expected => page.waitForFunction(expected => document.querySelector("#editorRescueStatus").dataset.state === expected, expected);
     const select = async data => page.locator("#editorRescueVerifyInput").setInputFiles({ name: "synthetic.txt", mimeType: "text/plain", buffer: data });
@@ -92,8 +91,11 @@ const server = http.createServer((request, response) => {
     await page.evaluate(() => window.__releaseDigest());
     await page.waitForTimeout(100);
     await state("requested");
+    const attachment = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+    await page.locator("#attachmentInput").setInputFiles({ name: "synthetic.png", mimeType: "image/png", buffer: attachment });
+    await page.waitForFunction(() => currentAttachments.length === 1 && !pendingAttachmentAdditions.has(currentId));
     await page.evaluate(() => {
-      currentAttachments = [{ id: "asset", memoId: currentId, fileName: "synthetic.txt", blob: new Blob(["asset"]) }];
+      window.__capturedRevision = currentNote().revision;
       editorRescueSha256 = blob => { editorRescueSha256 = window.__originalDigest; return new Promise(resolve => { window.__releaseDigest = async () => resolve(await window.__originalDigest(blob)); }); };
     });
     const downloadPromise = page.waitForEvent("download");
@@ -105,9 +107,9 @@ const server = http.createServer((request, response) => {
     const zipBytes = fs.readFileSync(await zip.path());
     const zipFiles = storedZipFiles(zipBytes);
     assert.equal(zipFiles.get("body.txt").toString(), "synthetic body");
-    assert.equal(zipFiles.get("assets/1").toString(), "asset");
+    assert.deepEqual(zipFiles.get("assets/1"), attachment);
     const manifest = JSON.parse(zipFiles.get("rescue.json").toString());
-    assert.equal(manifest.note.editorRevision, 1);
+    assert.equal(manifest.note.editorRevision, await page.evaluate(() => window.__capturedRevision));
     assert.deepEqual(manifest.note.tags, []);
     await select(zipBytes); await state("verified");
     await page.reload();
