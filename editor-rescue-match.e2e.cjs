@@ -3,6 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { chromium } = require("playwright");
 
@@ -32,10 +33,10 @@ const server = http.createServer((request, response) => {
 });
 (async () => {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  let browser;
+  let context;
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "memo491-synthetic-edge-"));
   try {
-    browser = await chromium.launch({ channel: "msedge", headless: true });
-    const context = await browser.newContext({ acceptDownloads: true });
+    context = await chromium.launchPersistentContext(profile, { channel: "msedge", headless: true, acceptDownloads: true });
     const page = await context.newPage();
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => typeof currentNote === "function" && typeof db !== "undefined" && db);
@@ -115,10 +116,17 @@ const server = http.createServer((request, response) => {
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#editorRescueStatus")?.dataset.state === "unknown");
     assert.equal(await page.locator("#editorRescueVerifyBtn").isDisabled(), true);
-    console.log("PASS: synthetic text/ZIP, size and content mismatch, read error, cancellation, stale async result and reload");
     await context.close();
+    context = await chromium.launchPersistentContext(profile, { channel: "msedge", headless: true, acceptDownloads: true });
+    const restarted = await context.newPage();
+    await restarted.goto(`http://127.0.0.1:${server.address().port}/`);
+    await restarted.waitForFunction(() => typeof db !== "undefined" && db && typeof getStoredNotes === "function");
+    assert.equal(await restarted.evaluate(async () => (await getStoredNotes()).some(note => note.id === "synthetic-rescue")), true);
+    assert.equal(await restarted.locator("#editorRescueVerifyBtn").isDisabled(), true);
+    assert.equal(await restarted.locator("#editorRescueStatus").getAttribute("data-state"), "unknown");
+    console.log("PASS: synthetic text/ZIP, size and content mismatch, read error, cancellation, stale async result and reload");
   } finally {
-    if (browser) await browser.close();
+    if (context) await context.close();
     server.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
