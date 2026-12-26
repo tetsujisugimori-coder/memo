@@ -16582,6 +16582,100 @@ function renderSaveStatusPopovers(browser, local) {
   if (combinedSavePopoverBody) combinedSavePopoverBody.innerHTML = `${statusPopoverMarkup("ローカル保存", local, `ローカル: ${local.label}`)}<hr>${statusPopoverMarkup("ブラウザ保存", browser, `ブラウザ: ${browser.label}`)}`;
 }
 
+let editorRescueReceipt = null;
+let editorRescueBusy = false;
+let editorRescueFileCheck = 0;
+
+function setEditorRescueStatus(state, message) {
+  const status = $("editorRescueStatus");
+  status.dataset.state = state;
+  status.textContent = message;
+}
+
+async function editorRescueSha256(blob) {
+  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function downloadEditorRescue(textOnly) {
+  const note = currentNote();
+  if (!note || editorRescueBusy) return;
+  const zipButton = $("editorRescueZipBtn"), textButton = $("editorRescueTextBtn"), verifyButton = $("editorRescueVerifyBtn");
+  const capturedAt = Date.now();
+  const title = titleInput.value;
+  const text = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+  const assets = currentAttachments.filter(row => row.memoId === note.id).map(row => ({ id: row.id, fileName: row.fileName, blob: row.blob }));
+  const stem = `memo-nexus-editor-rescue-${crypto.randomUUID()}`;
+  editorRescueBusy = true;
+  editorRescueReceipt = null;
+  editorRescueFileCheck += 1;
+  zipButton.disabled = textButton.disabled = verifyButton.disabled = true;
+  setEditorRescueStatus("processing", "救済ファイルを作成しています。");
+  try {
+    let blob = text;
+    let coverage = "本文のみ";
+    if (!textOnly) {
+      const present = assets.filter(row => row.blob instanceof Blob);
+      if (present.length >= 60000 || present.reduce((sum, row) => sum + row.blob.size, text.size) > 256 * 1024 * 1024) throw new Error("Rescue ZIP size limit");
+      const files = [{ name: "body.txt", content: text, updatedAt: capturedAt }];
+      const attachments = [];
+      for (const [index, row] of present.entries()) {
+        const path = `assets/${index + 1}`;
+        files.push({ name: path, content: row.blob, updatedAt: capturedAt });
+        attachments.push({ id: row.id, fileName: row.fileName, source: "displayed", path, type: row.blob.type, bytes: row.blob.size, sha256: await editorRescueSha256(row.blob) });
+      }
+      const manifest = { format: "memo-nexus-editor-rescue", version: 1, capturedAt: new Date(capturedAt).toISOString(), title,
+        note: { id: note.id, editorRevision: note.revision, revisionBasis: "editor-in-memory", durableRevision: null, collectionId: note.collectionId ?? null, tags: [...(note.tags ?? [])] },
+        body: { path: "body.txt", bytes: text.size, sha256: await editorRescueSha256(text) },
+        attachmentCoverage: "displayed-only", missingDisplayed: assets.length - present.length, attachments };
+      files.push({ name: "rescue.json", content: JSON.stringify(manifest, null, 2), updatedAt: capturedAt });
+      blob = await makeZip(files);
+      coverage = `本文と取得できた表示中の添付（取得できなかった表示中の添付 ${manifest.missingDisplayed} 件）。処理中・追加失敗の添付は含まれません`;
+    }
+    const name = stem + (textOnly ? ".txt" : ".zip");
+    const receipt = { size: blob.size, sha256: await editorRescueSha256(blob), name, coverage };
+    downloadBlob(blob, name);
+    editorRescueReceipt = receipt;
+    setEditorRescueStatus("requested", `ダウンロードを要求しました。保存完了は未確認です。範囲: ${coverage}。保存先のファイルを選んで照合できます。`);
+  } catch (error) {
+    console.error("Editor rescue export failed", error);
+    setEditorRescueStatus("error", "救済ファイルを出力できませんでした。このタブを開いたまま本文を確保してください。");
+  } finally {
+    editorRescueBusy = false;
+    zipButton.disabled = textButton.disabled = false;
+    verifyButton.disabled = !editorRescueReceipt;
+  }
+}
+
+async function verifyEditorRescueFile(event) {
+  const input = event.currentTarget;
+  const file = input.files[0];
+  input.value = "";
+  const receipt = editorRescueReceipt;
+  if (!file || !receipt || editorRescueBusy) return;
+  const check = ++editorRescueFileCheck;
+  setEditorRescueStatus("processing", "選択した救済ファイルを読み取っています。");
+  try {
+    const matches = file.size === receipt.size && await editorRescueSha256(file) === receipt.sha256;
+    if (check !== editorRescueFileCheck || receipt !== editorRescueReceipt) return;
+    setEditorRescueStatus(matches ? "verified" : "mismatch", matches
+      ? `直前に出力を要求したファイルとサイズ・SHA-256が一致しました。範囲: ${receipt.coverage}。復元未確認・最新性不明。`
+      : "直前に出力を要求したファイルと一致しません。");
+  } catch {
+    if (check === editorRescueFileCheck && receipt === editorRescueReceipt) setEditorRescueStatus("unknown", "選択したファイルを読み取れませんでした。照合は未確認です。");
+  }
+}
+
+$("editorRescueZipBtn")?.addEventListener("click", () => void downloadEditorRescue(false));
+$("editorRescueTextBtn")?.addEventListener("click", () => void downloadEditorRescue(true));
+$("editorRescueVerifyBtn")?.addEventListener("click", () => {
+  editorRescueFileCheck += 1;
+  setEditorRescueStatus("unknown", "ファイルの選択待ちです。照合は未確認です。");
+  $("editorRescueVerifyInput").click();
+});
+$("editorRescueVerifyInput")?.addEventListener("change", event => void verifyEditorRescueFile(event));
+$("editorRescueVerifyInput")?.addEventListener("cancel", () => setEditorRescueStatus("unknown", "ファイルの選択を取り消しました。照合は未確認です。"));
+
 function setSaveStatusPopoverOpen(target, open) {
   const entries = [
     ["browser", browserSaveStatusBtn, browserSavePopover], ["local", localSaveStatusBtn, localSavePopover], ["combined", combinedSaveStatusBtn, combinedSavePopover]
