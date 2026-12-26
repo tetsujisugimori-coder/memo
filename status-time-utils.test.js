@@ -177,9 +177,10 @@ test("メモ本体・一覧・コレクションは同じ表示用作成日時�
   assert.match(app, /formatExplorerDate\(resolveDisplayedCreatedAt\(note\)\)/);
 });
 
-test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った時だけ更新する", () => {
+test("ブラウザ保存成功時刻は有効な保存成功で更新し、接続終了後の通知は反映しない", () => {
   const setSaveStatus = extractFunction(app, "setSaveStatus");
   const createController = new Function("validLocalDate", `
+    let dbConnectionClosedForUpgrade = false;
     let saveStatusState = "saved";
     let saveStatusTime = "2026-08-14T10:00:00.000Z";
     let saveStatusNotice = "";
@@ -189,6 +190,14 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
       step(state, savedAt) {
         setSaveStatus(state, savedAt);
         return { state: saveStatusState, savedAt: saveStatusTime };
+      },
+      closeConnection() {
+        dbConnectionClosedForUpgrade = true;
+        saveStatusState = "error";
+        saveStatusNotice = "保存接続を閉じました";
+      },
+      notice() {
+        return saveStatusNotice;
       }
     };
   `)(globalThis.MemoNexusStatusTimeUtils.validLocalDate);
@@ -202,6 +211,13 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
     state: "saved",
     savedAt: "2026-08-14T12:34:00.000Z"
   });
+
+  createController.closeConnection();
+  assert.deepEqual(createController.step("saved", "2026-08-14T12:35:00.000Z"), {
+    state: "error",
+    savedAt: "2026-08-14T12:34:00.000Z"
+  });
+  assert.equal(createController.notice(), "保存接続を閉じました");
 
   const toggleFlag = extractFunction(app, "toggleCurrentNoteFlag");
   const saveCurrentNote = extractFunction(app, "saveCurrentNote");

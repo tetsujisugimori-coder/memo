@@ -16527,6 +16527,8 @@ function renderTimestamp(element, value, formatter, prefix = "") {
 }
 
 function setSaveStatus(state, savedAt) {
+  // 接続を閉じる前に始まった保存の通知で、再読み込みの案内を消さない。
+  if (dbConnectionClosedForUpgrade) return;
   saveStatusState = state;
   saveStatusNotice = "";
   if (state === "saved" && validLocalDate(savedAt)) saveStatusTime = savedAt;
