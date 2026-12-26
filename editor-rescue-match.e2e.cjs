@@ -7,6 +7,18 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 
 const root = __dirname;
+function storedZipFiles(buffer) {
+  const files = new Map();
+  let offset = 0;
+  while (buffer.readUInt32LE(offset) === 0x04034b50) {
+    assert.equal(buffer.readUInt16LE(offset + 8), 0);
+    const size = buffer.readUInt32LE(offset + 18), nameSize = buffer.readUInt16LE(offset + 26), extraSize = buffer.readUInt16LE(offset + 28);
+    const start = offset + 30 + nameSize + extraSize;
+    files.set(buffer.subarray(offset + 30, offset + 30 + nameSize).toString(), buffer.subarray(start, start + size));
+    offset = start + size;
+  }
+  return files;
+}
 const server = http.createServer((request, response) => {
   const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
   const filename = path.resolve(root, "." + (pathname === "/" ? "/index.html" : pathname));
@@ -80,10 +92,23 @@ const server = http.createServer((request, response) => {
     await page.evaluate(() => window.__releaseDigest());
     await page.waitForTimeout(100);
     await state("requested");
-    await page.evaluate(() => { currentAttachments = [{ id: "asset", memoId: currentId, fileName: "synthetic.txt", blob: new Blob(["asset"]) }]; });
-    const [zip] = await Promise.all([page.waitForEvent("download"), page.locator("#editorRescueZipBtn").click()]);
+    await page.evaluate(() => {
+      currentAttachments = [{ id: "asset", memoId: currentId, fileName: "synthetic.txt", blob: new Blob(["asset"]) }];
+      editorRescueSha256 = blob => { editorRescueSha256 = window.__originalDigest; return new Promise(resolve => { window.__releaseDigest = async () => resolve(await window.__originalDigest(blob)); }); };
+    });
+    const downloadPromise = page.waitForEvent("download");
+    await page.locator("#editorRescueZipBtn").click();
+    await state("processing");
+    await page.evaluate(() => { currentNote().revision = 99; currentNote().tags.push("later"); window.__releaseDigest(); });
+    const zip = await downloadPromise;
     await state("requested");
     const zipBytes = fs.readFileSync(await zip.path());
+    const zipFiles = storedZipFiles(zipBytes);
+    assert.equal(zipFiles.get("body.txt").toString(), "synthetic body");
+    assert.equal(zipFiles.get("assets/1").toString(), "asset");
+    const manifest = JSON.parse(zipFiles.get("rescue.json").toString());
+    assert.equal(manifest.note.editorRevision, 1);
+    assert.deepEqual(manifest.note.tags, []);
     await select(zipBytes); await state("verified");
     await page.reload();
     await page.waitForFunction(() => document.querySelector("#editorRescueStatus")?.dataset.state === "unknown");
