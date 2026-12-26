@@ -40,6 +40,10 @@ const server = http.createServer((request, response) => {
       return fs.readFileSync(await download.path());
     };
     await page.locator("#browserSaveStatusBtn").click();
+    await page.evaluate(() => { window.__originalUUID = crypto.randomUUID; crypto.randomUUID = undefined; });
+    await page.locator("#editorRescueTextBtn").click();
+    await state("error");
+    await page.evaluate(() => { crypto.randomUUID = window.__originalUUID; });
     const text = await requestText();
     assert.equal(text.toString(), "synthetic body");
     assert.match(await page.locator("#editorRescueStatus").innerText(), /保存完了は未確認/);

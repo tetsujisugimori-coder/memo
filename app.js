@@ -16601,17 +16601,18 @@ async function downloadEditorRescue(textOnly) {
   const note = currentNote();
   if (!note || editorRescueBusy) return;
   const zipButton = $("editorRescueZipBtn"), textButton = $("editorRescueTextBtn"), verifyButton = $("editorRescueVerifyBtn");
-  const capturedAt = Date.now();
-  const title = titleInput.value;
-  const text = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
-  const assets = currentAttachments.filter(row => row.memoId === note.id).map(row => ({ id: row.id, fileName: row.fileName, blob: row.blob }));
-  const stem = `memo-nexus-editor-rescue-${crypto.randomUUID()}`;
   editorRescueBusy = true;
   editorRescueReceipt = null;
   editorRescueFileCheck += 1;
   zipButton.disabled = textButton.disabled = verifyButton.disabled = true;
   setEditorRescueStatus("processing", "救済ファイルを作成しています。");
   try {
+    const capturedAt = Date.now();
+    const title = titleInput.value;
+    const source = { id: note.id, editorRevision: note.revision, revisionBasis: "editor-in-memory", durableRevision: null, collectionId: note.collectionId ?? null, tags: [...(note.tags ?? [])] };
+    const text = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
+    const assets = currentAttachments.filter(row => row.memoId === note.id).map(row => ({ id: row.id, fileName: row.fileName, blob: row.blob }));
+    const stem = `memo-nexus-editor-rescue-${crypto.randomUUID()}`;
     let blob = text;
     let coverage = "本文のみ";
     if (!textOnly) {
@@ -16625,12 +16626,12 @@ async function downloadEditorRescue(textOnly) {
         attachments.push({ id: row.id, fileName: row.fileName, source: "displayed", path, type: row.blob.type, bytes: row.blob.size, sha256: await editorRescueSha256(row.blob) });
       }
       const manifest = { format: "memo-nexus-editor-rescue", version: 1, capturedAt: new Date(capturedAt).toISOString(), title,
-        note: { id: note.id, editorRevision: note.revision, revisionBasis: "editor-in-memory", durableRevision: null, collectionId: note.collectionId ?? null, tags: [...(note.tags ?? [])] },
+        note: source,
         body: { path: "body.txt", bytes: text.size, sha256: await editorRescueSha256(text) },
         attachmentCoverage: "displayed-only", missingDisplayed: assets.length - present.length, attachments };
       files.push({ name: "rescue.json", content: JSON.stringify(manifest, null, 2), updatedAt: capturedAt });
       blob = await makeZip(files);
-      coverage = `本文と取得できた表示中の添付（取得できなかった表示中の添付 ${manifest.missingDisplayed} 件）。処理中・追加失敗の添付は含まれません`;
+      coverage = `本文と取得できた表示中の添付（取得できなかった表示中の添付 ${manifest.missingDisplayed} 件）。処理中・追加失敗の添付は含まれない場合があります`;
     }
     const name = stem + (textOnly ? ".txt" : ".zip");
     const receipt = { size: blob.size, sha256: await editorRescueSha256(blob), name, coverage };
