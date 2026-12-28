@@ -48,8 +48,17 @@ async function bounds(page) {
   assert.ok(r && r.x >= 0 && r.y >= 0 && r.x + r.width <= v.width + 1 && r.y + r.height <= v.height + 1, JSON.stringify({r,v}));
 }
 async function setText(page, value, start = 0, end = start) {
-  await page.locator("#editor").fill(value);
-  await page.evaluate(async ({start,end}) => { await saveCurrentNote(); editor.setSelectionRange(start,end); }, {start,end});
+  // WebKit can complete fill() without inserting the fixture text.
+  // Seed it in one browser task and keep the real input and save handlers.
+  await page.locator("#editor").evaluate(async (textarea, { value, start, end }) => {
+    textarea.focus({ preventScroll: true });
+    textarea.value = value;
+    textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+    if (textarea.value !== value) throw new Error("The editor did not accept the test fixture");
+    await saveCurrentNote();
+    if (textarea.value !== value) throw new Error("Saving changed the editor test fixture");
+    textarea.setSelectionRange(start, end);
+  }, { value, start, end });
 }
 (async () => {
   const server = await serve();
