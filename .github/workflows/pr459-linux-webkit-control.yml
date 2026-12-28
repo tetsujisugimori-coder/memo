@@ -49,52 +49,37 @@ jobs:
           npm ci
           npx playwright install --with-deps webkit
           node -e 'const {webkit}=require("playwright"); (async()=>{const b=await webkit.launch(); try {const version=b.version(); const pw=require("playwright/package.json").version; console.log(JSON.stringify({playwright:pw,webkit:version,executable:webkit.executablePath()}));if(pw!=="1.62.1"||version!=="26.5"||!webkit.executablePath().includes("webkit-2336")) process.exitCode=1; } finally {await b.close();} })().catch(e=>{console.error(e);process.exitCode=1})' | tee -a pr459-linux-evidence/environment.txt
-      - name: Replay the original palette CI preparation and E2E on both trees
+      - name: Observe the reproduced CSV mismatch with no extra action round trips
         shell: bash
         env:
           MEMO_NEXUS_E2E_BROWSER: webkit
         run: |
           export NODE_PATH="$GITHUB_WORKSPACE/node_modules"
-          runner="$GITHUB_WORKSPACE/scripts/pr459-linux-webkit-control.cjs"
+          export PR459_PROBE="$GITHUB_WORKSPACE/scripts/pr459-linux-webkit-control.cjs"
           report="$GITHUB_WORKSPACE/pr459-linux-evidence"
           result=0
-          csv_mismatch=0
-          for variant in main candidate; do
-            export MEMO_PALETTE_OUTPUT="$report/$variant-full"
+          for item in main:1 candidate:1 candidate:2 main:2; do
+            IFS=: read -r variant trial <<< "$item"
+            label="$variant-observed-$trial"
+            export MEMO_PALETTE_OUTPUT="$report/$label"
             mkdir -p "$MEMO_PALETTE_OUTPUT"
-            log="$report/$variant-full.log"
-            if timeout --signal=TERM --kill-after=5s 210s bash -euo pipefail -c '
+            log="$report/$label.log"
+            if timeout --signal=TERM --kill-after=5s 175s bash -euo pipefail -c '
               cd "$1"
               node feature-palette-measure.cjs "$RUNNER_TEMP/pr459-before" before
               node feature-palette-measure.cjs "$RUNNER_TEMP/pr459-palette-main" integrated-main
               node feature-palette-measure.cjs . after
               node feature-palette-baseline-storage.cjs "$RUNNER_TEMP/pr459-before"
-              node feature-palette.e2e.js
-              node mobile-writing-mode.e2e.js
+              node "$PR459_PROBE" "$1" low-overhead
             ' bash "$RUNNER_TEMP/pr459-$variant" > "$log" 2>&1; then
               code=0
             else
               code=$?
               result=1
-              if grep -q "expected: 'alpha beta gamma'" "$log" && grep -q 'memo-nexus:geometry-block' "$log"; then
-                csv_mismatch=1
-              fi
             fi
-            printf '%s-full\t%s\n' "$variant" "$code" | tee -a "$report/status.tsv"
+            printf '%s\t%s\n' "$label" "$code" | tee -a "$report/status.tsv"
             tail -n 14 "$log"
           done
-          if [ "$csv_mismatch" -eq 1 ]; then
-            for variant in candidate main; do
-              export MEMO_PALETTE_OUTPUT="$report/$variant-trace"
-              mkdir -p "$MEMO_PALETTE_OUTPUT"
-              if timeout --signal=TERM --kill-after=5s 105s node "$runner" "$RUNNER_TEMP/pr459-$variant" trace > "$report/$variant-trace.log" 2>&1; then
-                code=0
-              else
-                code=$?
-              fi
-              printf '%s-trace\t%s\n' "$variant" "$code" | tee -a "$report/status.tsv"
-            done
-          fi
           exit "$result"
       - uses: actions/upload-artifact@v6
         if: always()
