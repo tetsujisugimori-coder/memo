@@ -127,6 +127,7 @@ async function guideCase(browser, origin, browserName, width, theme, reducedMoti
     assert.ok(focus.top >= 0);
     await page.screenshot({ path: path.join(output, `${browserName}-${width}-${theme}-${reducedMotion}-focus.png`) });
     await page.keyboard.press("Enter");
+    await page.waitForURL(url => url.hash === "#main");
     assert.equal(new URL(page.url()).hash, "#main");
     await page.keyboard.press("Tab");
     assert.equal(await page.locator(":focus").getAttribute("href"), "#storage");
@@ -134,11 +135,13 @@ async function guideCase(browser, origin, browserName, width, theme, reducedMoti
       const link = page.locator(`nav a[href='#${id}']`);
       await link.focus();
       await page.keyboard.press("Enter");
+      await page.waitForURL(url => url.hash === "#" + id);
       assert.equal(new URL(page.url()).hash, `#${id}`);
       const y = await page.locator(`#${id}`).evaluate((el) => el.getBoundingClientRect().top);
       assert.ok(y >= -1 && y < 900, `anchor ${id} visible`);
     }
     await page.locator("footer a").click();
+    await page.waitForURL(url => url.hash === "#main");
     assert.equal(new URL(page.url()).hash, "#main");
     await page.screenshot({ path: path.join(output, `${browserName}-${width}-${theme}-${reducedMotion}.png`), fullPage: true });
     assert.deepEqual(await page.evaluate(() => window.__guideCalls), []);

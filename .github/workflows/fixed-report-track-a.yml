@@ -6,6 +6,9 @@ permissions:
   contents: read
 jobs:
   fixed-report:
+    # Track A is the historical PR #442 experiment. Current PRs run the
+    # fixed-report samples in the regular CI workflow.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.head_ref == 'verify/fixed-report-track-a-20261111' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:

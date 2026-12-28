@@ -12,6 +12,9 @@
     saving: "保存中",
     saved: "保存済み",
     pending: "要保存",
+    "permission-checking": "権限確認中",
+    "permission-timeout": "権限確認タイムアウト",
+    "save-unknown": "保存結果不明",
     "permission-required": "再接続が必要",
     conflict: "確認が必要",
     error: "保存失敗",
@@ -36,7 +39,7 @@
 
   function transitionLocalSaveState(current, status, patch = {}, now = Date.now()) {
     const next = createLocalSaveState({ ...current, ...patch, status });
-    if (["saving", "error", "conflict", "permission-required"].includes(status)) next.lastAttemptAt = patch.lastAttemptAt || now;
+    if (["saving", "error", "conflict", "permission-required", "permission-checking", "permission-timeout", "save-unknown"].includes(status)) next.lastAttemptAt = patch.lastAttemptAt || now;
     if (status === "saved") {
       next.lastSuccessAt = patch.lastSuccessAt || now;
       next.pendingChanges = false;
@@ -45,11 +48,13 @@
       next.requiresUserAction = false;
     }
     if (status === "pending") next.pendingChanges = true;
-    if (["permission-required", "conflict", "error"].includes(status)) next.requiresUserAction = true;
+    if (["permission-required", "permission-timeout", "save-unknown", "conflict", "error"].includes(status)) next.requiresUserAction = true;
     return next;
   }
 
   function resolveLocalScanState(current, candidates = []) {
+    // The Markdown scan cannot clear a conflict in the planned output paths.
+    if (current?.status === "conflict" && current.errorCode === "local-output-conflict") return null;
     const types = new Set(candidates.map((candidate) => candidate?.classification?.type));
     const hasConflict = types.has("conflict");
     const hasRestore = types.has("restore");
@@ -98,11 +103,14 @@
 
   function shouldResumeLocalSaveAfterScan({ enabled, hasDirectory, state, candidates = [] } = {}) {
     const hasBlockingCandidate = candidates.some((candidate) => ["restore", "conflict"].includes(candidate?.classification?.type));
-    const protectedStatus = ["unconfigured", "saving", "permission-required", "conflict", "error", "unsupported"].includes(state?.status);
+    const protectedStatus = ["unconfigured", "saving", "permission-checking", "permission-timeout", "save-unknown", "permission-required", "conflict", "error", "unsupported"].includes(state?.status);
     return Boolean(enabled && hasDirectory && !hasBlockingCandidate && state?.pendingChanges && !protectedStatus);
   }
 
   function classifyLocalSaveFailure(error) {
+    if (error?.code === "local-output-conflict") {
+      return { status: "conflict", errorCode: error.code, errorMessage: error.message };
+    }
     if (error?.code === "conflict") {
       return {
         status: "conflict",

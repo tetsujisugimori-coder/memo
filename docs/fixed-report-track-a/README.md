@@ -2,6 +2,8 @@
 
 基準PR442 HEAD e41d72d00ea5e799acc70aaef4d78defa402e796、main69e5d648dddff4749a4f7b3faf2d214edfcff529を2026-11-11 JST再取得し一致。専用branch `verify/fixed-report-track-a-20261111`。元ブランチは変更しない。Track B/#436とは独立。
 
+この実験は専用ブランチのPRイベントと手動実行で動く。どちらでもcheckoutしたソースを基準HEADの8ファイルと照合し、差があれば試験開始前に停止してログを残す。通常のPRでは、通常CIの `Fixed report samples (chromium)` と `Fixed report samples (webkit)` がPRの版を検証する。
+
 ## 原因分類と最小変更
 
 原run42831126774のWebKit job129881263401/129893122549は、runner割当後Ubuntu26.04.1のOS依存取得中にcancelled。初回npm ciは2秒、Playwright依存段階は14:09:07Z〜14:19:13Z、試験未到達。再試行もaptのパッケージ取得途中。メモリ/容量不足・製品失敗の証拠はない。通信・ミラー・runner環境による遅延の下位原因はUNKNOWN。

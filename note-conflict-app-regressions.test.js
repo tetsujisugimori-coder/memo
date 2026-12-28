@@ -10,6 +10,16 @@ function between(start, end) {
 }
 const oldBase = { id: "memo", title: "base", body: "same body", revision: 7, collectionId: "collection", tags: [], isFlagged: false, deletedAt: null, updatedAt: 1000 };
 const remote = { ...oldBase, title: "REMOTE TITLE", revision: 8, updatedAt: 2000 };
+test("first save attempt accepts a legacy note without a revision and reuses only matching attempts", () => {
+  let nextId = 0;
+  const context = vm.createContext({ noteConflictAttempts: new Map(), crypto: { randomUUID: () => `attempt-${++nextId}` } });
+  vm.runInContext(`${between("function noteConflictAttemptId", "// UI mutation boundary")}\nglobalThis.attemptId = noteConflictAttemptId;`, context);
+  const note = { id: "synthetic-note", title: "draft", body: "synthetic" };
+  assert.equal(context.attemptId(note), "attempt-1");
+  assert.equal(context.attemptId({ ...note }), "attempt-1");
+  assert.equal(context.attemptId({ ...note, body: "changed" }), "attempt-2");
+  assert.equal(context.attemptId({ ...note, revision: 1 }), "attempt-3");
+});
 async function restore(mirror, held = []) {
   const calls = [], states = new Map();
   const context = vm.createContext({ db: {}, notes: [structuredClone(remote)], Date: class extends Date { static now() { return 4000; } },
@@ -72,7 +82,7 @@ test("readonly DB/backup read cannot advance the displayed editor's CAS baseline
 test("explicitly adopting a stored snapshot advances the baseline; ordinary register does not", () => {
   const rawNote = { ...remote, body: "REMOTE BODY" }, snapshots = new WeakMap([[rawNote, { ...rawNote }]]);
   const bases = new Map([["memo", { ...oldBase }]]);
-  const context = vm.createContext({ noteStoredSnapshots: snapshots, noteSaveBases: bases, noteConflictStates: new Map(),
+  const context = vm.createContext({ noteStoredSnapshots: snapshots, noteSaveBases: bases, noteConflictStates: new Map(), confirmedSaveRevisions: new Map(),
     cloneNoteSnapshot: structuredClone, normalizeNoteRevision: (value) => value || 0,
     noteSaveFoundation: { getState: () => ({ dirty: false, activeRevision: null, pendingRevision: null }), registerNote: () => ({ dirty: false }) } });
   vm.runInContext(`${between("function registerNoteSaveState", "function rememberNoteDraft")}\nglobalThis.register = registerNoteSaveState;`, context);

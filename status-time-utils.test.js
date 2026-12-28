@@ -58,8 +58,8 @@ test("タイトル日時と保存成功時刻を同じローカル日時部品�
 test("日時共通処理を利用側より先に読み込み、変更した配信識別子を更新する", () => {
   assert.match(html, /status-time-utils\.js\?v=0\.5\.0-2/);
   assert.match(html, /memo-popout-utils\.js\?v=0\.5\.0-4/);
-  assert.match(html, /local-save-state\.js\?v=0\.5\.0-5/);
-  assert.match(html, /local-markdown\.js\?v=0\.5\.0-4/);
+  assert.match(html, /local-save-state\.js\?v=0\.5\.0-9/);
+  assert.match(html, /local-markdown\.js\?v=0\.5\.0-5/);
   assert.match(html, /app\.js\?v=0\.5\.0-\d+/);
   assert.ok(html.indexOf("status-time-utils.js") < html.indexOf("memo-popout-utils.js"));
   assert.ok(html.indexOf("status-time-utils.js") < html.indexOf("local-save-state.js"));
@@ -177,9 +177,10 @@ test("メモ本体・一覧・コレクションは同じ表示用作成日時�
   assert.match(app, /formatExplorerDate\(resolveDisplayedCreatedAt\(note\)\)/);
 });
 
-test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った時だけ更新する", () => {
+test("ブラウザ保存成功時刻は有効な保存成功で更新し、接続終了後の通知は反映しない", () => {
   const setSaveStatus = extractFunction(app, "setSaveStatus");
   const createController = new Function("validLocalDate", `
+    let dbConnectionClosedForUpgrade = false;
     let saveStatusState = "saved";
     let saveStatusTime = "2026-08-14T10:00:00.000Z";
     let saveStatusNotice = "";
@@ -189,6 +190,14 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
       step(state, savedAt) {
         setSaveStatus(state, savedAt);
         return { state: saveStatusState, savedAt: saveStatusTime };
+      },
+      closeConnection() {
+        dbConnectionClosedForUpgrade = true;
+        saveStatusState = "error";
+        saveStatusNotice = "保存接続を閉じました";
+      },
+      notice() {
+        return saveStatusNotice;
       }
     };
   `)(globalThis.MemoNexusStatusTimeUtils.validLocalDate);
@@ -203,11 +212,18 @@ test("ブラウザ保存成功時刻はsavedと有効な成功日時が揃った
     savedAt: "2026-08-14T12:34:00.000Z"
   });
 
+  createController.closeConnection();
+  assert.deepEqual(createController.step("saved", "2026-08-14T12:35:00.000Z"), {
+    state: "error",
+    savedAt: "2026-08-14T12:34:00.000Z"
+  });
+  assert.equal(createController.notice(), "保存接続を閉じました");
+
   const toggleFlag = extractFunction(app, "toggleCurrentNoteFlag");
   const saveCurrentNote = extractFunction(app, "saveCurrentNote");
   assert.match(toggleFlag, /const noteId = note\.id[\s\S]*markLocalMemoDirty\(note\)[\s\S]*await enqueueNoteSave\(noteId\)/);
   assert.match(saveCurrentNote, /applyCurrentEditorDraft\(note\)[\s\S]*return flushScheduledNoteSave\(note\.id\)/);
-  assert.match(app, /function handleNoteSaveStateChange\([\s\S]*?state\.status === "error"\) setSaveStatus\("error"\)[\s\S]*?else if \(state\.dirty\) setSaveStatus\("editing"\)[\s\S]*?else setSaveStatus\("saved"/);
+  assert.match(app, /function handleNoteSaveStateChange\([\s\S]*?state\.status === "error"\) setSaveStatus\("error"\)[\s\S]*?else if \(state\.dirty\) setSaveStatus\("editing"\)[\s\S]*?confirmedSaveRevisions\.get\(noteId\) === state\.currentRevision\) setSaveStatus\("saved"[\s\S]*?else setSaveStatus\("unknown"/);
 });
 
 test("ローカル成功時刻は実保存成功以外の状態遷移で更新しない", () => {

@@ -36,8 +36,16 @@ async function verifyReportNumbering(page) {
       const descriptor=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value');
       Object.defineProperty(editor,'value',{configurable:true,get(){return descriptor.get.call(this);},set(value){window.reportE2eWrites.push({value,stack:new Error().stack,time:performance.now()});descriptor.set.call(this,value);}});
     });
-    await page.locator("#editor").fill(expectedBody);
-    assert.equal(await page.locator("#editor").inputValue(),expectedBody,"Numbering fixture must reach the editor before save/Preview");
+    // After a mobile-to-wide transition, wait for the actual editor to become
+    // interactive and explicitly confirm full selection before native insertion.
+    await page.waitForFunction(() => document.body.dataset.layoutMode === "wide" && !editor.closest("[inert]"));
+    const field = page.locator("#editor");
+    await field.focus();
+    await field.press("ControlOrMeta+A");
+    assert.equal(await field.evaluate(el => el.selectionStart === 0 && el.selectionEnd === el.value.length), true,
+      "Numbering fixture must replace the full previous editor value");
+    await page.keyboard.insertText(expectedBody);
+    assert.equal(await field.inputValue(),expectedBody,"Numbering fixture must reach the editor before save/Preview");
     await page.evaluate(() => flushSave());
     await page.waitForFunction(() => !noteSaveFoundation.isDirty(currentId) && saveTimer === null && window.MemoNexusTypingDerivedUiScheduler.pendingRequestType() === null);
     const before = await snapshot();

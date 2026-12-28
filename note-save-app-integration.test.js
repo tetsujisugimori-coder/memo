@@ -1,6 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { webcrypto } = require("node:crypto");
 const fs = require("node:fs");
 const test = require("node:test");
 const vm = require("node:vm");
@@ -44,9 +45,10 @@ const saveHandlersSource = sourceBetween("function handleNoteSaveStateChange", "
 const memoLinkRenameSyncSource = sourceBetween("function rememberProcessedMemoLinkRenameSync", "async function refreshMemoFromOtherWindow");
 const draftMirrorHelpersSource = sourceBetween("function scheduleDraftMirror", "// IndexedDBより新しいドラフト");
 const scheduleSaveSource = sourceBetween("function scheduleSave(", "function captureUndoSnapshot");
-const typingInputSource = sourceBetween("function handleTitleTypingInput", "function shouldForceUndoSnapshot");
+const typingInputSource = sourceBetween("function captureUndoSnapshot", "function shouldForceUndoSnapshot");
 const updateTagsSource = sourceBetween("async function updateCurrentNoteTags", "function setNoteTagStatus");
 const localSaveTargetSource = sourceBetween("async function localSaveTargetsMatch", "async function persistLocalSaveSettings");
+const localSavePreflightSource = sourceBetween("async function optionalLocalText", "function buildLocalSaveLiveNoteIndex");
 const localSaveMetadataSource = sourceBetween("function buildLocalSaveLiveNoteIndex", "async function performLocalWorkspaceSave");
 const performLocalWorkspaceSaveSource = sourceBetween("async function performLocalWorkspaceSave", "async function selectLocalSaveFolder");
 const updateNotesTransactionSource = sourceBetween("function prepareNoteSnapshotsInTransaction", "function collectionExists");
@@ -237,7 +239,8 @@ function createHarness({
   initialNotes: providedNotes = null,
   localFsDriver = null,
   noteCount = 2,
-  typingDerivedUiScheduler = null
+  typingDerivedUiScheduler = null,
+  compositionRecoveryFails = false
 } = {}) {
   const timers = new Map();
   const draftTimers = new Map();
@@ -276,19 +279,28 @@ function createHarness({
   const defaultLocalFsDriver = {
     name: "mock-local-folder",
     async queryPermission() { return "granted"; },
+    async resolveWorkspaceRoot() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async ensureWorkspaceLayout(root) { return { root }; },
     async readJson(_root, _path, fallback) { return structuredClone(fallback); },
     async readText() { throw Object.assign(new Error("not found"), { name: "NotFoundError" }); },
     async writeFile() {},
     async writeJson() {},
+    async claimWriteIntent() { return true; },
+    async completeWriteIntent() { return true; },
+    async putConfig() {},
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [], committed: [] }; },
+    async appendPendingExclusion(_db, _storeName, path) { return [path]; },
+    async removePendingExclusions() { return []; },
     async deleteConfig() {}
   };
   const context = vm.createContext({
-    console: { error() {}, log(...args) { consoleLogs.push(args); } },
+    console: { error() {}, warn() {}, log(...args) { consoleLogs.push(args); } },
     consoleLogs,
     memoLinkRenameNotifications,
     memoLinkRenameRepairWrites,
     createDraftMirrorScheduler,
+    startupResilience: require("./startup-resilience.js"),
     removeDuplicateFigureIds: (...args) => { figureNormalizationCalls += 1; return removeDuplicateFigureIds(...args); },
     figureNormalizationCallsForHarness: () => figureNormalizationCalls,
     createNoteSaveFoundation,
@@ -319,7 +331,8 @@ function createHarness({
     rewriteMemoLinksFromRenameNotification,
     structuredClone,
     initialNotes,
-    crypto: { randomUUID: () => `request-${Math.random()}` },
+    Blob,
+    crypto: { randomUUID: () => `request-${Math.random()}`, subtle: webcrypto.subtle },
     writer: persistingWriter,
     persistCodexThread,
     storedNotesForHarness: async () => [...storedNotesById.values()].map((note) => structuredClone(note)),
@@ -329,6 +342,10 @@ function createHarness({
     localFs: localFsDriver || defaultLocalFsDriver,
     MemoNexusTypingDerivedUiScheduler: typingDerivedUiScheduler,
     ensureTags,
+    queueMicrotask,
+    getMemoSyncDecision: require("./memo-popout-utils.js").getMemoSyncDecision,
+    noteConflictStore,
+    compositionRecoveryFails,
     setTimeout(callback) {
       timerSequence += 1;
       timers.set(timerSequence, callback);
@@ -356,6 +373,11 @@ function createHarness({
     let pendingMemoSync = null;
     let editorCompositionNoteId = null;
     let titleCompositionNoteId = null;
+    let compositionUndoSnapshot = null;
+    let completedComposition = null;
+    let undoStack = [], redoStack = [];
+    const UNDO_LIMIT = 50;
+    const noteCompositionWaiters = new Map();
     let lastUndoSnapshotAt = 0;
     let layoutMode = "wide";
     let isPopoutWindow = false;
@@ -368,6 +390,13 @@ function createHarness({
     const noteSaveBases = new Map();
     const noteStoredSnapshots = new WeakMap();
     const noteConflictStates = new Map();
+    const confirmedSaveRevisions = new Map();
+    const noteConflictOwnerId = "synthetic-ime-tab";
+    const putNote = async (candidate, options) => {
+      if (options.expectedBase !== undefined) throw new Error("unexpected writable conflict base");
+      const records = noteConflictStore.conflictRecords(candidate, undefined, storedNoteForHarness(candidate.id), options.conflictRequestId, noteConflictOwnerId);
+      throw noteConflictStore.conflictError(candidate, records, !compositionRecoveryFails);
+    };
     const noteConflictAttempts = new Map();
     const noteConflictResolutions = new Map();
     const refreshNoteConflictUi = () => {};
@@ -410,12 +439,19 @@ function createHarness({
     let lastDiscovery = "";
     let localSaveSettings = { enabled: true };
     let localDirectoryHandle = localFs;
+    const localSaveTargetBinding = null;
     let localSaveTargetGeneration = 0;
+    let localTargetOperationEpoch = 0;
+    let localSavePermissionApprovedGeneration = 0; // synthetic test harness starts with an approved handle.
+    let localSaveAttemptEpoch = 0;
+    let localSaveOutcomeUnknown = false;
+    let localSaveConfigVerified = true;
+    let startupRecoveryActive = false;
     let localSaveState = createLocalSaveState({ status: "pending", pendingChanges: true });
     let localSyncState = normalizeSyncState();
     let localWorkspaceChangeVersion = 0;
     const localConflictResolutions = new Map();
-    const localPendingExclusions = new Set();
+    let localPendingExclusions = new Set();
     const localSaveStatusHistory = [];
     const db = {};
     const LOCAL_CONFIG_STORE_NAME = "localConfig";
@@ -423,6 +459,8 @@ function createHarness({
     const window = { MemoNexusCodexChat: { onMemoChanged() { saveCodexNotificationCount += 1; } } };
     const document = { title: "" };
     const draftMirrorWrites = [];
+    let failNextMirrorWrite = false;
+    let latestMirrorPayload = null;
     let codexThreadSaveCoordinator;
     let codexBeforeWrite = null;
     const noteSaveFoundation = createNoteSaveFoundation({
@@ -583,20 +621,19 @@ function createHarness({
       }
     }
 
-    function saveCurrentDraftMirror(noteId = currentId) {
-      if (!noteId || noteId !== currentId) return false;
-      const note = currentNote();
-      if (!note || note.id !== noteId) return false;
-      normalizeEditorFigureIdsBeforeSave(noteId);
-      draftMirrorWrites.push({
-        id: note.id,
-        revision: note.revision,
-        title: titleInput.value || titleFromBody(editor.value) || "無題メモ",
-        body: editor.value,
-        currentIdAtWrite: currentId
-      });
-      return true;
-    }
+    const DRAFT_STORAGE_KEY = "synthetic-draft-mirror";
+    const UNCLASSIFIED_COLLECTION_ID = "unclassified";
+    const localStorage = {
+      setItem(key, value) {
+        if (key !== DRAFT_STORAGE_KEY) throw new Error("unexpected draft key");
+        if (failNextMirrorWrite) { failNextMirrorWrite = false; throw new Error("synthetic mirror write failure"); }
+        const draft = JSON.parse(value);
+        latestMirrorPayload = draft;
+        draftMirrorWrites.push({ id: draft.id, revision: noteForSave(draft.id).revision,
+          title: draft.title, body: draft.body, currentIdAtWrite: currentId });
+      }
+    };
+    ${sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror(")}
     const draftMirrorScheduler = createDraftMirrorScheduler({
       delay: 200,
       setTimer: setDraftTimeout,
@@ -611,10 +648,16 @@ function createHarness({
     ${saveCoreSource}
     ${saveHandlersSource}
     ${memoLinkRenameSyncSource}
+    ${sourceBetween("async function refreshMemoFromOtherWindow", "function renderNoteFlagButton")}
     ${scheduleSaveSource}
     ${typingInputSource}
+    const UNDO_INPUT_INTERVAL_MS = 800;
+    ${sourceBetween("function shouldForceUndoSnapshot", "function pushUndoSnapshot")}
+    ${sourceBetween("function pushUndoSnapshot", "function undoLastEdit")}
+    ${sourceBetween("function undoLastEdit", "function updateUndoButton")}
     ${updateTagsSource}
     ${localSaveTargetSource}
+    ${localSavePreflightSource}
     ${localSaveMetadataSource}
     ${performLocalWorkspaceSaveSource}
 
@@ -630,12 +673,14 @@ function createHarness({
       localSaveBoundaryChanged,
       performLocalWorkspaceSave,
       enqueueNoteSave,
-      applyMemoLinkRenameSync,
+      applyMemoLinkRenameSync, refreshMemoFromOtherWindow,
       setBeforeLocalSaveMetadataTransaction(callback) {
         performLocalWorkspaceSave.beforeMetadataTransaction = callback;
       },
       async switchLocalSaveTarget(handle) {
         await setLocalSaveTarget(handle);
+        // Synthetic test grants only the newly selected fixture handle.
+        localSavePermissionApprovedGeneration = localSaveTargetGeneration;
         setLocalSaveState(handle ? "pending" : "unconfigured", {
           directoryName: handle?.name || "",
           pendingChanges: Boolean(handle),
@@ -736,7 +781,25 @@ function createHarness({
       replaceStoredNote(note) { replaceStoredNoteForHarness(note); },
       setEditorComposition(noteId) { editorCompositionNoteId = noteId; },
       setTitleComposition(noteId) { titleCompositionNoteId = noteId; },
+      beginIME(field) { rememberCompositionUndoSnapshot(currentId, field); if (field === "title") titleCompositionNoteId = currentId; else editorCompositionNoteId = currentId; },
+      async endIME(field) { const id = currentId; if (field === "title") titleCompositionNoteId = null; else editorCompositionNoteId = null; finishNoteEditorComposition(id); await Promise.resolve(); await Promise.resolve(); },
+      undoHistory() { return structuredClone(undoStack); },
+      undoLastEdit, redoLastEdit,
+      compositionConflict() { return structuredClone(noteConflictStates.get(currentId)); },
+      forceMirror() { return forceFlushDraftMirror(currentId); },
+      failNextMirror() { failNextMirrorWrite = true; },
+      mirrorPayload() { return structuredClone(latestMirrorPayload); },
       flushPendingMemoLinkRenameSyncs,
+      beforeInput(inputType) { captureUndoSnapshot({ inputType }); },
+      genericEdit(field, value) {
+        const input = field === "title" ? titleInput : editor;
+        input.selectionStart = 0;
+        input.selectionEnd = input.value.length;
+        captureUndoSnapshot({ target: input, inputType: "insertText", data: value });
+        input.value = value;
+        if (field === "title") handleTitleTypingInput({ inputType: "insertText" });
+        else handleEditorTypingInput({ inputType: "insertText" });
+      },
       bodyInput(inputType) { handleEditorTypingInput({ inputType }); },
       titleInput(inputType) { handleTitleTypingInput({ inputType }); },
       select(start, end, direction) { editor.setSelectionRange(start, end, direction); },
@@ -806,22 +869,27 @@ function countingLiveNoteIndexFactory(harness, counters) {
   };
 }
 
-function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {} } = {}) {
+function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson = async () => {}, beforeDeleteConfig = async () => {}, beforeClaimWriteIntent = async () => {} } = {}) {
   const files = new Map();
   const jsonFiles = new Map();
+  let writeIntent;
+  let pendingExclusions = [];
   return {
     name: "mock-local-folder",
     files,
     jsonFiles,
     async queryPermission() { return "granted"; },
+    async resolveWorkspaceRoot(root) { return root; },
     async ensureWorkspaceLayout(root) { return { root }; },
     async readJson(_root, path, fallback) {
       return jsonFiles.has(path) ? structuredClone(jsonFiles.get(path)) : structuredClone(fallback);
     },
     async readText(_root, path) {
       if (files.has(path)) return files.get(path);
+      if (jsonFiles.has(path)) return `${JSON.stringify(jsonFiles.get(path), null, 2)}\n`;
       throw Object.assign(new Error(`not found: ${path}`), { name: "NotFoundError" });
     },
+    async readFile(root, path) { return new Blob([await this.readText(root, path)]); },
     async writeFile(_root, path, content) {
       await beforeWriteFile(path, content);
       files.set(path, content);
@@ -829,6 +897,29 @@ function createMemoryLocalFs({ beforeWriteFile = async () => {}, beforeWriteJson
     async writeJson(_root, path, value) {
       await beforeWriteJson(path, value);
       jsonFiles.set(path, structuredClone(value));
+    },
+    async claimWriteIntent(_db, _storeName, owner) {
+      await beforeClaimWriteIntent();
+      if (writeIntent) return false;
+      writeIntent = owner;
+      return true;
+    },
+    async completeWriteIntent(_db, _storeName, owner) {
+      if (writeIntent !== owner) return false;
+      writeIntent = undefined;
+      return true;
+    },
+    async putConfig() {},
+    async getConfig() { return undefined; },
+    async getTargetExclusions() { return { pending: [...pendingExclusions], committed: [] }; },
+    async appendPendingExclusion(_db, _store, path) {
+      pendingExclusions = [...new Set([...pendingExclusions, path])];
+      return [...pendingExclusions];
+    },
+    async removePendingExclusions(db, store, paths) {
+      await beforeDeleteConfig(db, store, "pendingExclusions");
+      pendingExclusions = pendingExclusions.filter(path => !paths.includes(path));
+      return [...pendingExclusions];
     },
     async deleteConfig(...args) { await beforeDeleteConfig(...args); }
   };
@@ -1342,7 +1433,7 @@ test("実performLocalWorkspaceSaveは保存中の保存先変更後に旧成功�
 test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新保存先を失敗stateにしない", async () => {
   const writeStarted = deferred();
   const releaseWrite = deferred();
-  const oldError = new Error("old target sync write failed");
+  const oldError = new Error("old target in-flight file write failed");
   let blocked = false;
   const oldTarget = createMemoryLocalFs({
     beforeWriteFile: async (path) => {
@@ -1350,9 +1441,9 @@ test("実performLocalWorkspaceSaveは旧保存先の失敗をrejectするが新�
       blocked = true;
       writeStarted.resolve();
       await releaseWrite.promise;
-    },
-    beforeWriteJson: async (path) => {
-      if (path === "sync-state.json") throw oldError;
+      // Fault occurs in the already-started write, not a later step which is
+      // intentionally fenced after a target change.
+      throw oldError;
     }
   });
   const harness = createHarness({ noteCount: 1, localFsDriver: oldTarget });
@@ -2055,6 +2146,68 @@ test("対象タイトルのIME変換中は改名intentを確定後まで保留�
   await harness.flushPendingMemoLinkRenameSyncs("A");
   assert.equal(harness.liveNote("A").title, "メモC");
   assert.equal((await harness.storedNotes()).find((note) => note.id === "A").title, "メモC");
+});
+
+test("P2: 別メモの改名通知は参照元のタイトルIME中に両DOMを置き換えない", async () => {
+  const harness = createHarness({
+    initialNotes: [
+      { id: "A", title: "参照元", body: "初期 [[* メモB]]", revision: 0, updatedAt: 1 },
+      { id: "B", title: "メモB", body: "", revision: 0, updatedAt: 1 }
+    ]
+  });
+  harness.setTitleComposition("A");
+  harness.edit("へんかんちゅう", "初期 [[* メモB]]");
+  await harness.applyMemoLinkRenameSync({
+    type: "memo-link-renamed", renameId: "rename-source-title-ime", targetNoteId: "B",
+    oldTitle: "メモB", newTitle: "メモC", resolvedSourceNoteIds: ["A"], updatedAt: 20
+  });
+  assert.equal(harness.state().title, "へんかんちゅう");
+  assert.equal(harness.liveNote("A").title, "参照元");
+  assert.equal(harness.liveNote("A").body, "初期 [[* メモB]]");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "初期 [[* メモB]]");
+  harness.edit("参照元", "初期 [[* メモB]]");
+  harness.setTitleComposition(null);
+  await harness.flushPendingMemoLinkRenameSyncs("A");
+  assert.equal(harness.state().title, "参照元");
+  assert.equal(harness.state().body, "初期 [[* メモC]]");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "初期 [[* メモC]]");
+});
+
+test("P2: 改名対象の本文IME中にも対象タイトルの更新通知を保留する", async () => {
+  const harness = createHarness({
+    initialNotes: [{ id: "A", title: "メモB", body: "確定本文", revision: 0, updatedAt: 1 }]
+  });
+  harness.setEditorComposition("A");
+  harness.edit("メモB", "未確定本文");
+  await harness.applyMemoLinkRenameSync({
+    type: "memo-link-renamed", renameId: "rename-target-body-ime", targetNoteId: "A",
+    oldTitle: "メモB", newTitle: "メモC", resolvedSourceNoteIds: [], updatedAt: 20
+  });
+  assert.equal(harness.state().body, "未確定本文");
+  assert.equal(harness.liveNote("A").body, "確定本文");
+  assert.equal(harness.liveNote("A").title, "メモB");
+  harness.edit("メモB", "確定本文");
+  harness.setEditorComposition(null);
+  await harness.flushPendingMemoLinkRenameSyncs("A");
+  assert.equal(harness.state().title, "メモC");
+  assert.equal(harness.state().body, "確定本文");
+});
+
+test("IME中の明示保存・予約ミラーは従前の確定値だけを保存する", async () => {
+  const harness = createHarness();
+  harness.edit("A", "先行確定編集");
+  harness.scheduleSave();
+  const revision = harness.liveNote("A").revision;
+  harness.setEditorComposition("A");
+  harness.edit("A", "未確定文字");
+  harness.bodyInput("insertCompositionText");
+  harness.runAllDraftTimersIncludingCleared();
+  await harness.enqueueNoteSave("A");
+  assert.equal(harness.liveNote("A").revision, revision);
+  assert.equal(harness.liveNote("A").body, "先行確定編集");
+  assert.equal((await harness.storedNotes()).find(note => note.id === "A").body, "先行確定編集");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body, "先行確定編集");
+  assert.equal(harness.state().body, "未確定文字");
 });
 
 test("遅延通常保存が改名batch後に旧リンクをcommitしてもclean通知の再検証で最新本文を修復する", async () => {
@@ -2862,4 +3015,491 @@ test("Figure正規化は入力draftと保存予約のホットパスに置かず
   assert.match(input, /if \(event\?\.inputType === "insertFromPaste" \|\| event\?\.inputType === "insertFromDrop"\) normalizeEditorFigureIds\(\);/);
   assert.match(sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
   assert.match(sourceBetween("function enqueueNoteSave(", "function clearScheduledNoteSave("), /normalizeEditorFigureIdsBeforeSave\(noteId\)/);
+});
+
+
+test("ローカル保存開始の永続化失敗時はファイル書込みを開始しない", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforeClaimWriteIntent: async () => { throw new Error("synthetic intent write failed"); },
+    beforeWriteFile: async () => { writes += 1; },
+    beforeWriteJson: async () => { writes += 1; }
+  });
+  const harness = createHarness({ localFsDriver: driver });
+  await assert.rejects(harness.performLocalWorkspaceSave("intent-failure"), /synthetic intent write failed/);
+  assert.equal(writes, 0);
+  assert.equal(driver.files.size, 0);
+  assert.equal(driver.jsonFiles.size, 0);
+  assert.equal(harness.state().localSaveState.status, "save-unknown");
+  assert.equal(harness.state().localSaveState.pendingChanges, true);
+});
+
+test("途中で失敗したローカル保存の開始記録は別タブの保存を止める", async () => {
+  let writes = 0;
+  const driver = createMemoryLocalFs({
+    beforeWriteFile: async () => {
+      writes += 1;
+      if (writes === 2) throw new Error("synthetic partial write");
+    }
+  });
+  const firstTab = createHarness({ localFsDriver: driver });
+  const secondTab = createHarness({ localFsDriver: driver });
+  await assert.rejects(firstTab.performLocalWorkspaceSave("partial-write"), /synthetic partial write/);
+  assert.equal(driver.files.size, 1);
+  assert.equal(firstTab.state().localSaveState.status, "save-unknown");
+  assert.equal(await secondTab.performLocalWorkspaceSave("blocked-retry"), false);
+  assert.equal(writes, 2);
+});
+
+// Control the already-started batch writer; exercise the production completion,
+// composition snapshot, undo history and scheduled save paths in the VM.
+async function beginRenameBatchComposition(field, { initialBody = "[[* 旧題]]", compositionRecoveryFails = false } = {}) {
+  const started = deferred(), release = deferred();
+  const harness = createHarness({
+    compositionRecoveryFails,
+    initialNotes: [
+      {id:"A",title:"旧題",body:"",revision:0,updatedAt:1},
+      {id:"B",title:"参照元",body:initialBody,revision:0,updatedAt:1,bodyUpdatedAt:1}
+    ],
+    writer: async (value) => { if(Array.isArray(value)) { started.resolve(); await release.promise; } }
+  });
+  harness.edit("新題","");
+  harness.scheduleSave();
+  const write = harness.enqueueNoteSave("A");
+  await started.promise;
+  harness.openNote("B");
+  harness.beginIME(field);
+  return { harness, release, write, stored: async () => (await harness.storedNotes()).find(n=>n.id==="B") };
+}
+
+test("P2: 改名batch開始後の参照元タイトルIME確定でも保存済み本文は巻き戻らずUndo/Redoも合流済み", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("title");
+  harness.edit("へんかん","[[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().title,"へんかん");
+  assert.equal(harness.state().body,"[[* 旧題]]");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.forceMirror();
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"[[* 新題]]");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).title,"参照元");
+  harness.edit("変換確定","[[* 旧題]]");
+  await harness.endIME("title");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"変換確定");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  assert.equal(harness.undoHistory().at(-1).body,"[[* 新題]]");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"参照元");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.redoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"変換確定");
+  assert.equal((await stored()).body,"[[* 新題]]");
+});
+
+test("P2: 改名batch開始後のタイトルIME取消で最新本文を再表示し次の通常入力でも維持", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("title");
+  harness.edit("へんかん","[[* 旧題]]");
+  release.resolve();
+  await write;
+  const revision = (await stored()).revision;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("title");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().body,"[[* 新題]]");
+  assert.equal(harness.state().timers,0);
+  assert.equal((await stored()).revision,revision);
+  harness.genericEdit("title", "通常入力");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"通常入力");
+  assert.equal((await stored()).body,"[[* 新題]]");
+});
+
+test("P2: 本文IME確定と同じ本文の改名リンクを両立し次の変換とUndo/Redoでも旧リンクを復活させない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().body,"へんかん [[* 旧題]]");
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  harness.beginIME("body");
+  harness.edit("参照元","次 [[* 新題]]");
+  await harness.endIME("body");
+  await harness.enqueueNoteSave("B");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  harness.undoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.redoLastEdit();
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+});
+
+test("P2: 同じ本文の不明な競合は確定原稿を上書きせず別の回復原稿にする", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  // Simulate an additional non-rename change already reflected in the model.
+  const latest = {...await stored(),body:"別更新 [[* 新題]]"};
+  harness.replaceStoredNote(latest);
+  harness.liveNote("B").body = latest.body;
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  const conflict = harness.compositionConflict();
+  assert.equal(conflict.preserved,true);
+  assert.equal(conflict.recovery.draft.body,"確定 [[* 旧題]]");
+  assert.equal(conflict.recovery.receipt.committedBody,"別更新 [[* 新題]]");
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+  assert.equal(harness.undoHistory().length,0);
+  await assert.rejects(harness.enqueueNoteSave("B"),/IME競合/);
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+});
+
+test("P2: IME確定が改名batch完了より先でも確定入力と改名結果を保持する", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().body,"確定 [[* 新題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  assert.equal(harness.undoHistory().at(-1).body,"[[* 新題]]");
+});
+
+test("P2: 本文IME取消でも最新リンクを再投影し余分な保存・Undoを発生させない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","一時 [[* 旧題]]");
+  release.resolve();
+  await write;
+  const revision = (await stored()).revision;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.state().body,"[[* 新題]]");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().timers,0);
+  assert.equal((await stored()).revision,revision);
+});
+
+test("P2: 競合保全失敗時は確定原稿と利用者の入力を区別し通常の保存・切替を停止する", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body",{compositionRecoveryFails:true});
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve();
+  await write;
+  const latest = {...await stored(),body:"別更新 [[* 新題]]"};
+  harness.replaceStoredNote(latest);
+  harness.liveNote("B").body = latest.body;
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.compositionConflict().preserved,false);
+  assert.equal(harness.state().body,"確定 [[* 旧題]]");
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"確定 [[* 旧題]]");
+  harness.openNote("A");
+  assert.equal(harness.state().currentId,"B");
+  harness.scheduleSave();
+  await assert.rejects(harness.enqueueNoteSave("B"),/IME競合/);
+  assert.equal((await stored()).body,"別更新 [[* 新題]]");
+});
+
+test("P2: 既存dirty本文の改名合流がタイトルIME中に完了しても変換DOMを触らず取消後にdirtyを保存", async () => {
+  const started = deferred(), release = deferred();
+  const harness = createHarness({
+    initialNotes: [
+      {id:"A",title:"旧題",body:"",revision:0,updatedAt:1},
+      {id:"B",title:"参照元",body:"[[* 旧題]]",revision:0,updatedAt:1,bodyUpdatedAt:1}
+    ],
+    writer: async (value) => { if(Array.isArray(value)) { started.resolve(); await release.promise; } }
+  });
+  harness.edit("新題","");
+  harness.scheduleSave();
+  const write = harness.enqueueNoteSave("A");
+  await started.promise;
+  harness.openNote("B");
+  harness.edit("参照元","確定済み追加 [[* 旧題]]");
+  harness.scheduleSave();
+  harness.beginIME("title");
+  harness.edit("一時","確定済み追加 [[* 旧題]]");
+  release.resolve();
+  await write;
+  assert.equal(harness.state().title,"一時");
+  assert.equal(harness.state().body,"確定済み追加 [[* 旧題]]");
+  assert.equal(harness.liveNote("B").body,"確定済み追加 [[* 新題]]");
+  harness.edit("参照元","確定済み追加 [[* 旧題]]");
+  await harness.endIME("title");
+  assert.equal(harness.undoHistory().length,0);
+  assert.equal(harness.state().body,"確定済み追加 [[* 新題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"確定済み追加 [[* 新題]]");
+});
+
+test("IND-1 保全失敗: 変換中に同じrevisionのmirrorをflush済みでも確定原稿が退避される", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body",{compositionRecoveryFails:true});
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve(); await write;
+  const previous = await stored();
+  const latest = {...previous,body:"別更新 [[* 新題]]",revision:previous.revision+1,updatedAt:previous.updatedAt+1};
+  harness.replaceStoredNote(latest);
+  await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:latest.updatedAt});
+  assert.equal(harness.liveNote("B").body,"別更新 [[* 新題]]");
+  assert.equal(harness.forceMirror(),true); // visibilitychange while composing
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"別更新 [[* 新題]]");
+  harness.edit("参照元","確定 [[* 旧題]]"); await harness.endIME("body");
+  assert.equal(harness.compositionConflict().preserved,false);
+  harness.forceMirror(); // pagehide, same generation
+  assert.equal(harness.state().draftMirrorWrites.at(-1).body,"確定 [[* 旧題]]");
+});
+
+test("IND-2 バックグラウンド参照元の既存Undo履歴も改名batch後に旧リンクを復活させない",async()=>{
+  const harness=createHarness({initialNotes:[{id:"A",title:"旧題",body:"",revision:0,updatedAt:1},{id:"B",title:"参照元",body:"[[* 旧題]]",revision:0,updatedAt:1}]});
+  harness.openNote("B"); harness.beginIME("body");
+  harness.edit("参照元","先行編集 [[* 旧題]]"); await harness.endIME("body"); await harness.enqueueNoteSave("B");
+  harness.openNote("A"); harness.edit("新題",""); harness.scheduleSave(); await harness.enqueueNoteSave("A");
+  assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"先行編集 [[* 新題]]");
+  harness.openNote("B"); harness.undoLastEdit(); await harness.enqueueNoteSave("B");
+  assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"[[* 新題]]");
+});
+
+test("IND-3 compositionend後の別task最終inputが元のDOM構造を投影しても旧リンクを復活させない",async()=>{
+  const {harness,release,write,stored}=await beginRenameBatchComposition("body");
+  harness.edit("参照元","仮 [[* 旧題]]"); release.resolve(); await write;
+  await harness.endIME("body");
+  assert.equal(harness.state().body,"仮 [[* 新題]]");
+  // Inject a subsequent task's final value, not just a notification on the already-rebased DOM.
+  await new Promise(resolve=>setImmediate(resolve));
+  harness.edit("参照元","最終確定 [[* 旧題]]"); harness.bodyInput("insertFromComposition");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"最終確定 [[* 新題]]");
+});
+
+test("IND-4 保全失敗時に別windowの普通通知と改名通知で競合原稿を上書きしない",async()=>{
+ const {harness,release,write,stored}=await beginRenameBatchComposition("body",{compositionRecoveryFails:true});
+ harness.edit("参照元","一時 [[* 旧題]]"); release.resolve(); await write;
+ const latest={...await stored(),body:"別更新 [[* 新題]]",updatedAt:Date.now()+1000};
+ harness.replaceStoredNote(latest);
+ await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:latest.updatedAt});
+ assert.equal(harness.state().body,"一時 [[* 旧題]]");
+ assert.equal(harness.liveNote("B").body,"別更新 [[* 新題]]");
+ harness.edit("参照元","確定 [[* 旧題]]"); await harness.endIME("body");
+ assert.equal(harness.compositionConflict().preserved,false);
+ const newer={...latest,body:"別window再更新 [[* 最終題]]",revision:latest.revision+1,updatedAt:latest.updatedAt+1};
+ harness.replaceStoredNote(newer);
+ await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:newer.updatedAt});
+ assert.equal(harness.state().body,"確定 [[* 旧題]]");
+ await assert.rejects(harness.applyMemoLinkRenameSync({type:"memo-link-renamed",renameId:"ind-rename",targetNoteId:"A",oldTitle:"新題",newTitle:"最終題",resolvedSourceNoteIds:["B"],updatedAt:newer.updatedAt,revisions:{B:newer.revision}}),/IME競合/);
+ harness.openNote("A"); assert.equal(harness.state().currentId,"B");
+ assert.equal((await stored()).body,"別window再更新 [[* 最終題]]");
+ assert.equal(harness.state().draftMirrorWrites.at(-1).body,"確定 [[* 旧題]]");
+});
+
+test("IND-5 別window改名通知をIME確定後に合流しUndoでも新題を維持",async()=>{
+ const harness=createHarness({initialNotes:[{id:"A",title:"旧題",body:"",revision:0,updatedAt:1},{id:"B",title:"参照元",body:"[[* 旧題]]",revision:0,updatedAt:1}]});
+ harness.openNote("B"); harness.beginIME("body"); harness.edit("参照元","仮 [[* 旧題]]");
+ harness.replaceStoredNote({id:"B",title:"参照元",body:"[[* 新題]]",revision:1,updatedAt:20});
+ await harness.applyMemoLinkRenameSync({type:"memo-link-renamed",renameId:"ind-external",targetNoteId:"A",oldTitle:"旧題",newTitle:"新題",resolvedSourceNoteIds:["B"],updatedAt:20,revisions:{B:1}});
+ assert.equal(harness.state().body,"仮 [[* 旧題]]");
+ harness.edit("参照元","確定 [[* 旧題]]"); await harness.endIME("body");
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"確定 [[* 新題]]");
+ harness.undoLastEdit(); await harness.enqueueNoteSave("B");
+ assert.equal((await harness.storedNotes()).find(n=>n.id==="B").body,"[[* 新題]]");
+});
+
+test("IND-6 同revisionの競合mirror初回書込み失敗後もpagehideで再試行し競合ID・題名・本文を退避", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body",{compositionRecoveryFails:true});
+  harness.edit("参照元","へんかん [[* 旧題]]");
+  release.resolve(); await write;
+  const previous = await stored();
+  const latest = {...previous,body:"別更新 [[* 新題]]",revision:previous.revision+1,updatedAt:previous.updatedAt+1};
+  harness.replaceStoredNote(latest);
+  await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:latest.updatedAt});
+  assert.equal(harness.forceMirror(),true);
+  const ordinary = harness.mirrorPayload();
+  harness.failNextMirror();
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.mirrorPayload().body,ordinary.body);
+  assert.equal(harness.compositionConflict().preserved,false);
+  assert.equal(harness.forceMirror(),true);
+  const recovered = harness.mirrorPayload();
+  assert.equal(recovered.title,"参照元");
+  assert.equal(recovered.body,"確定 [[* 旧題]]");
+  assert.equal(recovered.conflictRequestId,harness.compositionConflict().recovery.draft.requestId);
+  assert.notEqual(recovered.conflictRequestId,ordinary.conflictRequestId);
+  assert.equal(Object.hasOwn(recovered,"conflictBase"),false);
+  assert.equal(harness.forceMirror(),false);
+  assert.deepEqual(await stored(),latest);
+});
+
+test("IND-7 後着確定inputからのUndo/Redoでも旧リンクを復活させず通常入力は変換扱いしない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","仮 [[* 旧題]]");
+  release.resolve(); await write;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("body");
+  assert.equal(harness.undoHistory().length,0);
+  harness.edit("参照元","確定 [[* 旧題]]");
+  harness.bodyInput("insertFromComposition");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+  assert.equal(harness.undoHistory().length,1);
+  harness.undoLastEdit(); await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"[[* 新題]]");
+  harness.redoLastEdit(); await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]]");
+
+  harness.genericEdit("body", "確定 [[* 新題]] と意図的な [[* 旧題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]] と意図的な [[* 旧題]]");
+});
+
+test("IND-8 後着inputと同一フィールドの未知な外部変更が衝突したら競合保全へ渡す", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","仮 [[* 旧題]]");
+  release.resolve(); await write;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("body");
+  const latest = {...await stored(),body:"別更新 [[* 新題]]",revision:(await stored()).revision+1,updatedAt:(await stored()).updatedAt+1};
+  harness.replaceStoredNote(latest);
+  await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:latest.updatedAt});
+  harness.edit("参照元","最終確定 [[* 旧題]]");
+  harness.bodyInput("insertFromComposition");
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(harness.compositionConflict().preserved,true);
+  assert.equal(harness.compositionConflict().recovery.draft.body,"最終確定 [[* 旧題]]");
+  assert.deepEqual(await stored(),latest);
+  await assert.rejects(harness.enqueueNoteSave("B"),/IME競合/);
+});
+
+test("IND-9 後着タイトル確定は別更新された本文を保持しUndoも最新本文を維持", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("title");
+  harness.edit("仮","[[* 旧題]]");
+  release.resolve(); await write;
+  harness.edit("参照元","[[* 旧題]]");
+  await harness.endIME("title");
+  const previous = await stored();
+  const latest = {...previous,body:"追加更新 [[* 新題]]",revision:previous.revision+1,updatedAt:previous.updatedAt+1};
+  harness.replaceStoredNote(latest);
+  await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:latest.updatedAt});
+  harness.edit("最終確定","[[* 新題]]");
+  harness.titleInput("insertFromComposition");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"最終確定");
+  assert.equal((await stored()).body,"追加更新 [[* 新題]]");
+  harness.undoLastEdit(); await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).title,"参照元");
+  assert.equal((await stored()).body,"追加更新 [[* 新題]]");
+});
+
+test("IND-10 後着の重複通知は追加保存を作らずその後の通常入力を誤って改名しない", async () => {
+  const {harness,release,write,stored} = await beginRenameBatchComposition("body");
+  harness.edit("参照元","仮 [[* 旧題]]");
+  release.resolve(); await write;
+  harness.edit("参照元","確定 [[* 旧題]]");
+  await harness.endIME("body");
+  await harness.enqueueNoteSave("B");
+  const first = await stored();
+  harness.bodyInput("insertFromComposition");
+  await harness.enqueueNoteSave("B");
+  assert.deepEqual(await stored(),first);
+  assert.equal(harness.undoHistory().length,1);
+  harness.genericEdit("body", "確定 [[* 新題]] と意図的な [[* 旧題]]");
+  await harness.enqueueNoteSave("B");
+  assert.equal((await stored()).body,"確定 [[* 新題]] と意図的な [[* 旧題]]");
+});
+
+test("IND-11 ordinary IME: late explicit commit must have one undo", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ await h.enqueueNoteSave("B");
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"Initial Final");
+ assert.equal(h.undoHistory().length,1,"missing pre-composition undo snapshot");
+});
+test("generic late input preserves external committed body and recovery candidate", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Updated",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ h.edit("Updated","Initial");
+ h.genericEdit("body","Initial Final");
+ await Promise.resolve(); await Promise.resolve();
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External");
+ assert.equal(h.compositionConflict().recovery.draft.body,"Initial Final");
+ assert.equal(h.compositionConflict().recovery.draft.title,"Updated");
+});
+test("explicit late input after generic conflict preserves a distinct candidate once", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Updated",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ h.edit("Updated","Initial");
+ h.genericEdit("body","First candidate");
+ await Promise.resolve(); await Promise.resolve();
+ const first=h.compositionConflict().recovery.draft.requestId;
+ h.edit("Updated","Final candidate");
+ h.bodyInput("insertCompositionText");
+ await Promise.resolve(); await Promise.resolve();
+ const final=h.compositionConflict().recovery.draft.requestId;
+ assert.notEqual(final,first);
+ assert.equal(h.compositionConflict().recovery.draft.body,"Final candidate");
+ h.bodyInput("insertCompositionText");
+ assert.equal(h.compositionConflict().recovery.draft.requestId,final);
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External");
+});
+test("IND-12 ordinary IME: late explicit final must preserve competing stored external body", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"Note",body:"External",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ assert.equal(h.liveNote("B").body,"External");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ try {await h.enqueueNoteSave("B")} catch {}
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").body,"External","external committed body overwritten");
+ assert.equal(h.compositionConflict()?.recovery?.draft?.body,"Initial Final");
+});
+test("IND-13 ordinary IME: body-only late explicit final must preserve competing untouched title", async () => {
+ const h=createHarness({initialNotes:[{id:"B",title:"Note",body:"Initial",revision:0,updatedAt:1}]});
+ h.openNote("B"); h.beginIME("body"); await h.endIME("body");
+ const external={id:"B",title:"External",body:"Initial",revision:1,updatedAt:1000};
+ h.replaceStoredNote(external);
+ await h.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ assert.equal(h.liveNote("B").title,"External");
+ h.beforeInput("insertFromComposition"); h.edit("Note","Initial Final"); h.bodyInput("insertFromComposition");
+ try {await h.enqueueNoteSave("B")} catch {}
+ assert.equal((await h.storedNotes()).find(n=>n.id==="B").title,"External","external untouched title overwritten");
+});
+
+test("IND-14 first compositionend conflict must retain later real IME final draft", async () => {
+ const {harness,release,write,stored}=await beginRenameBatchComposition("body");
+ harness.edit("参照元","仮 [[* 旧題]]"); release.resolve(); await write;
+ const previous=await stored();
+ const external={...previous,body:"別変更 [[* 新題]]",revision:previous.revision+1,updatedAt:previous.updatedAt+1};
+ harness.replaceStoredNote(external);
+ await harness.refreshMemoFromOtherWindow({type:"memo-changed",memoId:"B",updatedAt:external.updatedAt});
+ await harness.endIME("body");
+ assert.equal(harness.compositionConflict().recovery.draft.body,"仮 [[* 旧題]]");
+ const priorId=harness.compositionConflict().recovery.draft.requestId;
+ // A final explicit notification may arrive after the first end projection. Observe rather than claim browser behavior.
+ harness.edit("参照元","真の確定 [[* 旧題]]");
+ harness.bodyInput("insertFromComposition");
+ await Promise.resolve(); await Promise.resolve();
+ assert.equal(harness.compositionConflict().recovery.draft.body,"真の確定 [[* 旧題]]");
+ const finalId=harness.compositionConflict().recovery.draft.requestId;
+ assert.notEqual(finalId,priorId);
+ assert.deepEqual(await stored(),external);
+ assert.equal(harness.mirrorPayload().body,"真の確定 [[* 旧題]]");
+ harness.bodyInput("insertFromComposition");
+ assert.equal(harness.compositionConflict().recovery.draft.requestId,finalId);
+ assert.deepEqual(await stored(),external);
 });

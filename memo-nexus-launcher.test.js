@@ -23,6 +23,9 @@ test("launcher accepts only explicit authenticated config and existing browser o
     for (const invalid of [{ ...config, mode: "discovery" }, { ...config, port: 8793 }, { ...config, allowedSubjects: [] }]) {
       fs.writeFileSync(file, JSON.stringify(invalid)); assert.throws(() => validate(file, "http://127.0.0.1:5500/"));
     }
-    assert.throws(() => validate(path.join(__dirname, "mcp-http-oauth.config.example.json"), "http://127.0.0.1:5500/"));
+    const example = path.join(__dirname, "mcp-http-oauth.config.example.json");
+    assert.throws(() => validate(example, "http://127.0.0.1:5500/"), /invalid_configuration/);
+    fs.copyFileSync(example, file);
+    assert.throws(() => validate(file, "http://127.0.0.1:5500/"), /invalid_configuration/);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

@@ -56,6 +56,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -200,6 +201,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -213,17 +215,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fonts-noto-cjk
       - name: Verify fixed samples
+        shell: bash
         env:
           MEMO_NEXUS_E2E_BROWSER: ${{ matrix.browser }}
         run: |
+          set -o pipefail
           mkdir -p "e2e-artifacts/report-fixed/${{ matrix.browser }}"
           npm run test:e2e:report-fixed 2>&1 | tee "e2e-artifacts/report-fixed/${{ matrix.browser }}/run.log"
+      - name: Generate and stage evidence manifest
+        if: always()
+        uses: ./.github/actions/memo-ci-evidence
+        with:
+          artifact: report-fixed-${{ matrix.browser }}
+          job-name: "Fixed report samples (${{ matrix.browser }})"
+          producer-state: ${{ job.status }}
+          target-head: ${{ github.event.pull_request.head.sha || github.sha }}
+          github-token: ${{ github.token }}
       - name: Upload all results including failures
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: report-fixed-${{ matrix.browser }}
-          path: e2e-artifacts/report-fixed/${{ matrix.browser }}/
+          path: ${{ runner.temp }}/memo-evidence/report-fixed-${{ matrix.browser }}
           if-no-files-found: error
           retention-days: 14
 
@@ -538,7 +551,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
+
+      - name: Clear table E2E screenshots
+        id: prepare-table-output
+        run: rm -rf "e2e-artifacts/table-file-import/${{ matrix.browser }}"
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -551,9 +569,6 @@ jobs:
 
       - name: Install Playwright browser
         run: npx playwright install --with-deps ${{ matrix.browser }}
-
-      - name: Clear table E2E screenshots
-        run: rm -rf "e2e-artifacts/table-file-import/${{ matrix.browser }}"
 
       - name: Run table block E2E
         env:
@@ -577,12 +592,22 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Generate and stage evidence manifest
+        if: always()
+        uses: ./.github/actions/memo-ci-evidence
+        with:
+          artifact: table-file-import-${{ matrix.browser }}
+          job-name: "Table E2E (${{ matrix.browser }})"
+          output-prepared: ${{ steps.prepare-table-output.outcome == 'success' }}
+          producer-state: ${{ job.status }}
+          target-head: ${{ github.event.pull_request.head.sha || github.sha }}
+          github-token: ${{ github.token }}
       - name: Upload table file import screenshots
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: table-file-import-${{ matrix.browser }}
-          path: e2e-artifacts/table-file-import/${{ matrix.browser }}
+          path: ${{ runner.temp }}/memo-evidence/table-file-import-${{ matrix.browser }}
           if-no-files-found: error
           retention-days: 7
 
@@ -659,6 +684,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
@@ -674,14 +700,20 @@ jobs:
       - run: npm run test:e2e:received-recovery
       - run: npm run test:e2e:mcp-http-oauth
       - run: npm run test:e2e:memo-search
+      - name: Generate and stage evidence manifest
+        if: always()
+        uses: ./.github/actions/memo-ci-evidence
+        with:
+          artifact: received-recovery-windows
+          job-name: "Received recovery (Windows chromium)"
+          producer-state: ${{ job.status }}
+          target-head: ${{ github.event.pull_request.head.sha || github.sha }}
+          github-token: ${{ github.token }}
       - name: Preserve Windows recovery results including failures
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: received-recovery-windows
-          path: |
-            e2e-artifacts/received-preview/
-            e2e-artifacts/launcher/
-            e2e-artifacts/memo-search/
+          path: ${{ runner.temp }}/memo-evidence/received-recovery-windows
           if-no-files-found: error
           retention-days: 14

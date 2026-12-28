@@ -11,6 +11,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: feature-palette-${{ github.ref }}
   cancel-in-progress: true
@@ -55,10 +56,19 @@ jobs:
         run: |
           node feature-palette.e2e.js
           node mobile-writing-mode.e2e.js
+      - name: Generate and stage evidence manifest
+        if: always()
+        uses: ./.github/actions/memo-ci-evidence
+        with:
+          artifact: feature-palette-${{ matrix.browser }}
+          job-name: "Palette (${{ matrix.browser }})"
+          producer-state: ${{ job.status }}
+          target-head: ${{ github.event.pull_request.head.sha || github.sha }}
+          github-token: ${{ github.token }}
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: feature-palette-${{ matrix.browser }}
-          path: e2e-artifacts/feature-palette/${{ matrix.browser }}/
+          path: ${{ runner.temp }}/memo-evidence/feature-palette-${{ matrix.browser }}
           if-no-files-found: error
           retention-days: 14
