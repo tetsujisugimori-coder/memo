@@ -1,0 +1,85 @@
+name: PR 459 Linux WebKit controlled comparison
+on:
+  push:
+    branches: [codex/pr459-linux-webkit-control-20261229]
+    paths: ['.github/workflows/pr459-linux-webkit-control.yml', 'scripts/pr459-linux-webkit-control.cjs']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.24.0
+      - name: Check runner and pinned source
+        shell: bash
+        run: |
+          set -eu
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          . /etc/os-release
+          test "$ID/$VERSION_ID" = ubuntu/26.04
+          mkdir pr459-linux-evidence
+          base=895e675a19dc103c68a7c943a240bc12b8de3d37
+          candidate=ac58a4103cf27f945324caba44d919da51bdd488
+          git fetch --no-tags origin refs/heads/feat/feature-palette-touch-drag-20261127
+          test "$(git rev-parse FETCH_HEAD)" = "$candidate"
+          test "$(git rev-parse "$base^{tree}")" = acbeeca692354537aa1a178e90bc0db185c98228
+          test "$(git rev-parse "$candidate^{tree}")" = 558a18c25d8d4cd4ecd8e927d8b1e0cdcf8600c3
+          git diff --exit-code "$base" "$candidate" -- package.json package-lock.json
+          git worktree add --detach "$RUNNER_TEMP/pr459-main" "$base"
+          git worktree add --detach "$RUNNER_TEMP/pr459-candidate" "$candidate"
+          {
+            printf 'os=%s/%s\nrunnerArchitecture=%s\n' "$ID" "$VERSION_ID" "$RUNNER_ARCH"
+            env | grep -E '^Image(OS|Version)=' || true
+            node --version
+            git show -s --format='%H %T' "$base" "$candidate" HEAD
+            sha256sum package-lock.json
+          } | tee pr459-linux-evidence/environment.txt
+      - name: Install the locked WebKit
+        shell: bash
+        run: |
+          npm ci
+          npx playwright install --with-deps webkit
+          node -e 'const {webkit}=require("playwright"); (async()=>{const b=await webkit.launch(); try {const version=b.version(); const pw=require("playwright/package.json").version; console.log(JSON.stringify({playwright:pw,webkit:version,executable:webkit.executablePath()}));if(pw!=="1.62.1"||version!=="26.5"||!webkit.executablePath().includes("webkit-2336")) process.exitCode=1; } finally {await b.close();} })().catch(e=>{console.error(e);process.exitCode=1})' | tee -a pr459-linux-evidence/environment.txt
+      - name: Compare the same CSV scenario on the two trees
+        shell: bash
+        env:
+          MEMO_NEXUS_E2E_BROWSER: webkit
+        run: |
+          export NODE_PATH="$GITHUB_WORKSPACE/node_modules"
+          runner="$GITHUB_WORKSPACE/scripts/pr459-linux-webkit-control.cjs"
+          report="$GITHUB_WORKSPACE/pr459-linux-evidence"
+          result=0
+          run_case() {
+            label="$1-$2-$3"
+            export MEMO_PALETTE_OUTPUT="$report/$label"
+            mkdir -p "$MEMO_PALETTE_OUTPUT"
+            if timeout --signal=TERM --kill-after=5s 105s node "$runner" "$RUNNER_TEMP/pr459-$1" "$2" > "$report/$label.log" 2>&1; then
+              code=0
+            else
+              code=$?
+              result=1
+            fi
+            printf '%s\t%s\n' "$label" "$code" | tee -a "$report/status.tsv"
+            tail -n 12 "$report/$label.log"
+          }
+          run_case main plain 1
+          run_case candidate plain 1
+          run_case candidate trace 1
+          run_case main trace 1
+          run_case candidate plain 2
+          run_case main plain 2
+          exit "$result"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: pr459-linux-webkit-control
+          path: pr459-linux-evidence/
+          if-no-files-found: error
+          retention-days: 14
