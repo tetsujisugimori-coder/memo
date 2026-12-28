@@ -34,6 +34,8 @@ jobs:
           git diff --exit-code "$base" "$candidate" -- package.json package-lock.json
           git worktree add --detach "$RUNNER_TEMP/pr459-main" "$base"
           git worktree add --detach "$RUNNER_TEMP/pr459-candidate" "$candidate"
+          git worktree add --detach "$RUNNER_TEMP/pr459-before" 8f35ca25001ffa031abfd304dd2a5e9a3d9197dd
+          git worktree add --detach "$RUNNER_TEMP/pr459-palette-main" 69e5d648dddff4749a4f7b3faf2d214edfcff529
           {
             printf 'os=%s/%s\nrunnerArchitecture=%s\n' "$ID" "$VERSION_ID" "$RUNNER_ARCH"
             env | grep -E '^Image(OS|Version)=' || true
@@ -47,7 +49,7 @@ jobs:
           npm ci
           npx playwright install --with-deps webkit
           node -e 'const {webkit}=require("playwright"); (async()=>{const b=await webkit.launch(); try {const version=b.version(); const pw=require("playwright/package.json").version; console.log(JSON.stringify({playwright:pw,webkit:version,executable:webkit.executablePath()}));if(pw!=="1.62.1"||version!=="26.5"||!webkit.executablePath().includes("webkit-2336")) process.exitCode=1; } finally {await b.close();} })().catch(e=>{console.error(e);process.exitCode=1})' | tee -a pr459-linux-evidence/environment.txt
-      - name: Compare the same CSV scenario on the two trees
+      - name: Replay the original palette CI preparation and E2E on both trees
         shell: bash
         env:
           MEMO_NEXUS_E2E_BROWSER: webkit
@@ -56,25 +58,43 @@ jobs:
           runner="$GITHUB_WORKSPACE/scripts/pr459-linux-webkit-control.cjs"
           report="$GITHUB_WORKSPACE/pr459-linux-evidence"
           result=0
-          run_case() {
-            label="$1-$2-$3"
-            export MEMO_PALETTE_OUTPUT="$report/$label"
+          csv_mismatch=0
+          for variant in main candidate; do
+            export MEMO_PALETTE_OUTPUT="$report/$variant-full"
             mkdir -p "$MEMO_PALETTE_OUTPUT"
-            if timeout --signal=TERM --kill-after=5s 105s node "$runner" "$RUNNER_TEMP/pr459-$1" "$2" > "$report/$label.log" 2>&1; then
+            log="$report/$variant-full.log"
+            if timeout --signal=TERM --kill-after=5s 210s bash -euo pipefail -c '
+              cd "$1"
+              node feature-palette-measure.cjs "$RUNNER_TEMP/pr459-before" before
+              node feature-palette-measure.cjs "$RUNNER_TEMP/pr459-palette-main" integrated-main
+              node feature-palette-measure.cjs . after
+              node feature-palette-baseline-storage.cjs "$RUNNER_TEMP/pr459-before"
+              node feature-palette.e2e.js
+              node mobile-writing-mode.e2e.js
+            ' bash "$RUNNER_TEMP/pr459-$variant" > "$log" 2>&1; then
               code=0
             else
               code=$?
               result=1
+              if grep -q "expected: 'alpha beta gamma'" "$log" && grep -q 'memo-nexus:geometry-block' "$log"; then
+                csv_mismatch=1
+              fi
             fi
-            printf '%s\t%s\n' "$label" "$code" | tee -a "$report/status.tsv"
-            tail -n 12 "$report/$label.log"
-          }
-          run_case main plain 1
-          run_case candidate plain 1
-          run_case candidate trace 1
-          run_case main trace 1
-          run_case candidate plain 2
-          run_case main plain 2
+            printf '%s-full\t%s\n' "$variant" "$code" | tee -a "$report/status.tsv"
+            tail -n 14 "$log"
+          done
+          if [ "$csv_mismatch" -eq 1 ]; then
+            for variant in candidate main; do
+              export MEMO_PALETTE_OUTPUT="$report/$variant-trace"
+              mkdir -p "$MEMO_PALETTE_OUTPUT"
+              if timeout --signal=TERM --kill-after=5s 105s node "$runner" "$RUNNER_TEMP/pr459-$variant" trace > "$report/$variant-trace.log" 2>&1; then
+                code=0
+              else
+                code=$?
+              fi
+              printf '%s-trace\t%s\n' "$variant" "$code" | tee -a "$report/status.tsv"
+            done
+          fi
           exit "$result"
       - uses: actions/upload-artifact@v6
         if: always()
