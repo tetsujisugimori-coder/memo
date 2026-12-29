@@ -114,6 +114,8 @@ async function guideCase(browser, origin, browserName, width, theme, reducedMoti
   try {
     await page.goto(`${origin}/storage-guide.html`);
     assert.equal(await page.locator("script, iframe, form, input, button").count(), 0);
+    assert.match(await page.locator("#return-guidance").textContent(), /元のアプリタブへ戻って/);
+    assert.equal(await page.locator("a[target='_blank']").count(), 0);
     const layout = await inspectLayout(page);
     assert.ok(layout.scrollWidth <= width, "guide horizontal overflow");
     assert.equal(layout.reducedMotion, reducedMotion === "reduce");
@@ -140,7 +142,7 @@ async function guideCase(browser, origin, browserName, width, theme, reducedMoti
       const y = await page.locator(`#${id}`).evaluate((el) => el.getBoundingClientRect().top);
       assert.ok(y >= -1 && y < 900, `anchor ${id} visible`);
     }
-    await page.locator("footer a").click();
+    await page.locator("footer a[href='#main']").click();
     await page.waitForURL(url => url.hash === "#main");
     assert.equal(new URL(page.url()).hash, "#main");
     await page.screenshot({ path: path.join(output, `${browserName}-${width}-${theme}-${reducedMotion}.png`), fullPage: true });
@@ -197,14 +199,9 @@ async function appCase(browser, origin, browserName, width) {
     assert.equal(await guide.evaluate(() => window.opener), null);
     await guide.locator("nav a[href='#backup']").click();
     assert.deepEqual(await snapshot(page), before, "all IDB stores and browser settings unchanged while reading guide");
-    const returnPromise = guide.waitForEvent("popup");
-    await guide.getByRole("link", { name: /アプリを開く/ }).click();
-    const returned = await returnPromise;
-    await returned.waitForLoadState("load");
-    assert.equal(new URL(returned.url()).pathname, "/index.html");
-    await returned.locator("#appStartupGuard").waitFor({ state: "hidden" });
-    await returned.close();
+    assert.equal(context.pages().length, 2);
     await guide.close();
+    assert.deepEqual(context.pages(), [page]);
     await page.locator("#closeSettingsBtn").click();
     await page.locator("#editor").fill("ガイドを開いた後も保存できる・架空データ426");
     await waitForSavedNote(page, id, { body: "ガイドを開いた後も保存できる・架空データ426" });
@@ -212,10 +209,20 @@ async function appCase(browser, origin, browserName, width) {
     await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
     assert.equal(await page.locator("#editor").inputValue(), "ガイドを開いた後も保存できる・架空データ426");
     assert.equal(await page.locator("#titleInput").inputValue(), "隔離試験426");
+    await page.goto(`${origin}/storage-guide.html`);
+    const disclosure = page.locator("footer summary");
+    await disclosure.focus();
+    assert.equal(await disclosure.evaluate((element) => getComputedStyle(element).outlineWidth), "3px");
+    await page.keyboard.press("Enter");
+    const appLink = page.getByRole("link", { name: "このタブでアプリを開く", exact: true });
+    assert.equal(await appLink.getAttribute("target"), null);
+    await Promise.all([page.waitForURL(`${origin}/index.html`), appLink.click()]);
+    await page.locator("#appStartupGuard").waitFor({ state: "hidden" });
+    assert.deepEqual(context.pages(), [page]);
     assertClean(log);
     assertClean(guideLog);
     assert.ok(externalFixtures.every((url) => new URL(url).hostname === "cdn.jsdelivr.net"), "no MCP/OAuth or unexpected external request");
-    summary.cases.push({ browser: browserName, width, type: "app-save-regression", status: "PASS", unchangedGuideSnapshot: true, saveBeforeAndAfter: true, persistedAfterReload: true, externalFixtures, log, guideLog });
+    summary.cases.push({ browser: browserName, width, type: "app-save-regression", status: "PASS", unchangedGuideSnapshot: true, saveBeforeAndAfter: true, persistedAfterReload: true, sameTabFallback: true, externalFixtures, log, guideLog });
   } finally { await context.close(); }
 }
 
