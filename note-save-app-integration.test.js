@@ -366,6 +366,8 @@ function createHarness({
   vm.runInContext(`
     let notes = structuredClone(initialNotes);
     let currentId = "A";
+    let pendingAiTextSelection = null;
+    const aiAssistantState = { selectedTextSnapshot: null };
     let saveTimer = null;
     let scheduledSaveNoteId = null;
     let isLocalMemoDirty = false;
