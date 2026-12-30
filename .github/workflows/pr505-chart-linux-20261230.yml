@@ -1,0 +1,170 @@
+name: PR 505 Chart WebKit Linux observation
+
+on:
+  push:
+    branches: [diagnostics/pr505-chart-linux-20261230]
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.repository == 'tetsujisugimori-coder/memo' && github.run_attempt == 1
+    runs-on: ubuntu-26.04
+    timeout-minutes: 26
+    env:
+      DIAGNOSTICS: ${{ github.workspace }}/.github/diagnostics/pr505-chart-linux-20261230
+      MERGE_SHA: 63928fb4779f2c45390390bcc6e4b3234ff9e1de
+      MERGE_TREE: af0d5566504c9a35c82b8064d019f6863aaded0e
+      TARGET_HEAD: 0cc87692400388ad8e6c2803bee64446924bbf97
+      TARGET_TREE: 1a0e1e51c8ff40408051b4257931d3c7f58d88cd
+      BASE_HEAD: b919536dd195eda719d276c2046328f6b449f9d3
+    steps:
+      - name: Checkout diagnostic source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Start evidence record
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/pr505-linux-webkit-originals"
+          mkdir "$evidence"
+          echo "EVIDENCE=$evidence" >> "$GITHUB_ENV"
+          cp "$DIAGNOSTICS/plan.md" "$DIAGNOSTICS/observe-chart.cjs" "$evidence/"
+          cp .github/workflows/pr505-chart-linux-20261230.yml "$evidence/workflow.yml"
+          printf 'NOT_RUN\n' > "$evidence/smoke.exit"
+          printf 'NOT_RUN\n' > "$evidence/chart.exit"
+          {
+            printf 'run=%s\nattempt=%s\ndiagnostic=%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA"
+            printf 'target_head=%s\ntarget_tree=%s\nbase=%s\nmerge=%s\nmerge_tree=%s\n' "$TARGET_HEAD" "$TARGET_TREE" "$BASE_HEAD" "$MERGE_SHA" "$MERGE_TREE"
+            printf 'runner_image=%s\nrunner_image_version=%s\n' "${ImageOS:-UNKNOWN}" "${ImageVersion:-UNKNOWN}"
+            uname -srmo
+            cat /etc/os-release
+            date -u +%FT%TZ
+          } > "$evidence/environment.txt"
+
+      - name: Checkout the exact failing merge
+        uses: actions/checkout@v7
+        with:
+          ref: 63928fb4779f2c45390390bcc6e4b3234ff9e1de
+          fetch-depth: 1
+          persist-credentials: false
+          path: fixed
+
+      - name: Verify fixed source and runner family
+        shell: bash
+        working-directory: fixed
+        run: |
+          test "$(git rev-parse HEAD)" = "$MERGE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MERGE_TREE"
+          test "$(git cat-file -p HEAD | sed -n 's/^parent //p' | paste -sd ' ' -)" = "$BASE_HEAD $TARGET_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 26.04
+          test "$(uname -m)" = x86_64
+          git cat-file -p HEAD | sed -n '/^tree /p; /^parent /p' > "$EVIDENCE/checkout.txt"
+
+      - name: Setup exact Node version
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.24.0
+          cache: npm
+          cache-dependency-path: fixed/package-lock.json
+
+      - name: Install frozen dependencies
+        working-directory: fixed
+        timeout-minutes: 3
+        run: npm ci
+
+      - name: Install and verify WebKit
+        working-directory: fixed
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          test "$(node --version)" = v22.24.0
+          node -e 'const p = require("./node_modules/playwright/package.json"); const w = require("./node_modules/playwright-core/browsers.json").browsers.find(x => x.name === "webkit"); console.log(JSON.stringify({playwright:p.version,webkit:w})); if (p.version !== "1.62.1" || w.revision !== "2336" || w.browserVersion !== "26.5") process.exit(1);' >> "$EVIDENCE/environment.txt"
+          { node --version; npm --version; } >> "$EVIDENCE/environment.txt"
+          npx playwright install --with-deps webkit
+
+      - name: Run the original actionability smoke
+        working-directory: fixed
+        shell: bash
+        run: |
+          printf 'timeout -k 10s 120s node chart-actionability-phase-smoke.e2e.js\n' >> "$EVIDENCE/commands.txt"
+          date -u +'%FT%TZ smoke_start' >> "$EVIDENCE/commands.txt"
+          set +e
+          timeout -k 10s 120s node chart-actionability-phase-smoke.e2e.js 2>&1 | tee "$EVIDENCE/smoke.log"
+          status=("${PIPESTATUS[@]}")
+          printf '%s\n' "${status[0]}" > "$EVIDENCE/smoke.exit"
+          date -u +'%FT%TZ smoke_end' >> "$EVIDENCE/commands.txt"
+          if (( status[1] != 0 )); then exit "${status[1]}"; fi
+          exit "${status[0]}"
+
+      - name: Run the full Chart suite with one targeted observer
+        working-directory: fixed
+        shell: bash
+        env:
+          MEMO_NEXUS_E2E_BROWSER: webkit
+        run: |
+          export NODE_OPTIONS="--require=$DIAGNOSTICS/observe-chart.cjs"
+          export MEMO_CHART_OBSERVATION_FILE="$EVIDENCE/events.json"
+          printf 'MEMO_NEXUS_E2E_BROWSER=webkit NODE_OPTIONS=--require=<diagnostics>/observe-chart.cjs timeout -k 10s 900s npm run test:e2e:chart:all\n' >> "$EVIDENCE/commands.txt"
+          date -u +'%FT%TZ chart_start' >> "$EVIDENCE/commands.txt"
+          set +e
+          timeout -k 10s 900s npm run test:e2e:chart:all 2>&1 | tee "$EVIDENCE/chart.log"
+          status=("${PIPESTATUS[@]}")
+          printf '%s\n' "${status[0]}" > "$EVIDENCE/chart.exit"
+          date -u +'%FT%TZ chart_end' >> "$EVIDENCE/commands.txt"
+          if (( status[1] != 0 )); then exit "${status[1]}"; fi
+          exit "${status[0]}"
+
+      - name: Record reach and evidence integrity
+        if: ${{ always() && env.EVIDENCE != '' }}
+        shell: bash
+        run: |
+          cd "$EVIDENCE"
+          {
+            echo "smoke_exit=$(cat smoke.exit)"
+            echo "chart_exit=$(cat chart.exit)"
+            for script in chart-block.e2e.js chart-file-export.e2e.js; do
+              if grep -Fq "[START] Chart E2E script $script" chart.log 2>/dev/null; then
+                echo "$script=REACHED"
+              else
+                echo "$script=NOT_RUN"
+              fi
+            done
+            if grep -qx CHART_OBSERVATION_TARGET_WAIT_REACHED chart.log 2>/dev/null; then
+              echo 'target_wait=REACHED'
+            else
+              echo 'target_wait=NOT_RUN'
+            fi
+            if test -s events.json; then echo 'events=PRESENT'; else echo 'events=NOT_OBTAINED'; fi
+            if test -s target-wait-failed.png; then echo 'failure_screenshot=PRESENT'; else echo 'failure_screenshot=NOT_OBTAINED'; fi
+            echo 'trace=NOT_RUN'
+          } > reach.txt
+          cat reach.txt
+          if git -C "$GITHUB_WORKSPACE/fixed" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            git -C "$GITHUB_WORKSPACE/fixed" status --porcelain --untracked-files=no > tracked-diff.txt
+            git -C "$GITHUB_WORKSPACE/fixed" rev-parse 'HEAD^{tree}' >> checkout.txt
+          fi
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          if (( $(du -sb . | cut -f1) > 16777216 )); then
+            echo 'Evidence exceeds the fixed 16 MiB upload limit'
+            exit 1
+          fi
+          echo 'EVIDENCE_UPLOAD=ok' >> "$GITHUB_ENV"
+          test ! -s tracked-diff.txt
+          if test "$(cat chart.exit)" = 0; then
+            grep -q '"phase": "target wait passed"' events.json
+          fi
+
+      - name: Retain bounded synthetic observation
+        if: ${{ always() && env.EVIDENCE_UPLOAD == 'ok' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: pr505-chart-linux-observation
+          path: ${{ env.EVIDENCE }}
+          if-no-files-found: error
+          retention-days: 7

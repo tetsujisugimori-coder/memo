@@ -1,0 +1,19 @@
+# #505 Chart WebKit bounded observation
+
+## Scope and agreement
+
+Target `0cc87692400388ad8e6c2803bee64446924bbf97`, target tree `1a0e1e51c8ff40408051b4257931d3c7f58d88cd`, base `b919536dd195eda719d276c2046328f6b449f9d3`. Execute the unmodified synthetic test in actual failing merge `63928fb4779f2c45390390bcc6e4b3234ff9e1de`, tree `af0d5566504c9a35c82b8064d019f6863aaded0e`, with both parent IDs checked. See issue #476 comment 8217189392, original run 52680655145 job 163033678509, issue #449 stage 2, #451 and #457. Reuse the independent custody result for the original 26 items. Preserve all old results and holds.
+
+Use one short-lived GitHub-hosted standard x64 Ubuntu 26.04 VM, exact Node 22.24.0, frozen `npm ci`, Playwright 1.62.1 and WebKit 26.5 revision 2336. The original was Ubuntu 26.04.1, image 20261214.36.1. Record the actual OS image; the label cannot pin an image revision, process timing, package mirror state, or machine load. Keep the product's loopback HTTP, CDN stubs, fresh headless browser context, synthetic chart, 1100 x 820 viewport and original 30-second compound wait.
+
+## Order and limits
+
+Only one push to `diagnostics/pr505-chart-linux-20261230` and one attempt-1 job. No retry, other test branch, product branch update or release. Run the original actionability smoke, then `npm run test:e2e:chart:all`. That suite runs the preceding Chart features and stops before `chart-file-export.e2e.js` if `chart-block.e2e.js` fails. The smoke is capped at 120 s and the suite at 900 s, with 10 s to terminate before forced cleanup. Total job maximum 26 min. Stop at environment/checkout mismatch, smoke failure or timeout. Setup failure leaves unstarted tests NOT_RUN, not PASS. A timed-out recorder or cancelled job can leave the final page state NOT_OBTAINED.
+
+Before push, read deployment/run activity and runner availability. The public repository uses standard GitHub-hosted compute, documented as free. Account budget and cutoff settings are UNKNOWN (billing API inaccessible); there is no paid larger runner in the plan. One synthetic artifact capped at 16 MiB before upload, with 7-day GitHub retention. Repository log retention is 90 days. Cancel the identified run with `gh run cancel <run-id> --repo tetsujisugimori-coder/memo` or the run cancel API if scope changes or there is unexpected activity. Wait for the original to finish before downloading, and never use cancellation as a test retry.
+
+## Capture and custody
+
+The external preload activates only for the `chart-multi-series` feature. Record DOM node identity, actual values, focus, warning, item order, events at capture and click-bubble phases, and mutation delivery. Do not override application focus, rAF, waits, input values, or DOM, and do not enable Playwright tracing. A failure screenshot is taken only after the target wait failed. The complete feature recorder is capped at 1000 records and reports dropped rows. Capture after the target wait or at page close if not reached; event timestamps are scoped to the document and mutation times are notification delivery. Observer work can affect timing, and one measured attempt cannot establish equivalence to unobserved runs.
+
+Retrieve the official attempt log ZIP and official synthetic diagnostic artifact ZIP directly from GitHub, record ID, SHA-256, size, UTC/JST expiry and ZIP integrity. Keep these separately from the previously preserved 26 objects. Store in the local work evidence area and the existing owner-only recognized Google Drive case, under a new name. Operational retention through 2027-12-30 end of day JST. Confirm same-operator direct readback, keeping any separate-operator or EAM status explicit. The public-side workflow contains only synthetic fixture diagnostics. Record the result in management issue #476 and read it back. Neither a non-reproduction nor a captured failure alone changes acceptance or authorizes a product patch.
