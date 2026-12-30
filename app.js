@@ -1317,11 +1317,12 @@ let aiAssistantState = {
   requestPurpose: "question",
   referenceMode: AI_REFERENCE_MODES.NONE,
   reference: emptyAiReference(),
-  selectedTextSnapshot: "",
+  selectedTextSnapshot: null,
   specifiedNoteId: null,
   collectionId: null,
   history: []
 };
+let pendingAiTextSelection = null;
 const enqueueAttachmentAddition = createKeyedSerialQueue();
 const pendingAttachmentAdditions = new Map();
 
@@ -9155,6 +9156,7 @@ function scheduleSave({ render = true, typingPerformanceMeasurement: performance
   if (startupRecoveryActive) return;
   const note = currentNote();
   if (!note || isNoteEditorComposing(note.id) || noteConflictStates.get(note.id)?.compositionConflict) return;
+  if (pendingAiTextSelection || aiAssistantState.selectedTextSnapshot) invalidateAiTextSelectionOnEdit();
   if (noteSaveFoundation.isTerminal(note.id)) return;
   const performanceDurations = performanceMeasurement?.durations || null;
   measureTypingPerformanceOperation(performanceDurations, "applyCurrentEditorDraft", () => applyCurrentEditorDraft(note));
@@ -15609,16 +15611,54 @@ function snapshotCurrentNoteReference() {
   });
 }
 
-function snapshotSelectedTextReference() {
+function aiSelectionSource() {
   const note = currentNote();
-  const content = aiAssistantState.selectedTextSnapshot
-    || editor.value.slice(editor.selectionStart, editor.selectionEnd);
+  return {
+    noteId: note && !note.deletedAt && !noteSaveFoundation.isTerminal(note.id) ? note.id : null,
+    noteTitle: titleInput.value,
+    body: editor.value
+  };
+}
+
+function rememberAiTextSelection() {
+  if (document.activeElement !== editor) return;
+  pendingAiTextSelection = window.MemoNexusAiSelectionSnapshot.captureAiSelection({
+    ...aiSelectionSource(),
+    start: editor.selectionStart,
+    end: editor.selectionEnd
+  });
+}
+
+function isCurrentAiSelection(snapshot) {
+  return window.MemoNexusAiSelectionSnapshot.isAiSelectionCurrent(snapshot, aiSelectionSource());
+}
+
+function invalidateAiTextSelectionOnEdit() {
+  if (!isCurrentAiSelection(pendingAiTextSelection)) pendingAiTextSelection = null;
+  if (!isCurrentAiSelection(aiAssistantState.selectedTextSnapshot)) aiAssistantState.selectedTextSnapshot = null;
+  updateAiTargetPreview();
+}
+
+function snapshotSelectedTextReference() {
+  const snapshot = isCurrentAiSelection(pendingAiTextSelection) ? pendingAiTextSelection : null;
+  aiAssistantState.selectedTextSnapshot = snapshot;
+  if (!snapshot) return emptyAiReference();
   return createAiReferenceContext({
     mode: AI_REFERENCE_MODES.SELECTED_TEXT,
-    noteId: note?.id,
-    noteTitle: titleInput.value || note?.title,
-    content
+    noteId: snapshot.noteId,
+    noteTitle: snapshot.noteTitle || "無題メモ",
+    content: snapshot.selectedText
   });
+}
+
+function matchesSelectedAiReference(snapshot, reference) {
+  return aiAssistantState.referenceMode === AI_REFERENCE_MODES.SELECTED_TEXT
+    && aiAssistantState.selectedTextSnapshot === snapshot
+    && isCurrentAiSelection(snapshot)
+    && reference.mode === AI_REFERENCE_MODES.SELECTED_TEXT
+    && reference.noteId === snapshot.noteId
+    && reference.noteTitle === (snapshot.noteTitle || "無題メモ")
+    && reference.content === snapshot.selectedText;
 }
 
 function snapshotSpecifiedNoteReference(noteId) {
@@ -15664,6 +15704,7 @@ function snapshotCollectionReference(collectionId) {
 
 function setAiReferenceMode(mode) {
   aiAssistantState.referenceMode = mode;
+  if (mode !== AI_REFERENCE_MODES.SELECTED_TEXT) aiAssistantState.selectedTextSnapshot = null;
   aiAssistantState.error = "";
   aiAssistantState.specifiedNoteId = mode === AI_REFERENCE_MODES.SPECIFIED_NOTE
     ? aiAssistantState.specifiedNoteId
@@ -15698,9 +15739,6 @@ function openAiAssistant(options = {}) {
   const resume = options.resume === true;
   const mode = options.mode || AI_REFERENCE_MODES.NONE;
   if (!resume) {
-    aiAssistantState.selectedTextSnapshot = mode === AI_REFERENCE_MODES.SELECTED_TEXT
-      ? editor.value.slice(editor.selectionStart, editor.selectionEnd)
-      : "";
     aiPurposeSelect.value = options.purpose || "question";
     if (options.prompt !== undefined) aiInstructionInput.value = options.prompt;
     setAiReferenceMode(mode);
@@ -15720,7 +15758,7 @@ function resetAiAssistantConversation() {
     requestPurpose: "question",
     referenceMode: AI_REFERENCE_MODES.NONE,
     reference: emptyAiReference(),
-    selectedTextSnapshot: "",
+    selectedTextSnapshot: null,
     specifiedNoteId: null,
     collectionId: null,
     history: []
@@ -15931,7 +15969,21 @@ function renderAiChatHistory() {
 }
 
 function updateAiTargetPreview() {
+  if (pendingAiTextSelection && !isCurrentAiSelection(pendingAiTextSelection)) pendingAiTextSelection = null;
   const reference = createAiReferenceContext(aiAssistantState.reference);
+  const selectedMode = aiAssistantState.referenceMode === AI_REFERENCE_MODES.SELECTED_TEXT;
+  aiTargetPreview.dataset.mode = selectedMode ? AI_REFERENCE_MODES.SELECTED_TEXT : reference.mode;
+  if (selectedMode) {
+    const snapshot = aiAssistantState.selectedTextSnapshot;
+    const valid = matchesSelectedAiReference(snapshot, reference);
+    aiTargetPreview.dataset.state = valid ? "ready" : "stale";
+    if (!valid) aiAssistantState.selectedTextSnapshot = null;
+    aiTargetPreview.textContent = valid
+      ? `AIに送信する選択文章（${snapshot.selectedText.length.toLocaleString("ja-JP")}文字）\n元メモ：${reference.noteTitle}\n\n${snapshot.selectedText}`
+      : "本文で文章を選び直し、参照範囲を別の項目に切り替えてから「選択した文章」を選ぶか、機能パレットの「AIへ選択範囲」を押してください。";
+    return;
+  }
+  delete aiTargetPreview.dataset.state;
   const noReferenceText = aiPurposeRequiresReference(aiPurposeSelect.value)
     ? "この用途には参照範囲の選択が必要です。"
     : "送信データにメモのタイトル・本文・選択文章は含まれません。";
@@ -15954,6 +16006,16 @@ async function startAiGeneration() {
   }
   const note = currentNote();
   const reference = createAiReferenceContext(aiAssistantState.reference);
+  const selectedMode = aiAssistantState.referenceMode === AI_REFERENCE_MODES.SELECTED_TEXT;
+  const selectedSnapshot = aiAssistantState.selectedTextSnapshot;
+  const requestBeforeSave = aiAssistantState.requestId;
+  const settingsBeforeSave = aiSettings;
+  if (selectedMode && !matchesSelectedAiReference(selectedSnapshot, reference)) {
+    aiAssistantState.error = "選択文章を取得できませんでした。本文を選び直してください。";
+    aiAssistantState.generation = AI_GENERATION_STATES.ERROR;
+    renderAiUi();
+    return;
+  }
   if (aiTargetSelect.value !== AI_REFERENCE_MODES.NONE && reference.mode === AI_REFERENCE_MODES.NONE) {
     aiAssistantState.error = aiTargetSelect.value === AI_REFERENCE_MODES.SELECTED_TEXT
       ? "選択文章を取得できませんでした。本文で文章を選択してください。"
@@ -16003,6 +16065,16 @@ async function startAiGeneration() {
     return;
   }
   if (note) await flushSave();
+  if (selectedMode) {
+    if (aiAssistantState.requestId !== requestBeforeSave) return;
+    if (aiSettings !== settingsBeforeSave
+        || !matchesSelectedAiReference(selectedSnapshot, createAiReferenceContext(aiAssistantState.reference))) {
+      aiAssistantState.error = "保存中に選択元またはAI設定が変わりました。内容を再確認してください。";
+      aiAssistantState.generation = AI_GENERATION_STATES.ERROR;
+      renderAiUi();
+      return;
+    }
+  }
   const requestId = aiAssistantState.requestId + 1;
   const referenceSnapshot = aiReferenceSnapshot(reference);
   const userMessage = { role: "user", content: question, reference: referenceSnapshot, sentAt: Date.now() };
@@ -16026,6 +16098,7 @@ async function startAiGeneration() {
     for await (const event of adapter.generate({
       model: aiSettings.selectedModel,
       messages,
+      preserveSystemWhitespace: selectedMode,
       signal: aiAbortController.signal,
       timeoutMs: aiSettings.timeoutMs
     })) {
@@ -19377,8 +19450,13 @@ editor.addEventListener("dragover", (event) => {
 });
 editor.addEventListener("drop", handleEditorAttachmentDrop);
 titleInput.addEventListener("input", handleTitleTypingInput);
+titleInput.addEventListener("input", invalidateAiTextSelectionOnEdit);
 editor.addEventListener("input", handleEditorTypingInput);
+editor.addEventListener("input", invalidateAiTextSelectionOnEdit);
 editor.addEventListener("select", rememberEditorSelectionRange);
+for (const type of ["select", "keyup", "pointerup", "touchend"]) {
+  editor.addEventListener(type, rememberAiTextSelection);
+}
 editor.addEventListener("select", () => {
   resetEditorCaretIdle();
   updateAiTargetPreview();

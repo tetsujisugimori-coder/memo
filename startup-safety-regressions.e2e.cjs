@@ -52,8 +52,40 @@ test.after(async () => {
 
 async function appPage(context) {
   const page = await context.newPage();
-  await page.goto(origin + "/index.html");
-  await page.waitForFunction(() => Boolean(db) && localSaveConfigVerified);
+  const startupErrors = [];
+  const recordResourceError = (request, reason) => {
+    if (["document", "script", "stylesheet"].includes(request.resourceType())) {
+      startupErrors.push(`${new URL(request.url()).pathname} ${reason}`);
+    }
+  };
+  const onPageError = error => startupErrors.push(`${error.name}: ${error.message}`);
+  const onRequestFailed = request => recordResourceError(request, request.failure()?.errorText);
+  const onResponse = response => {
+    if (response.status() >= 400) recordResourceError(response.request(), `HTTP ${response.status()}`);
+  };
+  page.on("pageerror", onPageError);
+  page.on("requestfailed", onRequestFailed);
+  page.on("response", onResponse);
+  try {
+    const response = await page.goto(origin + "/index.html", { waitUntil: "domcontentloaded" });
+    assert.ok(response?.ok(), `App document returned ${response?.status() ?? "no response"}`);
+    await page.waitForFunction(() => {
+      try {
+        return Boolean(db) && localSaveConfigVerified;
+      } catch (error) {
+        if (!(error instanceof ReferenceError)) throw error;
+        return false;
+      }
+    });
+  } catch (error) {
+    const details = startupErrors.length ? ` (${startupErrors.join(", ")})` : "";
+    const reason = String(error).split("\n", 1)[0];
+    throw new Error(`Memo Nexus did not become ready at ${page.url()}: ${reason}${details}`, { cause: error });
+  } finally {
+    page.off("response", onResponse);
+    page.off("requestfailed", onRequestFailed);
+    page.off("pageerror", onPageError);
+  }
   return page;
 }
 
