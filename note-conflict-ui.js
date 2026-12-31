@@ -33,7 +33,9 @@
         section.dataset.requestId = draft.requestId;
         const notice = document.createElement("p");
         notice.setAttribute("role", "alert");
-        notice.textContent = state.preserved && missing
+        notice.textContent = state.preserved && draft.webClipRetry && !missing
+          ? "再クリップの変更を停止しました。取り込もうとした本文は確認・書出しできます。"
+          : state.preserved && missing
           ? "このメモは完全削除されています。原稿はブラウザ内に保全済みです。原稿全文を書き出して回復してください。"
           : state.preserved
           ? "別のタブでこのメモが更新されました。通常保存を停止しました。原稿はブラウザ内に保全済みです。再読込後もここから回復できます。"

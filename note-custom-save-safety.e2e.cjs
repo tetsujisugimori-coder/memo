@@ -88,7 +88,7 @@ async function write(page, writer, fixture) {
         clipMode: "page", capturedAt: "2026-12-31T00:00:00.000Z",
         images: [{ token: "web-clip-image-1", status: "ready", selected: true, dataBase64: fixture.png,
           mimeType: "image/png", size: fixture.size, fileName: "fictional.png", alt: "fictional" }]
-      }, { type: "web-clip" }, group, currentNote());
+      }, { type: "web-clip" }, group, globalThis.testSelectedClipTarget || currentNote());
       return { ok: true };
     } catch (error) { return { ok: false, code: error.code, message: error.message }; }
   }, { writer, fixture, group });
@@ -115,6 +115,11 @@ for (const writer of ["webclip", "collection"]) {
       assert.match(recoveries[0].body, /CLIP_TEXT/);
       assert.doesNotMatch(recoveries[0].body, /attachment:/);
       assert.equal(await stale.locator("[data-memo-conflict-resume]").isDisabled(), true);
+      await stale.reload({ waitUntil: "commit" });
+      await appReady(stale);
+      await stale.evaluate((id) => openNote(id), fixture.id);
+      const retry = await write(stale, writer, fixture);
+      assert.equal(retry.ok, true, retry.message);
     }
   });
 
@@ -125,6 +130,11 @@ for (const writer of ["webclip", "collection"]) {
     const before = await read(page, fixture.id);
     const result = await write(page, writer, fixture);
     assert.equal(result.ok, true, result.message);
+    const committed = await read(page, fixture.id);
+    if (writer === "webclip") {
+      const asset = committed.attachments.find((row) => row.source === "web-clip");
+      assert.ok(committed.note.body.includes(asset.id), JSON.stringify(committed.note));
+    }
     await page.reload({ waitUntil: "commit" });
     await appReady(page);
     const after = await read(page, fixture.id);
@@ -136,7 +146,7 @@ for (const writer of ["webclip", "collection"]) {
       assert.notEqual(replacement.id, fixture.previous);
       assert.equal(replacement.memoId, fixture.id);
       assert.deepEqual(replacement.bytes, before.attachments.find((row) => row.id === fixture.previous).bytes);
-      assert.ok(after.note.body.includes(replacement.id));
+      assert.ok(after.note.body.includes(replacement.id), JSON.stringify(after.note));
     } else {
       assert.equal(after.folder, undefined);
       assert.equal(after.note.collectionId, "system-unclassified");
@@ -163,6 +173,33 @@ test("a stale tab cannot move a memo into a collection deleted by another tab", 
   }, { id: memo.id, group });
   assert.match(message, /移動先コレクションが削除されました/);
   assert.deepEqual(await read(first, memo.id), before);
+});
+
+test("a Web Clip proposal rejects the old selection even after the editor adopts a newer base", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), first = await open(), fixture = await seed(first), second = await open();
+  await second.evaluate(() => { globalThis.testSelectedClipTarget = structuredClone(currentNote()); });
+  await first.locator("#editor").fill(body);
+  await saved(first, fixture.id, body);
+  await second.waitForFunction((body) => editor.value === body && noteSaveBases.get(currentId).body === body, body);
+  const before = await read(first, fixture.id);
+  const result = await write(second, "webclip", fixture);
+  assert.equal(result.code, "NOTE_SAVE_CONFLICT", JSON.stringify(result));
+  assert.deepEqual(await read(first, fixture.id), before);
+});
+
+test("pagehide preserves a later draft during terminal deletion even after the same revision was mirrored", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), page = await open();
+  const mirror = await page.evaluate(async (body) => {
+    const id = currentId;
+    editor.value = "fictional earlier draft";
+    applyCurrentEditorDraft(currentNote());
+    forceFlushDraftMirror();
+    await handleMemoSyncMessage({ type: "memo-permanent-delete-started", memoIds: [id], deletionId: "fictional-delete" });
+    editor.value = body;
+    window.dispatchEvent(new PageTransitionEvent("pagehide"));
+    return JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY)).body;
+  }, body);
+  assert.equal(mirror, body);
 });
 
 async function assertExport(page, id) {

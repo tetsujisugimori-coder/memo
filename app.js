@@ -1111,6 +1111,7 @@ const noteConflictOwnerId = (() => {
 let noteConflictUi = null;
 let noteConflictRenderSequence = 0;
 let deletedDraftSelection = null;
+let webClipDraftSelection = null;
 const failedDeletedDraftRecoveries = new Map();
 // 入力時は解析せず変更前本文の参照だけを保持し、リンク増加判定は保存成功側で行います。
 const noteSaveBeforeBodies = new Map();
@@ -2566,9 +2567,16 @@ function noteConflictUiError(error) {
 }
 
 async function chooseConflictDraft(draft) {
+  if (draft.webClipRetry) {
+    webClipDraftSelection = { recovery: await noteConflictStore.readRecovery(db, draft.requestId), preserved: true };
+    deletedDraftSelection = null;
+    await renderNoteConflictUi();
+    return;
+  }
   const failed = failedDeletedDraftRecoveries.get(draft.requestId);
   if (failed || !(await getStoredNoteSnapshots([draft.noteId])).has(draft.noteId)) {
     deletedDraftSelection = failed || { recovery: await noteConflictStore.readRecovery(db, draft.requestId), preserved: true };
+    webClipDraftSelection = null;
     await renderNoteConflictUi();
     return;
   }
@@ -2579,6 +2587,7 @@ async function chooseConflictDraft(draft) {
   const recovery = await noteConflictStore.readRecovery(db, draft.requestId);
   if (draft.noteId !== currentId) return;
   deletedDraftSelection = null;
+  webClipDraftSelection = null;
   noteConflictStates.set(draft.noteId, { recovery, preserved: true });
   await renderNoteConflictUi();
 }
@@ -2650,7 +2659,7 @@ async function renderNoteConflictUi() {
   const committed = stored.get(noteId);
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
   if (committed && !noteConflictStates.has(noteId) && !noteConflictResolutions.has(noteId)) {
-    const owned = drafts.find((draft) => draft.noteId === noteId && draft.ownerId === noteConflictOwnerId);
+    const owned = drafts.find((draft) => !draft.webClipRetry && draft.noteId === noteId && draft.ownerId === noteConflictOwnerId);
     if (owned) noteConflictStates.set(noteId, { recovery: await noteConflictStore.readRecovery(db, owned.requestId), preserved: true });
   }
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
@@ -2666,7 +2675,8 @@ async function renderNoteConflictUi() {
   const selected = deletedDraftSelection;
   const selectionId = selected?.recovery.draft.noteId;
   const showDeleted = selected && !stored.has(selectionId) && (!isPopoutWindow || selectionId === noteId);
-  const display = showDeleted ? selected : state;
+  const selectedClip = webClipDraftSelection?.recovery.draft.noteId === noteId ? webClipDraftSelection : null;
+  const display = showDeleted ? selected : selectedClip || state;
   noteConflictUi.render({ noteId: showDeleted ? selectionId : noteId, state: display, drafts,
     committed: showDeleted ? null : committed, missing: showDeleted || !committed, editing: noteConflictResolutions.has(noteId) });
   return Boolean(display || drafts.length);
@@ -4492,12 +4502,14 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
 
 function updateNotesTransaction(items, {
   markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
-  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null, webClipDraftBody = null
+  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null,
+  webClipDraftBody = null, webClipBase = null
 } = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
     let validationError = null;
     const recoveries = new Map(), observed = new Map();
+    const baseFor = (noteId) => webClipBase?.id === noteId ? webClipBase : noteSaveBases.get(noteId);
     let conflictDetected = false;
     let firstConflict = null;
     const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE];
@@ -4514,7 +4526,7 @@ function updateNotesTransaction(items, {
       const prepareChecked = (note, stored) => {
         if (localCandidate) assertLocalChoiceBase(stored, localCandidate.base);
         observed.set(note.id, stored);
-        if (!noteConflictStore.matches(noteSaveBases.get(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
+        if (!noteConflictStore.matches(baseFor(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
           conflictDetected = true;
           firstConflict ||= note;
           return note;
@@ -4532,7 +4544,7 @@ function updateNotesTransaction(items, {
           if (conflictDetected) {
             for (const note of items) {
               const draft = webClipDraftBody === null ? note : { ...note, body: webClipDraftBody };
-              const records = noteConflictStore.conflictRecords(draft, noteSaveBases.get(note.id), observed.get(note.id), noteConflictAttemptId(draft), noteConflictOwnerId);
+              const records = noteConflictStore.conflictRecords(draft, baseFor(note.id), observed.get(note.id), noteConflictAttemptId(draft), noteConflictOwnerId);
               if (webClipDraftBody !== null) records.draft.webClipRetry = true;
               recoveries.set(note.id, records);
               noteConflictStore.stageRecovery(transaction, records, abortWithValidationError);
@@ -4672,6 +4684,11 @@ function flushDraftMirror(noteId = currentId) {
 
 function forceFlushDraftMirror(noteId = currentId) {
   const note = noteForSave(noteId);
+  if (note && noteId === currentId && noteSaveFoundation.isTerminal(noteId) && !isNoteEditorComposing(noteId)
+    && (note.body !== editor.value || note.title !== titleInput.value)) {
+    // A terminal delete blocks normal revision advances while the editor may still receive input.
+    globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(noteId);
+  }
   return globalThis.MemoNexusDraftMirrorScheduler?.forceFlush(noteId, note?.revision) || false;
 }
 
@@ -6503,6 +6520,7 @@ function webClipImageSourceMetadata(image, capturedAt, extra = {}) {
 
 async function createWebClipNoteWithImages(title, clip, source, collectionId, existingNote = null) {
   const memoId = existingNote?.id || crypto.randomUUID();
+  const webClipBase = existingNote ? cloneNoteSnapshot(noteStoredSnapshots.get(existingNote) || existingNote) : null;
   const replacements = new Map();
   const prepared = [];
   const sourceImages = [];
@@ -6576,6 +6594,7 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
       const writeWebClipTransaction = (snapshots) => updateNotesTransaction(snapshots, {
         preserveStoredCodexThread: true,
         additionalStores: [ATTACHMENT_STORE_NAME],
+        webClipBase,
         webClipDraftBody: prepared.length ? replaceWebClipImageMarkers(buildWebClipMarkdown(clip), new Map(), clip.images) : null,
         stageSideEffects: (transaction, abort) => {
           const attachments = transaction.objectStore(ATTACHMENT_STORE_NAME);
@@ -6596,7 +6615,7 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
         note.source = { ...note.source, ...source, webClipVersion: 3, images: sourceImages };
         note.bodyUpdatedAt = new Date().toISOString();
         note.updatedAt = new Date().toISOString();
-      }, writeWebClipTransaction);
+      }, writeWebClipTransaction, { applyCommittedChangesWhenDirty: false, syncCurrentEditorAfterBatch: true });
       if (!results.length) throw new Error("更新対象のメモが見つかりません。対象を選び直してください。");
       return noteForSave(memoId);
     }
@@ -8626,6 +8645,15 @@ function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, r
 
 function handleNoteSaveError(request, error) {
   if (error?.recoveries?.has(request.noteId)) error = { ...error, recovery: error.recoveries.get(request.noteId) };
+  if (error?.recovery?.draft.webClipRetry) {
+    if (request.noteId === currentId) {
+      webClipDraftSelection = { recovery: error.recovery, preserved: error.preserved };
+      setSaveStatus(error.preserved ? "conflict" : "preservation-error");
+      ensureNoteConflictUi()?.render({ noteId: request.noteId, state: webClipDraftSelection,
+        drafts: error.preserved ? [error.recovery.draft] : [], committed: error.recovery.receipt.committedSnapshot });
+    }
+    return;
+  }
   if (error?.conflictDetected && error.recovery) {
     const previous = noteConflictStates.get(request.noteId);
     const previousRevision = previous?.recovery.draft.snapshot.revision ?? -1;
