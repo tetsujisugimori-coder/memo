@@ -46,7 +46,7 @@
           if (!existing.result) { recovery.add(record); return; }
           const previous = existing.result;
           const fields = slot === "draft"
-            ? ["id", "schemaVersion", "kind", "noteId", "requestId", "body", "title", "baseBody", "baseRevision", "parentRequestId"]
+            ? ["id", "schemaVersion", "kind", "noteId", "requestId", "body", "title", "baseBody", "baseRevision", "parentRequestId", "webClipRetry"]
             : ["id", "schemaVersion", "kind", "noteId", "requestId", "expectedRevision", "attemptedBody"];
           if (!fields.every((field) => previous[field] === record[field])
             || (slot === "draft" ? !["id", "body", "title", "revision"].every((field) => previous.snapshot?.[field] === record.snapshot?.[field])

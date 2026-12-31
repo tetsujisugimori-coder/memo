@@ -69,10 +69,12 @@
         resume.type = "button";
         resume.setAttribute("data-memo-conflict-resume", "");
         resume.textContent = "この原稿を再編集する";
-        resume.disabled = !state.preserved || missing;
+        resume.disabled = !state.preserved || missing || Boolean(draft.webClipRetry);
         resume.onclick = () => run(() => onResume(draft));
         const hint = document.createElement("p");
-        hint.textContent = missing && state.preserved
+        hint.textContent = draft.webClipRetry && !missing
+          ? "画像付きの再クリップはWebクリップの確認画面からやり直してください。"
+          : missing && state.preserved
           ? "原稿全文を書き出してください。"
           : state.preserved
           ? "再編集は最新の保存内容を基準に開始します。自動統合は行いません。内容を確認して保存してください。再び更新があれば保存を停止します。保全した原稿は自動削除しません。"

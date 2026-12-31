@@ -32,10 +32,18 @@ async function isolated(t) {
     if (new URL(route.request().url()).origin === origin) return route.continue();
     return route.fulfill({ status: 200, body: "" });
   });
-  return async (path = "") => {
+  return async (path = "", { missMemoSync = false } = {}) => {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
     page.on("dialog", (dialog) => dialog.accept());
+    if (missMemoSync) {
+      await page.addInitScript(() => {
+        const add = BroadcastChannel.prototype.addEventListener;
+        BroadcastChannel.prototype.addEventListener = function (type, ...args) {
+          if (this.name !== "memo-nexus-sync" || type !== "message") add.call(this, type, ...args);
+        };
+      });
+    }
     await openApp(page, `${origin}/index.html${path}`);
     return page;
   };
@@ -55,7 +63,7 @@ async function seed(page) {
     previous.source = { type: "web-clip" };
     const manual = await prepareAttachmentFile(image, "image", currentId);
     await putAttachments([previous, manual]);
-    return { id: currentId, previous: previous.id, manual: manual.id, png: canvas.toDataURL("image/png").split(",")[1] };
+    return { id: currentId, previous: previous.id, manual: manual.id, size: blob.size, png: canvas.toDataURL("image/png").split(",")[1] };
   }, group);
 }
 
@@ -79,7 +87,7 @@ async function write(page, writer, fixture) {
         selection: "CLIP_TEXT\n\n<!-- memo-nexus:web-clip-image:web-clip-image-1 -->",
         clipMode: "page", capturedAt: "2026-12-31T00:00:00.000Z",
         images: [{ token: "web-clip-image-1", status: "ready", selected: true, dataBase64: fixture.png,
-          mimeType: "image/png", fileName: "fictional.png", alt: "fictional" }]
+          mimeType: "image/png", size: fixture.size, fileName: "fictional.png", alt: "fictional" }]
       }, { type: "web-clip" }, group, currentNote());
       return { ok: true };
     } catch (error) { return { ok: false, code: error.code, message: error.message }; }
@@ -89,9 +97,9 @@ async function write(page, writer, fixture) {
 for (const writer of ["webclip", "collection"]) {
   test(`${writer} rejects a stale revision without updating the note or its side stores`, { timeout: 30000 }, async (t) => {
     const open = await isolated(t), first = await open(), fixture = await seed(first);
-    const stale = await open();
+    const stale = await open("", { missMemoSync: true });
     // Model a tab that missed a notification while preserving actual writers and IndexedDB.
-    const base = await stale.evaluate(() => { memoSyncChannel.close(); return noteSaveBases.get(currentId).revision; });
+    const base = await stale.evaluate(() => noteSaveBases.get(currentId).revision);
     await first.locator("#editor").fill(body);
     const prior = await saved(first, fixture.id, body);
     assert.ok(prior.stored.revision > base);
@@ -100,6 +108,14 @@ for (const writer of ["webclip", "collection"]) {
     assert.equal(result.code, "NOTE_SAVE_CONFLICT", JSON.stringify(result));
     assert.deepEqual(await read(first, fixture.id), before);
     assert.notEqual(await stale.locator("#browserSaveStatusBtn").getAttribute("data-state"), "saved");
+    if (writer === "webclip") {
+      const recoveries = await stale.evaluate((id) => noteConflictStore.readDrafts(db, id), fixture.id);
+      assert.equal(recoveries.length, 1);
+      assert.equal(recoveries[0].webClipRetry, true);
+      assert.match(recoveries[0].body, /CLIP_TEXT/);
+      assert.doesNotMatch(recoveries[0].body, /attachment:/);
+      assert.equal(await stale.locator("[data-memo-conflict-resume]").isDisabled(), true);
+    }
   });
 
   test(`${writer} success is readable with the note and all side effects after reload`, { timeout: 30000 }, async (t) => {
@@ -127,10 +143,27 @@ for (const writer of ["webclip", "collection"]) {
       assert.equal(after.note.body, text);
       assert.deepEqual(after.attachments, before.attachments);
     }
+    await page.evaluate((id) => openNote(id), fixture.id);
     await page.locator("#editor").fill("ordinary edit after reload");
     await saved(page, fixture.id, "ordinary edit after reload");
   });
 }
+
+test("a stale tab cannot move a memo into a collection deleted by another tab", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), first = await open();
+  await seed(first);
+  const memo = await first.evaluate(() => createNote("fictional outside memo", "outside"));
+  const stale = await open("", { missMemoSync: true });
+  await first.evaluate((id) => deleteCollectionSafely(id), group);
+  const before = await read(first, memo.id);
+  assert.equal(before.folder, undefined);
+  const message = await stale.evaluate(async ({ id, group }) => {
+    try { await moveMemosToCollection([id], group); } catch (error) { return error.message; }
+    return "";
+  }, { id: memo.id, group });
+  assert.match(message, /移動先コレクションが削除されました/);
+  assert.deepEqual(await read(first, memo.id), before);
+});
 
 async function assertExport(page, id) {
   const list = page.locator("#noteConflictHost details");
@@ -201,4 +234,20 @@ test("startup preserves even an aged mirror for a tombstoned memo and allows pop
   await assertExport(page, id);
   const popout = await open(`?popout=${encodeURIComponent(id)}`);
   await assertExport(popout, id);
+});
+
+test("full deletion rejects a stale trash selection after another tab restores the memo", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), first = await open(), fixture = await seed(first);
+  await first.evaluate((id) => moveMemosToTrash([id]), fixture.id);
+  const stale = await open("", { missMemoSync: true });
+  assert.ok(await stale.evaluate((id) => noteForSave(id)?.deletedAt, fixture.id));
+  await first.evaluate((id) => restoreMemos([id]), fixture.id);
+  const before = await read(first, fixture.id);
+  assert.equal(before.note.deletedAt, null);
+  const error = await stale.evaluate(async (id) => {
+    try { await permanentlyDeleteMemos([id]); } catch (error) { return error.message; }
+    return "";
+  }, fixture.id);
+  assert.match(error, /完全削除の対象が変更されました/);
+  assert.deepEqual(await read(first, fixture.id), before);
 });

@@ -2584,6 +2584,7 @@ async function chooseConflictDraft(draft) {
 }
 
 async function resumeConflictDraft(draft) {
+  if (draft.webClipRetry) throw new Error("画像付きの再クリップはWebクリップの確認画面からやり直してください。");
   if (draft.noteId !== currentId) return;
   await noteSaveFoundation.whenIdle(draft.noteId);
   if (draft.noteId !== currentId) return;
@@ -4491,7 +4492,7 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
 
 function updateNotesTransaction(items, {
   markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
-  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null
+  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null, webClipDraftBody = null
 } = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
@@ -4530,7 +4531,9 @@ function updateNotesTransaction(items, {
         try {
           if (conflictDetected) {
             for (const note of items) {
-              const records = noteConflictStore.conflictRecords(note, noteSaveBases.get(note.id), observed.get(note.id), noteConflictAttemptId(note), noteConflictOwnerId);
+              const draft = webClipDraftBody === null ? note : { ...note, body: webClipDraftBody };
+              const records = noteConflictStore.conflictRecords(draft, noteSaveBases.get(note.id), observed.get(note.id), noteConflictAttemptId(draft), noteConflictOwnerId);
+              if (webClipDraftBody !== null) records.draft.webClipRetry = true;
               recoveries.set(note.id, records);
               noteConflictStore.stageRecovery(transaction, records, abortWithValidationError);
             }
@@ -4622,6 +4625,14 @@ function saveCurrentDraftMirror(noteId = currentId) {
   const compositionConflict = noteConflictStates.get(noteId)?.compositionConflict
     ? noteConflictStates.get(noteId).recovery.draft : null;
 
+  if (!composing && !compositionConflict && !noteSaveFoundation.isDirty(noteId)
+    && editor.value === note.body && titleInput.value === note.title) {
+    try {
+      const previous = JSON.parse(localStorage.getItem?.(DRAFT_STORAGE_KEY) || "null");
+      if (previous && (previous.id !== noteId || previous.body !== note.body || previous.title !== note.title)) return false;
+    } catch (error) { console.warn("Draft mirror read failed", error); }
+  }
+
   const now = Date.now();
   const draft = {
     id: note.id,
@@ -4660,7 +4671,6 @@ function flushDraftMirror(noteId = currentId) {
 }
 
 function forceFlushDraftMirror(noteId = currentId) {
-  if (!noteSaveFoundation.isDirty(noteId) || noteSaveFoundation.isTerminal(noteId)) return false;
   const note = noteForSave(noteId);
   return globalThis.MemoNexusDraftMirrorScheduler?.forceFlush(noteId, note?.revision) || false;
 }
@@ -6559,9 +6569,14 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
 
   try {
     if (existingNote) {
+      if ((memoId === currentId && isNoteEditorComposing(memoId))
+        || (noteSaveFoundation.isDirty(memoId) && !noteConflictStates.has(memoId))) {
+        throw new Error("対象メモに未保存の編集があります。先に保存してから再クリップしてください。");
+      }
       const writeWebClipTransaction = (snapshots) => updateNotesTransaction(snapshots, {
         preserveStoredCodexThread: true,
         additionalStores: [ATTACHMENT_STORE_NAME],
+        webClipDraftBody: prepared.length ? replaceWebClipImageMarkers(buildWebClipMarkdown(clip), new Map(), clip.images) : null,
         stageSideEffects: (transaction, abort) => {
           const attachments = transaction.objectStore(ATTACHMENT_STORE_NAME);
           const previous = attachments.index("memoId").getAll(memoId);
@@ -17906,10 +17921,21 @@ async function moveMemosToCollection(memoIds, collectionId) {
   if (!targets.length) return;
   const now = Date.now();
   const targetIds = targets.map((note) => note.id);
-  await mutateNotesAtomically(targetIds, (note) => {
+  const writeMove = (snapshots) => updateNotesTransaction(snapshots, {
+    preserveStoredCodexThread: true,
+    additionalStores: [COLLECTION_STORE_NAME],
+    stageSideEffects: (transaction, abort) => {
+      const destination = transaction.objectStore(COLLECTION_STORE_NAME).get(collectionId);
+      destination.onsuccess = () => {
+        if (!destination.result) abort(new Error("移動先コレクションが削除されました。再読み込みしてください。"));
+      };
+    }
+  });
+  const results = await mutateNotesAtomically(targetIds, (note) => {
     note.collectionId = collectionId;
     note.updatedAt = now;
-  }, undefined, { invalidateTermRelations: false, render: "none" });
+  }, writeMove, { invalidateTermRelations: false, render: "none" });
+  if (!results.length) return;
   selectedMemoIds = new Set(targetIds);
   expandedCollectionIds.add(collectionId);
   renderAll();
@@ -17956,7 +17982,7 @@ async function restoreMemos(memoIds) {
 }
 
 async function permanentlyDeleteMemos(memoIds) {
-  const targets = memoIds.map((id) => noteForSave(id)).filter((note) => note?.deletedAt);
+  const targets = [...new Set(memoIds)].map((id) => noteForSave(id)).filter((note) => note?.deletedAt);
   if (!targets.length || !confirm(`${targets.length}件を完全に削除しますか？\nこの操作は元に戻せません。`)) return;
   targets.forEach((note) => {
     globalThis.MemoNexusTypingDerivedUiScheduler?.cancelNote(note.id);
@@ -17968,26 +17994,42 @@ async function permanentlyDeleteMemos(memoIds) {
     deletedAt: new Date().toISOString(),
     source: "memo-nexus"
   };
+  const expected = new Map(targets.map((note) => [note.id, {
+    deletedAt: note.deletedAt, base: noteSaveBases.get(note.id)
+  }]));
   if (targetIds.includes(currentId)) applyCurrentEditorDraft(currentNote());
   targetIds.forEach(clearScheduledNoteSave);
   const deletion = noteSaveFoundation.runTerminalDelete(targetIds, () => new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
       const noteStore = transaction.objectStore(STORE_NAME);
-      const attachmentIndex = transaction.objectStore(ATTACHMENT_STORE_NAME).index("memoId");
-      putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
-      targets.forEach((note) => {
-        noteStore.delete(note.id);
-        const request = attachmentIndex.openKeyCursor(IDBKeyRange.only(note.id));
-        request.onsuccess = () => {
-          const cursor = request.result;
-          if (!cursor) return;
-          transaction.objectStore(ATTACHMENT_STORE_NAME).delete(cursor.primaryKey);
-          cursor.continue();
-        };
-      });
+      const attachments = transaction.objectStore(ATTACHMENT_STORE_NAME);
+      let failure;
+      const abort = (error) => { failure = error; transaction.abort(); };
+      prepareNoteSnapshotsInTransaction(noteStore, targets, { prepareStoredNote: (note, stored) => {
+        const selection = expected.get(note.id);
+        if (!stored?.deletedAt || stored.deletedAt !== selection.deletedAt
+          || !noteConflictStore.matches(selection.base, stored, note.id)) {
+          throw new Error("完全削除の対象が変更されました。ゴミ箱を再読み込みして確認してください。");
+        }
+        return stored;
+      } }, () => {
+        try {
+          putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
+          targets.forEach((note) => {
+            noteStore.delete(note.id);
+            const request = attachments.index("memoId").openKeyCursor(IDBKeyRange.only(note.id));
+            request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) return;
+              attachments.delete(cursor.primaryKey);
+              cursor.continue();
+            };
+          });
+        } catch (error) { abort(error); }
+      }, abort);
       transaction.oncomplete = resolve;
-      transaction.onerror = () => reject(noteTransactionError(transaction, "完全削除に失敗しました"));
-      transaction.onabort = () => reject(noteTransactionError(transaction, "完全削除を安全のため中止しました"));
+      transaction.onerror = () => { failure ||= noteTransactionError(transaction, "完全削除に失敗しました"); };
+      transaction.onabort = () => reject(failure || noteTransactionError(transaction, "完全削除を安全のため中止しました"));
     }), tombstone);
   notifyPermanentDelete("started", targetIds, tombstone);
   try {
