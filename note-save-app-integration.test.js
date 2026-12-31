@@ -635,7 +635,7 @@ function createHarness({
           title: draft.title, body: draft.body, currentIdAtWrite: currentId });
       }
     };
-    ${sourceBetween("function saveCurrentDraftMirror(", "function scheduleDraftMirror(")}
+    ${sourceBetween("let lastReplaceableDraftMirror", "function scheduleDraftMirror(")}
     const draftMirrorScheduler = createDraftMirrorScheduler({
       delay: 200,
       setTimer: setDraftTimeout,

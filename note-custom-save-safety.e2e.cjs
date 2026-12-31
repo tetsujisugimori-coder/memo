@@ -78,20 +78,26 @@ async function read(page, id) {
   }, { id, group });
 }
 
+const clipUrl = "https://example.invalid/fixture";
+
+function clipFor(fixture) {
+  return {
+    title: "Fictional clip", url: clipUrl, host: "example.invalid",
+    selection: "CLIP_TEXT\n\n<!-- memo-nexus:web-clip-image:web-clip-image-1 -->",
+    clipMode: "page", capturedAt: "2026-12-31T00:00:00.000Z",
+    images: [{ token: "web-clip-image-1", status: "ready", selected: true, dataBase64: fixture.png,
+      mimeType: "image/png", size: fixture.size, fileName: "fictional.png", alt: "fictional" }]
+  };
+}
+
 async function write(page, writer, fixture) {
-  return page.evaluate(async ({ writer, fixture, group }) => {
+  return page.evaluate(async ({ writer, clip, group }) => {
     try {
       if (writer === "collection") await deleteCollectionSafely(group);
-      else await createWebClipNoteWithImages("Fictional clip", {
-        title: "Fictional clip", url: "https://example.invalid/fixture", host: "example.invalid",
-        selection: "CLIP_TEXT\n\n<!-- memo-nexus:web-clip-image:web-clip-image-1 -->",
-        clipMode: "page", capturedAt: "2026-12-31T00:00:00.000Z",
-        images: [{ token: "web-clip-image-1", status: "ready", selected: true, dataBase64: fixture.png,
-          mimeType: "image/png", size: fixture.size, fileName: "fictional.png", alt: "fictional" }]
-      }, { type: "web-clip" }, group, globalThis.testSelectedClipTarget || currentNote());
+      else await createWebClipNoteWithImages(clip.title, clip, { type: "web-clip" }, group, globalThis.testSelectedClipTarget || currentNote());
       return { ok: true };
     } catch (error) { return { ok: false, code: error.code, message: error.message }; }
-  }, { writer, fixture, group });
+  }, { writer, clip: clipFor(fixture), group });
 }
 
 for (const writer of ["webclip", "collection"]) {
@@ -173,6 +179,58 @@ test("a stale tab cannot move a memo into a collection deleted by another tab", 
   }, { id: memo.id, group });
   assert.match(message, /移動先コレクションが削除されました/);
   assert.deepEqual(await read(first, memo.id), before);
+});
+
+test("same-URL reclip rolls back an aborted attachment replacement and can retry in the dialog", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), page = await open(), fixture = await seed(page);
+  await page.evaluate(async (url) => {
+    await mutateNotesAtomically([currentId], (note) => {
+      note.source = { type: "web-clip", url, retained: "existing metadata" };
+      note.isFlagged = true;
+    });
+  }, clipUrl);
+  const previous = await read(page, fixture.id);
+  await page.evaluate((clip) => {
+    openWebClipDialog(clip);
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (row, ...args) {
+      const request = put.call(this, row, ...args);
+      if (this.name === ATTACHMENT_STORE_NAME && row.source?.type === "web-clip") {
+        IDBObjectStore.prototype.put = put;
+        request.addEventListener("success", () => {
+          window.testAbortedClip = true;
+          this.transaction.abort();
+        }, { once: true });
+      }
+      return request;
+    };
+  }, clipFor(fixture));
+  assert.equal(await page.locator('#webClipDialog input[name="webClipSaveMode"][value="update"]').isChecked(), true);
+  await page.locator("#saveWebClipBtn").click();
+  await page.waitForFunction(() => window.testAbortedClip && !webClipSaveInProgress);
+  assert.equal(await page.locator("#webClipDialog").isVisible(), true);
+  assert.equal(await page.locator("#webClipReceivedStatus").getAttribute("data-outcome"), "failure");
+  assert.match(await page.locator("#webClipSelection").inputValue(), /CLIP_TEXT/);
+  assert.deepEqual(await read(page, fixture.id), previous);
+
+  await page.locator("#saveWebClipBtn").click();
+  await page.locator("#webClipDialog").waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => currentId), fixture.id);
+  await page.reload({ waitUntil: "commit" });
+  await appReady(page);
+  const after = await read(page, fixture.id);
+  assert.ok(after.note.revision > previous.note.revision);
+  assert.match(after.note.body, /CLIP_TEXT/);
+  assert.equal(after.note.collectionId, previous.note.collectionId);
+  assert.equal(after.note.isFlagged, previous.note.isFlagged);
+  assert.equal(after.note.source.retained, previous.note.source.retained);
+  assert.equal(after.note.source.url, clipUrl);
+  assert.equal(after.attachments.some((row) => row.id === fixture.previous), false);
+  assert.deepEqual(after.attachments.find((row) => row.id === fixture.manual), previous.attachments.find((row) => row.id === fixture.manual));
+  const replacement = after.attachments.find((row) => row.source === "web-clip");
+  assert.equal(replacement.memoId, fixture.id);
+  assert.ok(after.note.body.includes(replacement.id));
+  assert.equal(after.note.source.images[0].attachmentId, replacement.id);
 });
 
 test("a Web Clip proposal rejects the old selection even after the editor adopts a newer base", { timeout: 30000 }, async (t) => {

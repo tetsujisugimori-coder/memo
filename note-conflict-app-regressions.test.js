@@ -36,7 +36,7 @@ async function restore(mirror, held = []) {
     persistIncomingNote: async (note) => { calls.push({ route: "unguarded-rebase", note }); },
     noteSaveFoundation: { finishPermanentDeletion() {} }, removeDraftMirrorForNote() {}
   });
-  vm.runInContext(`${between("async function restoreCurrentDraftMirror", "// 削除したメモが次回起動時")}\nglobalThis.restore = restoreCurrentDraftMirror;`, context);
+  vm.runInContext(`${between("function isRetiredDraftMirror", "function scheduleDraftMirror")}\n${between("async function restoreCurrentDraftMirror", "// 削除したメモが次回起動時")}\nglobalThis.restore = restoreCurrentDraftMirror;`, context);
   const id = await context.restore();
   return { calls, states, id };
 }
@@ -59,6 +59,46 @@ test("already committed mirror restores the selected memo without writing or reb
   const mirror = { ...remote, conflictBase: oldBase, draftSavedAt: 3000 };
   const { calls, id } = await restore(mirror);
   assert.equal(id, "memo"); assert.equal(calls.length, 0);
+});
+test("a selection-only mirror keeps the memo selected without restoring old content", async () => {
+  const mirror = { ...oldBase, mirrorId: "old-selection", selectionOnly: true, conflictBase: oldBase, draftSavedAt: 3000 };
+  const { calls, states, id } = await restore(mirror);
+  assert.equal(id, "memo");
+  assert.deepEqual(calls, []);
+  assert.equal(states.size, 0);
+});
+test("mirror retirement cannot discard a newer local revision or a concurrent tab's draft", () => {
+  const own = { mirrorId: "own", body: "older local edit" };
+  const other = { mirrorId: "other", body: "uncommitted other tab edit" };
+  const ownRaw = JSON.stringify(own), otherRaw = JSON.stringify(other);
+  let raw = ownRaw, receipt, interleave = false, terminal = false;
+  const context = vm.createContext({
+    DRAFT_STORAGE_KEY: "shared", RETIRED_DRAFT_MIRROR_KEY: "receipt",
+    lastReplaceableDraftMirror: { noteId: "memo", revision: 8, mirrorId: own.mirrorId, raw: ownRaw },
+    noteSaveFoundation: { isTerminal: () => terminal }, noteConflictStates: new Map(),
+    localStorage: {
+      getItem(key) {
+        if (key === "receipt") return receipt;
+        const observed = raw;
+        if (interleave) raw = otherRaw;
+        return observed;
+      },
+      setItem(key, value) { assert.equal(key, "receipt"); receipt = value; },
+      removeItem() { assert.fail("retirement must not delete the shared slot"); }
+    }
+  });
+  vm.runInContext(between("function retireSupersededDraftMirror", "function scheduleDraftMirror"), context);
+  context.retireSupersededDraftMirror({ noteId: "memo", revision: 7 });
+  assert.equal(receipt, undefined);
+  terminal = true;
+  context.retireSupersededDraftMirror({ noteId: "memo", revision: 8 });
+  assert.equal(receipt, undefined);
+  terminal = false;
+  interleave = true;
+  context.retireSupersededDraftMirror({ noteId: "memo", revision: 8 });
+  assert.equal(raw, otherRaw);
+  assert.equal(context.isRetiredDraftMirror(other), false);
+  assert.equal(context.isRetiredDraftMirror(own), true);
 });
 test("same-body other-title recovery is not incorrectly accepted as the mirror's preserved draft", async () => {
   const mirror = { ...oldBase, title: "LOCAL TITLE", draftSavedAt: 3000, conflictBase: oldBase };

@@ -4627,6 +4627,9 @@ function deleteNote(id) {
   });
 }
 
+let lastReplaceableDraftMirror = null;
+const RETIRED_DRAFT_MIRROR_KEY = `${DRAFT_STORAGE_KEY}:retired`;
+
 // 現在編集中の1件だけを、IndexedDB保存前の保険としてlocalStorageへ退避します。
 function saveCurrentDraftMirror(noteId = currentId) {
   if (!noteId || noteId !== currentId) return false;
@@ -4637,8 +4640,10 @@ function saveCurrentDraftMirror(noteId = currentId) {
   const compositionConflict = noteConflictStates.get(noteId)?.compositionConflict
     ? noteConflictStates.get(noteId).recovery.draft : null;
 
-  if (!composing && !compositionConflict && !noteSaveFoundation.isDirty(noteId)
-    && editor.value === note.body && titleInput.value === note.title) {
+  const editorMatchesNote = editor.value === note.body && titleInput.value === note.title;
+  const normalEdit = !composing && !noteConflictStates.has(noteId) && !noteSaveFoundation.isTerminal(noteId);
+  const cleanEditor = !composing && !compositionConflict && !noteSaveFoundation.isDirty(noteId) && editorMatchesNote;
+  if (cleanEditor) {
     try {
       const previous = JSON.parse(localStorage.getItem?.(DRAFT_STORAGE_KEY) || "null");
       if (previous && (previous.id !== noteId || previous.body !== note.body || previous.title !== note.title)) return false;
@@ -4646,6 +4651,7 @@ function saveCurrentDraftMirror(noteId = currentId) {
   }
 
   const now = Date.now();
+  const base = noteSaveBases.get(note.id);
   const draft = {
     id: note.id,
     title: compositionConflict ? compositionConflict.title : composing ? note.title : titleInput.value || titleFromBody(editor.value) || "無題メモ",
@@ -4657,19 +4663,51 @@ function saveCurrentDraftMirror(noteId = currentId) {
     updatedAt: now,
     isFlagged: Boolean(note.isFlagged),
     tags: normalizeTagIds(note.tags),
-    conflictBase: compositionConflict ? undefined : noteSaveBases.get(note.id),
+    conflictBase: compositionConflict ? undefined : base,
     conflictRequestId: compositionConflict?.requestId || noteConflictAttemptId(note),
+    mirrorId: crypto.randomUUID(),
     draftSavedAt: now
   };
+  draft.selectionOnly = normalEdit && cleanEditor && noteConflictStore.matches(base, note, noteId)
+    && sameDraftMirrorContents(base, draft);
 
   try {
-    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    const raw = JSON.stringify(draft);
+    localStorage.setItem(DRAFT_STORAGE_KEY, raw);
+    lastReplaceableDraftMirror = normalEdit && draft.body === note.body && draft.title === note.title
+      ? { noteId, revision: normalizeNoteRevision(note.revision), mirrorId: draft.mirrorId, raw }
+      : null;
     console.log("Draft mirror saved", { id: draft.id, title: draft.title });
     return true;
   } catch (error) {
     console.warn("Draft mirror save failed", error);
     return false;
   }
+}
+
+function retireSupersededDraftMirror(request) {
+  const mirror = lastReplaceableDraftMirror;
+  if (!mirror || mirror.noteId !== request.noteId || mirror.revision > request.revision
+    || noteSaveFoundation.isTerminal(request.noteId) || noteConflictStates.has(request.noteId)) return;
+  try {
+    // A receipt names one mirror only. A concurrent tab can replace the draft without losing it.
+    if (localStorage.getItem(DRAFT_STORAGE_KEY) === mirror.raw) {
+      localStorage.setItem(RETIRED_DRAFT_MIRROR_KEY, mirror.mirrorId);
+    }
+    lastReplaceableDraftMirror = null;
+  } catch (error) { console.warn("Draft mirror retirement failed", error); }
+}
+
+function isRetiredDraftMirror(draft) {
+  if (typeof draft?.mirrorId !== "string" || !draft.mirrorId) return false;
+  if (draft.selectionOnly === true) return true;
+  try { return localStorage.getItem(RETIRED_DRAFT_MIRROR_KEY) === draft.mirrorId; }
+  catch (error) { console.warn("Draft mirror receipt read failed", error); return false; }
+}
+
+function sameDraftMirrorContents(note, draft) {
+  const fields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
+  return fields.every((field) => JSON.stringify(note?.[field]) === JSON.stringify(draft[field]));
 }
 
 function scheduleDraftMirror(note = currentNote()) {
@@ -4716,6 +4754,10 @@ async function restoreCurrentDraftMirror(signal, deletedPopoutId = null) {
   if (deletedPopoutId && draft.id !== deletedPopoutId) return null;
 
   const existingNote = notes.find((note) => note.id === draft.id);
+  const now = Date.now();
+  const draftSavedAt = Number(draft.draftSavedAt);
+  const expired = Number.isFinite(draftSavedAt) && now - draftSavedAt >= DRAFT_MAX_AGE_MS;
+  if (isRetiredDraftMirror(draft)) return existingNote && !existingNote.deletedAt && !deletedPopoutId && !expired ? draft.id : null;
   if (!existingNote) {
     const tombstone = await new Promise((resolve, reject) => {
       const transaction = db.transaction(TOMBSTONE_STORE_NAME, "readonly");
@@ -4732,9 +4774,7 @@ async function restoreCurrentDraftMirror(signal, deletedPopoutId = null) {
   }
   if (deletedPopoutId) return null;
 
-  const now = Date.now();
-  const draftSavedAt = Number(draft.draftSavedAt);
-  if (Number.isFinite(draftSavedAt) && now - draftSavedAt >= DRAFT_MAX_AGE_MS) {
+  if (expired) {
     try {
       if (localStorage.getItem(DRAFT_STORAGE_KEY) === rawDraft) localStorage.removeItem(DRAFT_STORAGE_KEY);
       console.log("Old draft mirror removed", { id: draft.id });
@@ -4745,15 +4785,14 @@ async function restoreCurrentDraftMirror(signal, deletedPopoutId = null) {
   }
 
   if (existingNote) {
-    const mirrorFields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
-    const sameMirror = (candidate) => mirrorFields.every((field) => JSON.stringify(candidate?.[field]) === JSON.stringify(draft[field]));
+    const sameMirror = (candidate) => sameDraftMirrorContents(candidate, draft);
     if (sameMirror(existingNote)) return draft.id;
     // A shared mirror cannot be silently rebased onto the just-read database.
     const existingRecovery = await noteConflictStore.readDrafts(db, draft.id);
     signal?.throwIfAborted();
     if (existingRecovery.some((row) => row.body === draft.body && row.title === draft.title && sameMirror(row.snapshot))) return draft.id;
     const base = Object.hasOwn(draft, "conflictBase") ? draft.conflictBase : undefined;
-    const { conflictBase, conflictRequestId, draftSavedAt: mirrorSavedAt, ...incomingDraft } = draft;
+    const { conflictBase, conflictRequestId, draftSavedAt: mirrorSavedAt, mirrorId, selectionOnly, ...incomingDraft } = draft;
     const attempted = { ...existingNote, ...incomingDraft, revision: Math.max(normalizeNoteRevision(existingNote.revision) + 1, normalizeNoteRevision(draft.revision)) };
     try {
       await putNote(attempted, { preserveStoredCodexThread: true, expectedBase: base,
@@ -8537,6 +8576,7 @@ function applyNoteBatchSaveSuccess(results, liveNotesById = null) {
 }
 
 function confirmBrowserSave(request, state) {
+  if (request && state) retireSupersededDraftMirror(request);
   if (!request || !state || state.dirty || state.currentRevision !== request.revision || noteConflictStates.has(request.noteId)) return;
   confirmedSaveRevisions.set(request.noteId, request.revision);
   if (request.noteId === currentId) {
@@ -9234,6 +9274,7 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
     rawMirror = localStorage.getItem(DRAFT_STORAGE_KEY);
     mirror = JSON.parse(rawMirror || "null");
   } catch (error) { console.warn("Draft mirror read failed", error); }
+  if (isRetiredDraftMirror(mirror)) mirror = null;
 
   let preservationFailed = false;
   for (const [noteId, draft] of candidates) {
