@@ -46,7 +46,7 @@
           if (!existing.result) { recovery.add(record); return; }
           const previous = existing.result;
           const fields = slot === "draft"
-            ? ["id", "schemaVersion", "kind", "noteId", "requestId", "body", "title", "baseBody", "baseRevision", "parentRequestId"]
+            ? ["id", "schemaVersion", "kind", "noteId", "requestId", "body", "title", "baseBody", "baseRevision", "parentRequestId", "webClipRetry"]
             : ["id", "schemaVersion", "kind", "noteId", "requestId", "expectedRevision", "attemptedBody"];
           if (!fields.every((field) => previous[field] === record[field])
             || (slot === "draft" ? !["id", "body", "title", "revision"].every((field) => previous.snapshot?.[field] === record.snapshot?.[field])
@@ -147,6 +147,23 @@
     });
   }
 
+  function preserveDeletedDraft({ database, note, base, requestId, ownerId }) {
+    const records = conflictRecords(note, base, null, requestId, ownerId);
+    return new Promise((resolve, reject) => {
+      let transaction, failure;
+      const abort = (error) => { failure = error; try { transaction.abort(); } catch {} };
+      try {
+        transaction = database.transaction(STORE, "readwrite");
+        transaction.oncomplete = () => resolve(records);
+        transaction.onabort = () => reject(conflictError(note, records, false, failure || transaction.error));
+        transaction.onerror = () => { failure ||= transaction.error; };
+        stageRecovery(transaction, records, abort);
+      } catch (error) {
+        if (transaction) abort(error); else reject(conflictError(note, records, false, error));
+      }
+    });
+  }
+
   function readDrafts(database, noteId = null) {
     return new Promise((resolve, reject) => {
       const transaction = database.transaction(STORE, "readonly");
@@ -173,7 +190,8 @@
     });
   }
 
-  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery, writeNote, readDrafts, readRecovery };
+  const api = { STORE, revisionOf, matches, installStore, conflictRecords, conflictError, stageRecovery, validRecovery,
+    writeNote, preserveDeletedDraft, readDrafts, readRecovery };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (globalScope) globalScope.MemoNexusNoteConflictStore = api;
 })(typeof window !== "undefined" ? window : globalThis);

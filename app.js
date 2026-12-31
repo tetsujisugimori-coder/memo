@@ -1110,6 +1110,9 @@ const noteConflictOwnerId = (() => {
 })();
 let noteConflictUi = null;
 let noteConflictRenderSequence = 0;
+let deletedDraftSelection = null;
+let webClipDraftSelection = null;
+const failedDeletedDraftRecoveries = new Map();
 // 入力時は解析せず変更前本文の参照だけを保持し、リンク増加判定は保存成功側で行います。
 const noteSaveBeforeBodies = new Map();
 const noteSaveUiChanges = new Map();
@@ -2564,17 +2567,33 @@ function noteConflictUiError(error) {
 }
 
 async function chooseConflictDraft(draft) {
+  if (draft.webClipRetry) {
+    webClipDraftSelection = { recovery: await noteConflictStore.readRecovery(db, draft.requestId), preserved: true };
+    deletedDraftSelection = null;
+    await renderNoteConflictUi();
+    return;
+  }
+  const failed = failedDeletedDraftRecoveries.get(draft.requestId);
+  if (failed || !(await getStoredNoteSnapshots([draft.noteId])).has(draft.noteId)) {
+    deletedDraftSelection = failed || { recovery: await noteConflictStore.readRecovery(db, draft.requestId), preserved: true };
+    webClipDraftSelection = null;
+    await renderNoteConflictUi();
+    return;
+  }
   if (draft.noteId !== currentId) return;
   if (noteSaveFoundation.isDirty(draft.noteId) && !noteConflictStates.has(draft.noteId)) {
     throw new Error("現在の未保存原稿があります。先に保存または書出しで保全してください。");
   }
   const recovery = await noteConflictStore.readRecovery(db, draft.requestId);
   if (draft.noteId !== currentId) return;
+  deletedDraftSelection = null;
+  webClipDraftSelection = null;
   noteConflictStates.set(draft.noteId, { recovery, preserved: true });
   await renderNoteConflictUi();
 }
 
 async function resumeConflictDraft(draft) {
+  if (draft.webClipRetry) throw new Error("画像付きの再クリップはWebクリップの確認画面からやり直してください。");
   if (draft.noteId !== currentId) return;
   await noteSaveFoundation.whenIdle(draft.noteId);
   if (draft.noteId !== currentId) return;
@@ -2621,23 +2640,46 @@ function ensureNoteConflictUi() {
 async function renderNoteConflictUi() {
   const sequence = ++noteConflictRenderSequence, noteId = currentId;
   if (!db || !noteId || !ensureNoteConflictUi()) return;
-  const drafts = await noteConflictStore.readDrafts(db, noteId);
-  const committed = (await getStoredNoteSnapshots([noteId])).get(noteId);
+  const failed = [...failedDeletedDraftRecoveries.values()].filter((item) => !isPopoutWindow || item.recovery.draft.noteId === noteId);
+  let available, stored;
+  try {
+    available = await noteConflictStore.readDrafts(db, isPopoutWindow ? noteId : null);
+    stored = await getStoredNoteSnapshots([noteId, ...available.map((draft) => draft.noteId)]);
+  } catch (error) {
+    if (!failed.length) throw error;
+    if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
+    const display = failed.includes(deletedDraftSelection) ? deletedDraftSelection : failed[0];
+    noteConflictUi.render({ noteId: display.recovery.draft.noteId, state: display, missing: true,
+      drafts: failed.map((item) => item.recovery.draft) });
+    return true;
+  }
+  const drafts = available.filter((draft) => draft.noteId === noteId || !stored.has(draft.noteId));
+  const draftIds = new Set(drafts.map((draft) => draft.requestId));
+  drafts.push(...failed.map((item) => item.recovery.draft).filter((draft) => !draftIds.has(draft.requestId)));
+  const committed = stored.get(noteId);
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
-  if (!noteConflictStates.has(noteId) && !noteConflictResolutions.has(noteId)) {
-    const owned = drafts.find((draft) => draft.ownerId === noteConflictOwnerId);
+  if (committed && !noteConflictStates.has(noteId) && !noteConflictResolutions.has(noteId)) {
+    const owned = drafts.find((draft) => !draft.webClipRetry && draft.noteId === noteId && draft.ownerId === noteConflictOwnerId);
     if (owned) noteConflictStates.set(noteId, { recovery: await noteConflictStore.readRecovery(db, owned.requestId), preserved: true });
   }
   if (sequence !== noteConflictRenderSequence || noteId !== currentId) return;
   const state = noteConflictStates.get(noteId);
-  editor.readOnly = Boolean(state);
-  titleInput.readOnly = Boolean(state);
-  if (state) {
+  const blocked = Boolean(state) || noteSaveFoundation.isTerminal(noteId) || (isPopoutWindow && !committed);
+  editor.readOnly = blocked;
+  titleInput.readOnly = blocked;
+  if (state && committed) {
     featurePalette?.close({ restoreFocus: false });
     if (isMobileWritingMode()) setMobileWritingMode(false);
     setSaveStatus(state.preserved ? "conflict" : "preservation-error");
   }
-  noteConflictUi.render({ noteId, state, drafts, committed, editing: noteConflictResolutions.has(noteId) });
+  const selected = deletedDraftSelection;
+  const selectionId = selected?.recovery.draft.noteId;
+  const showDeleted = selected && !stored.has(selectionId) && (!isPopoutWindow || selectionId === noteId);
+  const selectedClip = webClipDraftSelection?.recovery.draft.noteId === noteId ? webClipDraftSelection : null;
+  const display = showDeleted ? selected : selectedClip || state;
+  noteConflictUi.render({ noteId: showDeleted ? selectionId : noteId, state: display, drafts,
+    committed: showDeleted ? null : committed, missing: showDeleted || !committed, editing: noteConflictResolutions.has(noteId) });
+  return Boolean(display || drafts.length);
 }
 
 function refreshNoteConflictUi() {
@@ -4460,19 +4502,21 @@ function prepareNoteSnapshotsInTransaction(store, items, { preserveStoredCodexTh
 
 function updateNotesTransaction(items, {
   markLocalPending = true, preserveStoredCodexThread = false, prepareStoredNote = null, validateBeforePut = null,
-  localRequest = null, localCandidate = null
+  localRequest = null, localCandidate = null, additionalStores = [], stageSideEffects = null,
+  webClipDraftBody = null, webClipBase = null
 } = {}) {
   return new Promise((resolve, reject) => {
     let savedItems = items;
     let validationError = null;
     const recoveries = new Map(), observed = new Map();
+    const baseFor = (noteId) => webClipBase?.id === noteId ? webClipBase : noteSaveBases.get(noteId);
     let conflictDetected = false;
     let firstConflict = null;
     const stores = [STORE_NAME, TOMBSTONE_STORE_NAME, noteConflictStore.STORE];
     if (localRequest) stores.push(LOCAL_CONFIG_STORE_NAME);
     const attachments = localCandidate?.attachments ?? [];
     if (attachments.length) stores.push(ATTACHMENT_STORE_NAME);
-    const transaction = db.transaction(stores, "readwrite");
+    const transaction = db.transaction([...new Set([...stores, ...additionalStores])], "readwrite");
     const store = transaction.objectStore(STORE_NAME);
     const abortWithValidationError = (error) => {
       validationError = error;
@@ -4482,7 +4526,7 @@ function updateNotesTransaction(items, {
       const prepareChecked = (note, stored) => {
         if (localCandidate) assertLocalChoiceBase(stored, localCandidate.base);
         observed.set(note.id, stored);
-        if (!noteConflictStore.matches(noteSaveBases.get(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
+        if (!noteConflictStore.matches(baseFor(note.id), stored, note.id) || noteConflictStates.has(note.id)) {
           conflictDetected = true;
           firstConflict ||= note;
           return note;
@@ -4499,7 +4543,9 @@ function updateNotesTransaction(items, {
         try {
           if (conflictDetected) {
             for (const note of items) {
-              const records = noteConflictStore.conflictRecords(note, noteSaveBases.get(note.id), observed.get(note.id), noteConflictAttemptId(note), noteConflictOwnerId);
+              const draft = webClipDraftBody === null ? note : { ...note, body: webClipDraftBody };
+              const records = noteConflictStore.conflictRecords(draft, baseFor(note.id), observed.get(note.id), noteConflictAttemptId(draft), noteConflictOwnerId);
+              if (webClipDraftBody !== null) records.draft.webClipRetry = true;
               recoveries.set(note.id, records);
               noteConflictStore.stageRecovery(transaction, records, abortWithValidationError);
             }
@@ -4507,6 +4553,7 @@ function updateNotesTransaction(items, {
           }
           if (localRequest && !localSaveRequestIsCurrent(localRequest)) throw localSaveMetadataStaleError();
           if (validateBeforePut) validateBeforePut();
+          if (stageSideEffects) stageSideEffects(transaction, abortWithValidationError);
           if (attachments.length) {
             const files = transaction.objectStore(ATTACHMENT_STORE_NAME);
             for (const attachment of attachments) {
@@ -4580,6 +4627,9 @@ function deleteNote(id) {
   });
 }
 
+let lastReplaceableDraftMirror = null;
+const RETIRED_DRAFT_MIRROR_KEY = `${DRAFT_STORAGE_KEY}:retired`;
+
 // 現在編集中の1件だけを、IndexedDB保存前の保険としてlocalStorageへ退避します。
 function saveCurrentDraftMirror(noteId = currentId) {
   if (!noteId || noteId !== currentId) return false;
@@ -4590,7 +4640,18 @@ function saveCurrentDraftMirror(noteId = currentId) {
   const compositionConflict = noteConflictStates.get(noteId)?.compositionConflict
     ? noteConflictStates.get(noteId).recovery.draft : null;
 
+  const editorMatchesNote = editor.value === note.body && titleInput.value === note.title;
+  const normalEdit = !composing && !noteConflictStates.has(noteId) && !noteSaveFoundation.isTerminal(noteId);
+  const cleanEditor = !composing && !compositionConflict && !noteSaveFoundation.isDirty(noteId) && editorMatchesNote;
+  if (cleanEditor) {
+    try {
+      const previous = JSON.parse(localStorage.getItem?.(DRAFT_STORAGE_KEY) || "null");
+      if (previous && (previous.id !== noteId || previous.body !== note.body || previous.title !== note.title)) return false;
+    } catch (error) { console.warn("Draft mirror read failed", error); }
+  }
+
   const now = Date.now();
+  const base = noteSaveBases.get(note.id);
   const draft = {
     id: note.id,
     title: compositionConflict ? compositionConflict.title : composing ? note.title : titleInput.value || titleFromBody(editor.value) || "無題メモ",
@@ -4602,18 +4663,54 @@ function saveCurrentDraftMirror(noteId = currentId) {
     updatedAt: now,
     isFlagged: Boolean(note.isFlagged),
     tags: normalizeTagIds(note.tags),
-    conflictBase: compositionConflict ? undefined : noteSaveBases.get(note.id),
+    conflictBase: compositionConflict ? undefined : base,
     conflictRequestId: compositionConflict?.requestId || noteConflictAttemptId(note),
+    mirrorId: crypto.randomUUID(),
     draftSavedAt: now
   };
+  draft.selectionOnly = normalEdit && cleanEditor && noteConflictStore.matches(base, note, noteId)
+    && sameDraftMirrorContents(base, draft);
 
   try {
-    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
+    const raw = JSON.stringify(draft);
+    localStorage.setItem(DRAFT_STORAGE_KEY, raw);
+    lastReplaceableDraftMirror = normalEdit && draft.body === note.body && draft.title === note.title
+      ? { noteId, revision: normalizeNoteRevision(note.revision), mirrorId: draft.mirrorId, raw }
+      : null;
     console.log("Draft mirror saved", { id: draft.id, title: draft.title });
     return true;
   } catch (error) {
     console.warn("Draft mirror save failed", error);
     return false;
+  }
+}
+
+function retireSupersededDraftMirror(request) {
+  const mirror = lastReplaceableDraftMirror;
+  if (!mirror || mirror.noteId !== request.noteId || mirror.revision > request.revision
+    || noteSaveFoundation.isTerminal(request.noteId) || noteConflictStates.has(request.noteId)) return;
+  try {
+    recordDraftMirrorRetirement(mirror.raw, mirror.mirrorId);
+    lastReplaceableDraftMirror = null;
+  } catch (error) { console.warn("Draft mirror retirement failed", error); }
+}
+
+function isRetiredDraftMirror(draft) {
+  if (typeof draft?.mirrorId !== "string" || !draft.mirrorId) return false;
+  if (draft.selectionOnly === true) return true;
+  try { return localStorage.getItem(RETIRED_DRAFT_MIRROR_KEY) === draft.mirrorId; }
+  catch (error) { console.warn("Draft mirror receipt read failed", error); return false; }
+}
+
+function sameDraftMirrorContents(note, draft) {
+  const fields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
+  return fields.every((field) => JSON.stringify(note?.[field]) === JSON.stringify(draft[field]));
+}
+
+function recordDraftMirrorRetirement(raw, mirrorId) {
+  // The receipt names only the observed mirror, even if another tab replaces the draft.
+  if (localStorage.getItem(DRAFT_STORAGE_KEY) === raw) {
+    localStorage.setItem(RETIRED_DRAFT_MIRROR_KEY, mirrorId);
   }
 }
 
@@ -4629,11 +4726,16 @@ function flushDraftMirror(noteId = currentId) {
 
 function forceFlushDraftMirror(noteId = currentId) {
   const note = noteForSave(noteId);
+  if (note && noteId === currentId && noteSaveFoundation.isTerminal(noteId) && !isNoteEditorComposing(noteId)
+    && (note.body !== editor.value || note.title !== titleInput.value)) {
+    // A terminal delete blocks normal revision advances while the editor may still receive input.
+    globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(noteId);
+  }
   return globalThis.MemoNexusDraftMirrorScheduler?.forceFlush(noteId, note?.revision) || false;
 }
 
 // IndexedDBより新しいドラフトだけを復元し、古すぎるものは削除します。
-async function restoreCurrentDraftMirror(signal) {
+async function restoreCurrentDraftMirror(signal, deletedPopoutId = null) {
   let rawDraft;
   try {
     rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
@@ -4652,13 +4754,33 @@ async function restoreCurrentDraftMirror(signal) {
     return null;
   }
 
-  if (!draft || typeof draft !== "object" || !draft.id) return null;
+  if (!draft || typeof draft.id !== "string" || typeof draft.body !== "string" || typeof draft.title !== "string") return null;
+  if (deletedPopoutId && draft.id !== deletedPopoutId) return null;
 
+  const existingNote = notes.find((note) => note.id === draft.id);
   const now = Date.now();
   const draftSavedAt = Number(draft.draftSavedAt);
-  if (Number.isFinite(draftSavedAt) && now - draftSavedAt >= DRAFT_MAX_AGE_MS) {
+  const expired = Number.isFinite(draftSavedAt) && now - draftSavedAt >= DRAFT_MAX_AGE_MS;
+  if (isRetiredDraftMirror(draft)) return existingNote && !existingNote.deletedAt && !deletedPopoutId && !expired ? draft.id : null;
+  if (!existingNote) {
+    const tombstone = await new Promise((resolve, reject) => {
+      const transaction = db.transaction(TOMBSTONE_STORE_NAME, "readonly");
+      const request = transaction.objectStore(TOMBSTONE_STORE_NAME).get(draft.id);
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = () => reject(noteTransactionError(transaction));
+    });
+    signal?.throwIfAborted();
+    if (tombstone) {
+      noteSaveFoundation.finishPermanentDeletion([draft.id], tombstone);
+      await preserveDeletedMirror(draft, rawDraft);
+      return null;
+    }
+  }
+  if (deletedPopoutId) return null;
+
+  if (expired) {
     try {
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
+      if (localStorage.getItem(DRAFT_STORAGE_KEY) === rawDraft) localStorage.removeItem(DRAFT_STORAGE_KEY);
       console.log("Old draft mirror removed", { id: draft.id });
     } catch (error) {
       console.warn("Old draft mirror removal failed", error);
@@ -4666,23 +4788,34 @@ async function restoreCurrentDraftMirror(signal) {
     return null;
   }
 
-  const existingNote = notes.find((note) => note.id === draft.id);
   if (existingNote) {
-    const mirrorFields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
-    const sameMirror = (candidate) => mirrorFields.every((field) => JSON.stringify(candidate?.[field]) === JSON.stringify(draft[field]));
-    if (sameMirror(existingNote)) return draft.id;
+    const sameMirror = (candidate) => sameDraftMirrorContents(candidate, draft);
+    if (sameMirror(existingNote)) {
+      // Record the committed match while it is observable, before later edits change the DB.
+      if (!existingNote.deletedAt && typeof draft.mirrorId === "string" && draft.mirrorId) {
+        try { recordDraftMirrorRetirement(rawDraft, draft.mirrorId); }
+        catch (error) { console.warn("Draft mirror retirement failed", error); }
+      }
+      return draft.id;
+    }
     // A shared mirror cannot be silently rebased onto the just-read database.
     const existingRecovery = await noteConflictStore.readDrafts(db, draft.id);
     signal?.throwIfAborted();
     if (existingRecovery.some((row) => row.body === draft.body && row.title === draft.title && sameMirror(row.snapshot))) return draft.id;
     const base = Object.hasOwn(draft, "conflictBase") ? draft.conflictBase : undefined;
-    const { conflictBase, conflictRequestId, draftSavedAt: mirrorSavedAt, ...incomingDraft } = draft;
+    const { conflictBase, conflictRequestId, draftSavedAt: mirrorSavedAt, mirrorId, selectionOnly, ...incomingDraft } = draft;
     const attempted = { ...existingNote, ...incomingDraft, revision: Math.max(normalizeNoteRevision(existingNote.revision) + 1, normalizeNoteRevision(draft.revision)) };
     try {
       await putNote(attempted, { preserveStoredCodexThread: true, expectedBase: base,
         conflictRequestId: draft.conflictRequestId || crypto.randomUUID() });
     } catch (error) {
       signal?.throwIfAborted();
+      if (error?.code === "NOTE_PERMANENTLY_DELETED") {
+        noteSaveFoundation.finishPermanentDeletion([draft.id], error.tombstone);
+        await preserveDeletedMirror(draft, rawDraft);
+        notes = notes.filter((note) => note.id !== draft.id);
+        return null;
+      }
       if (!error?.conflictDetected) throw error;
       noteConflictStates.set(draft.id, { recovery: error.recovery, preserved: error.preserved });
       return draft.id;
@@ -4721,7 +4854,7 @@ async function restoreCurrentDraftMirror(signal) {
     signal?.throwIfAborted();
     if (error?.code !== "NOTE_PERMANENTLY_DELETED") throw error;
     noteSaveFoundation.finishPermanentDeletion([error.noteId || restoredNote.id], error.tombstone);
-    removeDraftMirrorForNote(restoredNote.id);
+    await preserveDeletedMirror(draft, rawDraft);
     notes = notes.filter((note) => note.id !== restoredNote.id);
     return null;
   }
@@ -4730,12 +4863,16 @@ async function restoreCurrentDraftMirror(signal) {
 }
 
 // 削除したメモが次回起動時にドラフトから復活しないよう、一致する1件だけを消します。
-function removeDraftMirrorForNote(id) {
+function removeDraftMirrorForNote(id, { committedOnly = false } = {}) {
   globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(id);
   try {
     const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
     if (!rawDraft) return;
     const draft = JSON.parse(rawDraft);
+    if (committedOnly) {
+      const committed = noteSaveBases.get(id);
+      if (!committed || draft?.body !== committed.body || draft.title !== committed.title) return;
+    }
     if (draft?.id === id) {
       localStorage.removeItem(DRAFT_STORAGE_KEY);
     }
@@ -6433,6 +6570,7 @@ function webClipImageSourceMetadata(image, capturedAt, extra = {}) {
 
 async function createWebClipNoteWithImages(title, clip, source, collectionId, existingNote = null) {
   const memoId = existingNote?.id || crypto.randomUUID();
+  const webClipBase = existingNote ? cloneNoteSnapshot(noteStoredSnapshots.get(existingNote) || existingNote) : null;
   const replacements = new Map();
   const prepared = [];
   const sourceImages = [];
@@ -6481,9 +6619,6 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
   }
 
   const body = replaceWebClipImageMarkers(buildWebClipMarkdown(clip), replacements, clip.images);
-  const previousWebClipAttachments = existingNote
-    ? (await getAttachmentsForMemo(memoId)).filter((attachment) => attachment.source?.type === "web-clip")
-    : [];
   if (prepared.length && !existingNote) {
     try {
       await putAttachments(prepared);
@@ -6502,39 +6637,41 @@ async function createWebClipNoteWithImages(title, clip, source, collectionId, ex
 
   try {
     if (existingNote) {
-      const writeWebClipTransaction = ([note]) => new Promise((resolve, reject) => {
-        let savedNote = note;
-        const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
-        const noteStore = transaction.objectStore(STORE_NAME);
-        const attachmentStore = transaction.objectStore(ATTACHMENT_STORE_NAME);
-        guardNoteWrites(transaction, [note.id], () => {
-          prepareNoteSnapshotsInTransaction(noteStore, [note], { preserveStoredCodexThread: true }, ([preparedNote]) => {
-            savedNote = preparedNote;
-            prepared.forEach((attachment) => attachmentStore.put(attachment));
-            previousWebClipAttachments.forEach((attachment) => attachmentStore.delete(attachment.id));
-            noteStore.put(savedNote);
-          });
-        }, TOMBSTONE_STORE_NAME);
-        transaction.oncomplete = () => {
-          notifyMemoChanged(savedNote);
-          markLocalWorkspacePending();
-          resolve([savedNote]);
-        };
-        transaction.onerror = () => reject(noteTransactionError(transaction));
-        transaction.onabort = () => reject(noteTransactionError(transaction));
+      if ((memoId === currentId && isNoteEditorComposing(memoId))
+        || (noteSaveFoundation.isDirty(memoId) && !noteConflictStates.has(memoId))) {
+        throw new Error("対象メモに未保存の編集があります。先に保存してから再クリップしてください。");
+      }
+      const writeWebClipTransaction = (snapshots) => updateNotesTransaction(snapshots, {
+        preserveStoredCodexThread: true,
+        additionalStores: [ATTACHMENT_STORE_NAME],
+        webClipBase,
+        webClipDraftBody: prepared.length ? replaceWebClipImageMarkers(buildWebClipMarkdown(clip), new Map(), clip.images) : null,
+        stageSideEffects: (transaction, abort) => {
+          const attachments = transaction.objectStore(ATTACHMENT_STORE_NAME);
+          const previous = attachments.index("memoId").getAll(memoId);
+          previous.onsuccess = () => {
+            try {
+              for (const attachment of previous.result) {
+                if (attachment.source?.type === "web-clip") attachments.delete(attachment.id);
+              }
+              for (const attachment of prepared) attachments.put(attachment);
+            } catch (error) { abort(error); }
+          };
+        }
       });
-      await mutateNotesAtomically([memoId], (note) => {
+      const results = await mutateNotesAtomically([memoId], (note) => {
         note.title = title;
         note.body = body;
         note.source = { ...note.source, ...source, webClipVersion: 3, images: sourceImages };
         note.bodyUpdatedAt = new Date().toISOString();
         note.updatedAt = new Date().toISOString();
-      }, writeWebClipTransaction);
+      }, writeWebClipTransaction, { applyCommittedChangesWhenDirty: false, syncCurrentEditorAfterBatch: true });
+      if (!results.length) throw new Error("更新対象のメモが見つかりません。対象を選び直してください。");
       return noteForSave(memoId);
     }
     return await createNote(title, body, { id: memoId, collectionId, createdAt: clip.capturedAt, source: { ...source, webClipVersion: 3, images: sourceImages } });
   } catch (error) {
-    if (prepared.length) await deleteAttachmentRecords(prepared.map((attachment) => attachment.id)).catch(() => {});
+    if (prepared.length && !existingNote) await deleteAttachmentRecords(prepared.map((attachment) => attachment.id)).catch(() => {});
     throw error;
   }
 }
@@ -7405,6 +7542,15 @@ function openNote(id) {
     if (previousId !== id) setSaveStatusNotice("入力変換を確定してからメモを切り替えてください。");
     return;
   }
+  if (previousId && previousId !== id && noteSaveFoundation.isTerminal(previousId)) {
+    const previous = currentNote();
+    if (previous && (noteSaveFoundation.isDirty(previousId)
+      || previous.body !== editor.value || previous.title !== titleInput.value)) {
+      forceFlushDraftMirror(previousId);
+      setSaveStatusNotice("完全削除と編集中の原稿を確認しています。原稿の状態が確定してからメモを切り替えてください。");
+      return;
+    }
+  }
   if (typeof setMobileWritingMode === "function"
       && typeof mobileWritingModeNoteId !== "undefined"
       && mobileWritingModeNoteId
@@ -7495,7 +7641,10 @@ async function initPopout() {
   startLocalFolderInitialization();
   const note = notes.find((item) => item.id === popoutMemoId && !item.deletedAt);
   if (!note) {
+    currentId = popoutMemoId;
     showPopoutUnavailable();
+    await restoreCurrentDraftMirror(undefined, popoutMemoId);
+    if (await renderNoteConflictUi()) editorCard.hidden = false;
     return;
   }
 
@@ -8438,6 +8587,7 @@ function applyNoteBatchSaveSuccess(results, liveNotesById = null) {
 }
 
 function confirmBrowserSave(request, state) {
+  if (request && state) retireSupersededDraftMirror(request);
   if (!request || !state || state.dirty || state.currentRevision !== request.revision || noteConflictStates.has(request.noteId)) return;
   confirmedSaveRevisions.set(request.noteId, request.revision);
   if (request.noteId === currentId) {
@@ -8555,6 +8705,15 @@ function handleNoteBatchSaveSuccess(results, { invalidateTermRelations = true, r
 
 function handleNoteSaveError(request, error) {
   if (error?.recoveries?.has(request.noteId)) error = { ...error, recovery: error.recoveries.get(request.noteId) };
+  if (error?.recovery?.draft.webClipRetry) {
+    if (request.noteId === currentId) {
+      webClipDraftSelection = { recovery: error.recovery, preserved: error.preserved };
+      setSaveStatus(error.preserved ? "conflict" : "preservation-error");
+      ensureNoteConflictUi()?.render({ noteId: request.noteId, state: webClipDraftSelection,
+        drafts: error.preserved ? [error.recovery.draft] : [], committed: error.recovery.receipt.committedSnapshot });
+    }
+    return;
+  }
   if (error?.conflictDetected && error.recovery) {
     const previous = noteConflictStates.get(request.noteId);
     const previousRevision = previous?.recovery.draft.snapshot.revision ?? -1;
@@ -9073,21 +9232,80 @@ function cleanupPermanentlyDeletedMemos(memoIds, tombstone = {}, options = {}) {
   return task;
 }
 
+async function preservePermanentlyDeletedDraft(note, base, requestId) {
+  try {
+    const recovery = await noteConflictStore.preserveDeletedDraft({ database: db, note: cloneNoteSnapshot(note), base,
+      requestId, ownerId: noteConflictOwnerId });
+    failedDeletedDraftRecoveries.delete(requestId);
+    if (!deletedDraftSelection || deletedDraftSelection.preserved || deletedDraftSelection.recovery.draft.requestId === requestId) {
+      deletedDraftSelection = { recovery, preserved: true };
+    }
+    return true;
+  } catch (error) {
+    const recovery = error.recovery || noteConflictStore.conflictRecords(note, base, null, requestId, noteConflictOwnerId);
+    deletedDraftSelection = { recovery, preserved: false };
+    failedDeletedDraftRecoveries.set(requestId, deletedDraftSelection);
+    setSaveStatus("preservation-error");
+    setSaveStatusNotice("完全削除されたメモの原稿を保全できませんでした。このタブを閉じず、原稿全文を書き出してください。");
+    return false;
+  }
+}
+
+async function preserveDeletedMirror(draft, rawDraft) {
+  const mirrorId = /^[a-f0-9-]{36}$/i.test(draft.conflictRequestId) ? `deleted-${draft.conflictRequestId}` : crypto.randomUUID();
+  if (!await preservePermanentlyDeletedDraft(draft, draft.conflictBase, mirrorId)) return false;
+  try {
+    if (localStorage.getItem(DRAFT_STORAGE_KEY) === rawDraft) localStorage.removeItem(DRAFT_STORAGE_KEY);
+  } catch (error) { console.warn("Draft mirror removal failed", error); }
+  return true;
+}
+
 async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNotice = true } = {}) {
   const ids = [...new Set(memoIds || [])].filter(Boolean);
   if (!ids.length) return;
-  ids.forEach((noteId) => {
-    globalThis.MemoNexusTypingDerivedUiScheduler?.cancelNote(noteId);
-    if (typingPerformanceEnabled) typingPerformance.discardNote(noteId);
-  });
-  noteSaveFoundation.finishPermanentDeletion(ids, tombstone);
+  noteSaveFoundation.beginExternalTerminalDelete(ids, tombstone);
+  const activeId = currentId;
+  const candidates = new Map();
   ids.forEach((noteId) => {
     clearScheduledNoteSave(noteId);
+    globalThis.MemoNexusDraftMirrorScheduler?.cancelNote(noteId);
+    globalThis.MemoNexusTypingDerivedUiScheduler?.cancelNote(noteId);
+    if (typingPerformanceEnabled) typingPerformance.discardNote(noteId);
+    const live = noteForSave(noteId);
+    if (!live) return;
+    const editorChanged = noteId === activeId && !isNoteEditorComposing(noteId)
+      && (live.body !== editor.value || live.title !== titleInput.value);
+    if (editorChanged) candidates.set(noteId, { ...live, body: editor.value, title: titleInput.value });
+    else if (noteLiveDrafts.has(noteId) || noteSaveFoundation.isDirty(noteId)) candidates.set(noteId, cloneNoteSnapshot(live));
+  });
+  if (ids.includes(activeId)) { editor.readOnly = true; titleInput.readOnly = true; }
+
+  let rawMirror, mirror;
+  try {
+    rawMirror = localStorage.getItem(DRAFT_STORAGE_KEY);
+    mirror = JSON.parse(rawMirror || "null");
+  } catch (error) { console.warn("Draft mirror read failed", error); }
+  if (isRetiredDraftMirror(mirror)) mirror = null;
+
+  let preservationFailed = false;
+  for (const [noteId, draft] of candidates) {
+    if (mirror?.id === noteId && mirror.title === draft.title && mirror.body === draft.body) continue;
+    const requestId = `deleted-live-${noteConflictAttemptId(draft)}`;
+    if (!await preservePermanentlyDeletedDraft(draft, noteSaveBases.get(noteId), requestId)) preservationFailed = true;
+  }
+  if (ids.includes(mirror?.id) && typeof mirror.body === "string" && typeof mirror.title === "string"
+    && !await preserveDeletedMirror(mirror, rawMirror)) preservationFailed = true;
+
+  noteSaveFoundation.finishPermanentDeletion(ids, tombstone);
+  if (preservationFailed) {
+    if (await renderNoteConflictUi() && isPopoutWindow) editorCard.hidden = false;
+    return;
+  }
+  ids.forEach((noteId) => {
     noteLiveDrafts.delete(noteId);
     noteSaveBeforeBodies.delete(noteId);
     noteSaveUiChanges.delete(noteId);
     memoLinkRenameSaveTasks.delete(noteId);
-    removeDraftMirrorForNote(noteId);
     selectedMemoIds.delete(noteId);
   });
   notes = db ? await getAllNotes() : notes.filter((note) => !ids.includes(note.id));
@@ -9095,6 +9313,7 @@ async function performPermanentDeletionCleanup(memoIds, tombstone = {}, { showNo
   if (ids.includes(currentId)) {
     if (isPopoutWindow) {
       showPopoutUnavailable();
+      if (await renderNoteConflictUi()) editorCard.hidden = false;
     } else {
       let next = activeNotes()[0];
       if (!next) {
@@ -9449,7 +9668,7 @@ async function deleteCurrentNote() {
     target.deletedAt = new Date().toISOString();
     target.updatedAt = Date.now();
   }, undefined, { invalidateTermRelations: false, render: "none" });
-  removeDraftMirrorForNote(note.id);
+  removeDraftMirrorForNote(note.id, { committedOnly: true });
   invalidateTermRelationIndex();
 
   if (!activeNotes().length) {
@@ -17791,10 +18010,21 @@ async function moveMemosToCollection(memoIds, collectionId) {
   if (!targets.length) return;
   const now = Date.now();
   const targetIds = targets.map((note) => note.id);
-  await mutateNotesAtomically(targetIds, (note) => {
+  const writeMove = (snapshots) => updateNotesTransaction(snapshots, {
+    preserveStoredCodexThread: true,
+    additionalStores: [COLLECTION_STORE_NAME],
+    stageSideEffects: (transaction, abort) => {
+      const destination = transaction.objectStore(COLLECTION_STORE_NAME).get(collectionId);
+      destination.onsuccess = () => {
+        if (!destination.result) abort(new Error("移動先コレクションが削除されました。再読み込みしてください。"));
+      };
+    }
+  });
+  const results = await mutateNotesAtomically(targetIds, (note) => {
     note.collectionId = collectionId;
     note.updatedAt = now;
-  }, undefined, { invalidateTermRelations: false, render: "none" });
+  }, writeMove, { invalidateTermRelations: false, render: "none" });
+  if (!results.length) return;
   selectedMemoIds = new Set(targetIds);
   expandedCollectionIds.add(collectionId);
   renderAll();
@@ -17813,7 +18043,7 @@ async function moveMemosToTrash(memoIds) {
     note.deletedAt = deletedAt;
     note.updatedAt = Date.now();
   }, undefined, { invalidateTermRelations: false, render: "none" });
-  targets.forEach((note) => removeDraftMirrorForNote(note.id));
+  targets.forEach((note) => removeDraftMirrorForNote(note.id, { committedOnly: true }));
   invalidateTermRelationIndex();
   selectedMemoIds.clear();
   if (targets.some((note) => note.id === currentId)) {
@@ -17841,7 +18071,7 @@ async function restoreMemos(memoIds) {
 }
 
 async function permanentlyDeleteMemos(memoIds) {
-  const targets = memoIds.map((id) => noteForSave(id)).filter((note) => note?.deletedAt);
+  const targets = [...new Set(memoIds)].map((id) => noteForSave(id)).filter((note) => note?.deletedAt);
   if (!targets.length || !confirm(`${targets.length}件を完全に削除しますか？\nこの操作は元に戻せません。`)) return;
   targets.forEach((note) => {
     globalThis.MemoNexusTypingDerivedUiScheduler?.cancelNote(note.id);
@@ -17853,26 +18083,42 @@ async function permanentlyDeleteMemos(memoIds) {
     deletedAt: new Date().toISOString(),
     source: "memo-nexus"
   };
+  const expected = new Map(targets.map((note) => [note.id, {
+    deletedAt: note.deletedAt, base: noteSaveBases.get(note.id)
+  }]));
   if (targetIds.includes(currentId)) applyCurrentEditorDraft(currentNote());
   targetIds.forEach(clearScheduledNoteSave);
   const deletion = noteSaveFoundation.runTerminalDelete(targetIds, () => new Promise((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
       const noteStore = transaction.objectStore(STORE_NAME);
-      const attachmentIndex = transaction.objectStore(ATTACHMENT_STORE_NAME).index("memoId");
-      putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
-      targets.forEach((note) => {
-        noteStore.delete(note.id);
-        const request = attachmentIndex.openKeyCursor(IDBKeyRange.only(note.id));
-        request.onsuccess = () => {
-          const cursor = request.result;
-          if (!cursor) return;
-          transaction.objectStore(ATTACHMENT_STORE_NAME).delete(cursor.primaryKey);
-          cursor.continue();
-        };
-      });
+      const attachments = transaction.objectStore(ATTACHMENT_STORE_NAME);
+      let failure;
+      const abort = (error) => { failure = error; transaction.abort(); };
+      prepareNoteSnapshotsInTransaction(noteStore, targets, { prepareStoredNote: (note, stored) => {
+        const selection = expected.get(note.id);
+        if (!stored?.deletedAt || stored.deletedAt !== selection.deletedAt
+          || !noteConflictStore.matches(selection.base, stored, note.id)) {
+          throw new Error("完全削除の対象が変更されました。ゴミ箱を再読み込みして確認してください。");
+        }
+        return stored;
+      } }, () => {
+        try {
+          putTombstones(transaction, targetIds.map((noteId) => ({ noteId, ...tombstone })), TOMBSTONE_STORE_NAME);
+          targets.forEach((note) => {
+            noteStore.delete(note.id);
+            const request = attachments.index("memoId").openKeyCursor(IDBKeyRange.only(note.id));
+            request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) return;
+              attachments.delete(cursor.primaryKey);
+              cursor.continue();
+            };
+          });
+        } catch (error) { abort(error); }
+      }, abort);
       transaction.oncomplete = resolve;
-      transaction.onerror = () => reject(noteTransactionError(transaction, "完全削除に失敗しました"));
-      transaction.onabort = () => reject(noteTransactionError(transaction, "完全削除を安全のため中止しました"));
+      transaction.onerror = () => { failure ||= noteTransactionError(transaction, "完全削除に失敗しました"); };
+      transaction.onabort = () => reject(failure || noteTransactionError(transaction, "完全削除を安全のため中止しました"));
     }), tombstone);
   notifyPermanentDelete("started", targetIds, tombstone);
   try {
@@ -17889,34 +18135,41 @@ async function permanentlyDeleteMemos(memoIds) {
 async function deleteCollectionSafely(id) {
   const collection = collections.find((item) => item.id === id);
   if (!collection || collection.isSystem) return;
-  const subtreeIds = [id, ...descendantCollectionIds(id)];
-  const affected = activeNotes().filter((note) => subtreeIds.includes(normalizedCollectionId(note)));
+  const subtree = new Set([id, ...descendantCollectionIds(id)]);
+  const parents = new Map(collections.filter((row) => subtree.has(row.id)).map((row) => [row.id, row.parentId ?? null]));
+  const affected = notes.filter((note) => subtree.has(note.collectionId));
+  const memberships = new Map(affected.map((note) => [note.id, note.collectionId]));
   if (!confirm(`「${collection.name}」と子コレクションを削除しますか？\n配下のメモ ${affected.length}件は未分類へ移動します。メモ本体は削除されません。`)) return;
-  const writeDeletionTransaction = (noteSnapshots) => new Promise((resolve, reject) => {
-    let savedSnapshots = noteSnapshots;
-    const transaction = db.transaction([STORE_NAME, COLLECTION_STORE_NAME, TOMBSTONE_STORE_NAME], "readwrite");
-    const noteStore = transaction.objectStore(STORE_NAME);
-    const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
-    guardNoteWrites(transaction, noteSnapshots.map((note) => note.id), () => {
-      prepareNoteSnapshotsInTransaction(noteStore, noteSnapshots, { preserveStoredCodexThread: true }, (preparedNotes) => {
-        savedSnapshots = preparedNotes;
-        savedSnapshots.forEach((note) => noteStore.put(note));
-        subtreeIds.forEach((collectionId) => collectionStore.delete(collectionId));
-      });
-    }, TOMBSTONE_STORE_NAME);
-    transaction.oncomplete = () => {
-      savedSnapshots.forEach((note) => notifyMemoChanged(note));
-      markLocalWorkspacePending();
-      resolve(savedSnapshots);
-    };
-    transaction.onerror = () => reject(noteTransactionError(transaction));
-    transaction.onabort = () => reject(noteTransactionError(transaction));
+  const staleCollection = () => new Error("コレクションの階層または所属が変更されました。再読み込みして確認してください。");
+  const writeDeletionTransaction = (snapshots) => updateNotesTransaction(snapshots, {
+    preserveStoredCodexThread: true,
+    additionalStores: [COLLECTION_STORE_NAME],
+    stageSideEffects: (transaction, abort) => {
+      const collectionStore = transaction.objectStore(COLLECTION_STORE_NAME);
+      const folders = collectionStore.getAll();
+      const members = transaction.objectStore(STORE_NAME).getAll();
+      members.onsuccess = () => {
+        try {
+          const actualFolders = folders.result.filter((row) => subtree.has(row.id) || subtree.has(row.parentId));
+          const actualMembers = members.result.filter((note) => subtree.has(note.collectionId));
+          if (snapshots.length !== memberships.size
+            || actualFolders.length !== parents.size
+            || actualFolders.some((row) => row.isSystem || !parents.has(row.id) || parents.get(row.id) !== (row.parentId ?? null))
+            || actualMembers.length !== memberships.size
+            || actualMembers.some((note) => memberships.get(note.id) !== note.collectionId)) {
+            throw staleCollection();
+          }
+          for (const collectionId of subtree) collectionStore.delete(collectionId);
+        } catch (error) { abort(error); }
+      };
+    }
   });
   if (affected.length) {
-    await mutateNotesAtomically(affected.map((note) => note.id), (note) => {
+    const results = await mutateNotesAtomically(affected.map((note) => note.id), (note) => {
       note.collectionId = UNCLASSIFIED_COLLECTION_ID;
       note.updatedAt = Date.now();
     }, writeDeletionTransaction, { invalidateTermRelations: false, render: "none" });
+    if (!results.length) throw staleCollection();
   } else {
     await writeDeletionTransaction([]);
   }

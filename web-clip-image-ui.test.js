@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 
 const html = fs.readFileSync("index.html", "utf8");
 const app = fs.readFileSync("app.js", "utf8");
@@ -52,10 +53,59 @@ test("同一URLの再クリップは既存メモの更新または新規保存�
   assert.match(html, /id="webClipExistingNoteSection"[\s\S]*webClipSaveMode[\s\S]*value="update"[\s\S]*value="new"/);
   assert.match(html, /id="retryFailedWebClipImagesBtn"/);
   assert.match(app, /normalizeWebClipComparisonUrl/);
-  assert.match(app, /db\.transaction\(\[STORE_NAME, ATTACHMENT_STORE_NAME, TOMBSTONE_STORE_NAME\], "readwrite"\)/);
-  assert.match(app, /previousWebClipAttachments/);
   assert.match(app, /memo-nexus-web-clip-retry-images/);
   assert.match(app, /画像なしで保存/);
+});
+
+test("再クリップの成功表示は保存確定後だけ行い、失敗時は確認画面と入力を維持する", async () => {
+  const start = app.indexOf("async function saveWebClip(");
+  const end = app.indexOf("async function saveWebClipFromDialog(", start);
+  assert.ok(start >= 0 && end > start);
+  const value = (value = "") => ({ value });
+  for (const abort of [false, true]) {
+    const calls = [];
+    const existing = { id: "existing-note" };
+    const url = "https://example.invalid/reclip";
+    let resolveWrite, rejectWrite;
+    const write = new Promise((resolve, reject) => { resolveWrite = resolve; rejectWrite = reject; });
+    const context = vm.createContext({
+      webClipSaveInProgress: false, webClipImageRetryInProgress: false,
+      webClipTransferBlocksSave: () => false,
+      webClipUrl: value(url), webClipTitle: value("updated title"), webClipSelection: value("updated body"),
+      webClipHost: value(), webClipMode: value("page"), webClipUserMemo: value(), webClipCapturedAt: value(),
+      webClipCollection: value("collection"), webClipError: { textContent: "" }, webClipReceivedStatus: { dataset: {} },
+      pendingWebClipImages: [], pendingWebClipDiagnostics: {}, pendingWebClipOmittedImageCount: 0,
+      validateWebClipUrl: (url) => ({ ok: true, url }),
+      normalizeWebClip: (input) => ({ ...input, clipResult: { status: "success", diagnostic: {} } }),
+      selectedWebClipUpdateTarget: () => existing, syncWebClipActionButtons() {},
+      createWebClipNoteWithImages(title, clip, source, collection, target) {
+        assert.equal(title, "updated title");
+        assert.equal(clip.selection, "updated body");
+        assert.equal(source.url, url);
+        assert.equal(collection, "collection");
+        assert.equal(target, existing);
+        calls.push("write");
+        return write;
+      },
+      createNote() { assert.fail("update must use the existing memo"); },
+      getAllNotes() { calls.push("read"); return [existing]; },
+      webClipDialog: { close() { calls.push("close"); } },
+      renderAll() {}, openNote: (id) => calls.push(id),
+      setSaveStatusNotice: (message) => calls.push(message), console: { error() {} }
+    });
+    const saving = vm.runInContext(`${app.slice(start, end)}\nsaveWebClip()`, context);
+    assert.deepEqual(calls, ["write"]);
+    if (abort) rejectWrite(new Error("transaction aborted")); else resolveWrite(existing);
+    await saving;
+    assert.equal(context.webClipSaveInProgress, false);
+    if (abort) {
+      assert.deepEqual(calls, ["write"]);
+      assert.equal(context.webClipReceivedStatus.dataset.outcome, "failure");
+      assert.equal(context.webClipSelection.value, "updated body");
+    } else {
+      assert.deepEqual(calls, ["write", "read", "close", existing.id, "Webクリップを保存しました"]);
+    }
+  }
 });
 
 test("展開読み込み版のmanifestとREADMEの現在版は一致する", () => {

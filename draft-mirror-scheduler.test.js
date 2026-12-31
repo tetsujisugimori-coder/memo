@@ -310,7 +310,7 @@ test("app wiring fixes noteId and flushes switch and lifecycle paths without dir
   assert.match(openNote, /if \(hasPendingDraftMirror\) flushDraftMirror\(previousId\);\s*else if \(draftChanged\) forceFlushDraftMirror\(previousId\)/);
   assert.match(mirror, /noteId !== currentId/);
   assert.match(mirror, /note\.id !== noteId/);
-  assert.match(mirror, /localStorage\.setItem\(DRAFT_STORAGE_KEY, JSON\.stringify\(draft\)\)/);
+  assert.match(mirror, /const raw = JSON\.stringify\(draft\);\s*localStorage\.setItem\(DRAFT_STORAGE_KEY, raw\)/);
   assert.match(lifecycle, /pagehide[\s\S]*?applyCurrentEditorDraft\(currentNote\(\)\)[\s\S]*?forceFlushDraftMirror\(\)/);
   assert.match(lifecycle, /visibilitychange[\s\S]*?visibilityState === "hidden"[\s\S]*?applyCurrentEditorDraft\(currentNote\(\)\)[\s\S]*?forceFlushDraftMirror\(\)/);
   assert.ok(pagehide.indexOf("forceFlushDraftMirror()") < pagehide.indexOf("if (saveTimer)"));
