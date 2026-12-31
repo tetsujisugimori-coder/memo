@@ -1,0 +1,204 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const { test, before, after } = require("node:test");
+const { chromium } = require("playwright");
+const { createServer, openApp, saved, appReady } = require("./note-conflict-test-support.cjs");
+
+const group = "fictional-cas-collection";
+const body = "架空の未保存原稿\n  trailing whitespace\t📝\n";
+const text = "fictional baseline";
+let browser, server, origin;
+
+before(async () => {
+  browser = await chromium.launch({ channel: process.env.MEMO_SAVE_CHANNEL || "msedge" });
+  server = createServer(process.env.MEMO_SAVE_APP_ROOT || __dirname);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  origin = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await browser?.close();
+  await new Promise((resolve) => server ? server.close(resolve) : resolve());
+});
+
+async function isolated(t) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
+  t.after(() => context.close());
+  await context.route("**/*", (route) => {
+    if (new URL(route.request().url()).origin === origin) return route.continue();
+    return route.fulfill({ status: 200, body: "" });
+  });
+  return async (path = "") => {
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    page.on("dialog", (dialog) => dialog.accept());
+    await openApp(page, `${origin}/index.html${path}`);
+    return page;
+  };
+}
+
+async function seed(page) {
+  return page.evaluate(async (id) => {
+    await putCollection({ id, name: id, parentId: null, isSystem: false, sortOrder: 1 });
+    collections = await getAllCollections();
+    await mutateNotesAtomically([currentId], (note) => { note.collectionId = id; });
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 2;
+    canvas.getContext("2d").fillRect(0, 0, 2, 2);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    const image = new File([blob], "fictional.png", { type: "image/png" });
+    const previous = await prepareAttachmentFile(image, "image", currentId);
+    previous.source = { type: "web-clip" };
+    const manual = await prepareAttachmentFile(image, "image", currentId);
+    await putAttachments([previous, manual]);
+    return { id: currentId, previous: previous.id, manual: manual.id, png: canvas.toDataURL("image/png").split(",")[1] };
+  }, group);
+}
+
+async function read(page, id) {
+  return page.evaluate(async ({ id, group }) => {
+    const note = (await getStoredNoteSnapshots([id])).get(id);
+    const attachments = await Promise.all((await getAttachmentsForMemo(id)).map(async (row) => ({
+      id: row.id, memoId: row.memoId, source: row.source?.type,
+      bytes: Array.from(new Uint8Array(await row.blob.arrayBuffer()))
+    })));
+    return { note, attachments, folder: (await getAllCollections()).find((row) => row.id === group) };
+  }, { id, group });
+}
+
+async function write(page, writer, fixture) {
+  return page.evaluate(async ({ writer, fixture, group }) => {
+    try {
+      if (writer === "collection") await deleteCollectionSafely(group);
+      else await createWebClipNoteWithImages("Fictional clip", {
+        title: "Fictional clip", url: "https://example.invalid/fixture", host: "example.invalid",
+        selection: "CLIP_TEXT\n\n<!-- memo-nexus:web-clip-image:web-clip-image-1 -->",
+        clipMode: "page", capturedAt: "2026-12-31T00:00:00.000Z",
+        images: [{ token: "web-clip-image-1", status: "ready", selected: true, dataBase64: fixture.png,
+          mimeType: "image/png", fileName: "fictional.png", alt: "fictional" }]
+      }, { type: "web-clip" }, group, currentNote());
+      return { ok: true };
+    } catch (error) { return { ok: false, code: error.code, message: error.message }; }
+  }, { writer, fixture, group });
+}
+
+for (const writer of ["webclip", "collection"]) {
+  test(`${writer} rejects a stale revision without updating the note or its side stores`, { timeout: 30000 }, async (t) => {
+    const open = await isolated(t), first = await open(), fixture = await seed(first);
+    const stale = await open();
+    // Model a tab that missed a notification while preserving actual writers and IndexedDB.
+    const base = await stale.evaluate(() => { memoSyncChannel.close(); return noteSaveBases.get(currentId).revision; });
+    await first.locator("#editor").fill(body);
+    const prior = await saved(first, fixture.id, body);
+    assert.ok(prior.stored.revision > base);
+    const before = await read(first, fixture.id);
+    const result = await write(stale, writer, fixture);
+    assert.equal(result.code, "NOTE_SAVE_CONFLICT", JSON.stringify(result));
+    assert.deepEqual(await read(first, fixture.id), before);
+    assert.notEqual(await stale.locator("#browserSaveStatusBtn").getAttribute("data-state"), "saved");
+  });
+
+  test(`${writer} success is readable with the note and all side effects after reload`, { timeout: 30000 }, async (t) => {
+    const open = await isolated(t), page = await open(), fixture = await seed(page);
+    await page.locator("#editor").fill(text);
+    const prior = await saved(page, fixture.id, text);
+    const before = await read(page, fixture.id);
+    const result = await write(page, writer, fixture);
+    assert.equal(result.ok, true, result.message);
+    await page.reload({ waitUntil: "commit" });
+    await appReady(page);
+    const after = await read(page, fixture.id);
+    assert.ok(after.note.revision > prior.stored.revision);
+    assert.deepEqual(after.attachments.find((row) => row.id === fixture.manual), before.attachments.find((row) => row.id === fixture.manual));
+    if (writer === "webclip") {
+      assert.deepEqual(after.folder, before.folder);
+      const replacement = after.attachments.find((row) => row.source === "web-clip");
+      assert.notEqual(replacement.id, fixture.previous);
+      assert.equal(replacement.memoId, fixture.id);
+      assert.deepEqual(replacement.bytes, before.attachments.find((row) => row.id === fixture.previous).bytes);
+      assert.ok(after.note.body.includes(replacement.id));
+    } else {
+      assert.equal(after.folder, undefined);
+      assert.equal(after.note.collectionId, "system-unclassified");
+      assert.equal(after.note.body, text);
+      assert.deepEqual(after.attachments, before.attachments);
+    }
+    await page.locator("#editor").fill("ordinary edit after reload");
+    await saved(page, fixture.id, "ordinary edit after reload");
+  });
+}
+
+async function assertExport(page, id) {
+  const list = page.locator("#noteConflictHost details");
+  if (!await page.locator("[data-conflict-draft-body]").isVisible()) {
+    await list.locator("summary").click();
+    await list.getByRole("button", { name: /原稿を確認/ }).first().click();
+  }
+  assert.equal(await page.locator("[data-conflict-draft-body]").textContent(), body);
+  assert.equal(await page.locator("[data-memo-conflict-resume]").isDisabled(), true);
+  const download = page.waitForEvent("download");
+  await page.locator("[data-memo-conflict-export]").click();
+  const chunks = [];
+  for await (const chunk of await (await download).createReadStream()) chunks.push(chunk);
+  assert.deepEqual(Buffer.concat(chunks), Buffer.from(body));
+  assert.equal(await page.evaluate(async (id) => (await getStoredNoteSnapshots([id])).has(id), id), false);
+}
+
+for (const fail of [false, true]) {
+  test(`full deletion ${fail ? "offers export when the recovery transaction aborts" : "preserves the live editor across reload"}`,
+    { timeout: 30000 }, async (t) => {
+      const open = await isolated(t), deleter = await open();
+      const id = await deleter.evaluate(() => currentId);
+      await deleter.locator("#editor").fill(text);
+      await saved(deleter, id, text);
+      const editorPage = await open();
+      await deleter.evaluate((id) => moveMemosToTrash([id]), id);
+      await editorPage.evaluate(({ id, body, fail }) => {
+        if (currentId !== id) throw new Error("The editor must still show the target");
+        if (fail) {
+            // Inject an abort only in this tab's recovery write.
+          const open = db.transaction.bind(db);
+          db.transaction = (scope, mode) => {
+            const transaction = open(scope, mode);
+            if (scope === "note-conflicts" && mode === "readwrite") transaction.abort();
+            return transaction;
+          };
+        }
+        editor.value = body;
+        applyCurrentEditorDraft(currentNote());
+        if (!noteSaveFoundation.isDirty(id)) throw new Error("The editor must have an unsaved draft");
+      }, { id, body, fail });
+      await deleter.evaluate((id) => permanentlyDeleteMemos([id]), id);
+      await editorPage.locator("[data-conflict-draft-body]").waitFor();
+      await assertExport(editorPage, id);
+      if (fail) {
+        assert.equal(await editorPage.locator("#browserSaveStatusBtn").getAttribute("data-state"), "preservation-error");
+      } else {
+        await editorPage.reload({ waitUntil: "commit" });
+        await appReady(editorPage);
+        await assertExport(editorPage, id);
+      }
+    });
+}
+
+test("startup preserves even an aged mirror for a tombstoned memo and allows popout export", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), page = await open();
+  const id = await page.evaluate(async ({ body }) => {
+    const id = currentId;
+    await moveMemosToTrash([id]);
+    await permanentlyDeleteMemos([id]);
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({
+      id, title: "fictional mirror", body, draftSavedAt: Date.now() - DRAFT_MAX_AGE_MS - 1000
+    }));
+    return id;
+  }, { body });
+  await page.reload({ waitUntil: "commit" });
+  await appReady(page);
+  await assertExport(page, id);
+  const popout = await open(`?popout=${encodeURIComponent(id)}`);
+  await assertExport(popout, id);
+});
