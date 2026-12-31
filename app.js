@@ -4690,10 +4690,7 @@ function retireSupersededDraftMirror(request) {
   if (!mirror || mirror.noteId !== request.noteId || mirror.revision > request.revision
     || noteSaveFoundation.isTerminal(request.noteId) || noteConflictStates.has(request.noteId)) return;
   try {
-    // A receipt names one mirror only. A concurrent tab can replace the draft without losing it.
-    if (localStorage.getItem(DRAFT_STORAGE_KEY) === mirror.raw) {
-      localStorage.setItem(RETIRED_DRAFT_MIRROR_KEY, mirror.mirrorId);
-    }
+    recordDraftMirrorRetirement(mirror.raw, mirror.mirrorId);
     lastReplaceableDraftMirror = null;
   } catch (error) { console.warn("Draft mirror retirement failed", error); }
 }
@@ -4708,6 +4705,13 @@ function isRetiredDraftMirror(draft) {
 function sameDraftMirrorContents(note, draft) {
   const fields = ["body", "title", "collectionId", "deletedAt", "isFlagged", "tags"];
   return fields.every((field) => JSON.stringify(note?.[field]) === JSON.stringify(draft[field]));
+}
+
+function recordDraftMirrorRetirement(raw, mirrorId) {
+  // The receipt names only the observed mirror, even if another tab replaces the draft.
+  if (localStorage.getItem(DRAFT_STORAGE_KEY) === raw) {
+    localStorage.setItem(RETIRED_DRAFT_MIRROR_KEY, mirrorId);
+  }
 }
 
 function scheduleDraftMirror(note = currentNote()) {
@@ -4786,7 +4790,14 @@ async function restoreCurrentDraftMirror(signal, deletedPopoutId = null) {
 
   if (existingNote) {
     const sameMirror = (candidate) => sameDraftMirrorContents(candidate, draft);
-    if (sameMirror(existingNote)) return draft.id;
+    if (sameMirror(existingNote)) {
+      // Record the committed match while it is observable, before later edits change the DB.
+      if (!existingNote.deletedAt && typeof draft.mirrorId === "string" && draft.mirrorId) {
+        try { recordDraftMirrorRetirement(rawDraft, draft.mirrorId); }
+        catch (error) { console.warn("Draft mirror retirement failed", error); }
+      }
+      return draft.id;
+    }
     // A shared mirror cannot be silently rebased onto the just-read database.
     const existingRecovery = await noteConflictStore.readDrafts(db, draft.id);
     signal?.throwIfAborted();
