@@ -7492,6 +7492,15 @@ function openNote(id) {
     if (previousId !== id) setSaveStatusNotice("入力変換を確定してからメモを切り替えてください。");
     return;
   }
+  if (previousId && previousId !== id && noteSaveFoundation.isTerminal(previousId)) {
+    const previous = currentNote();
+    if (previous && (noteSaveFoundation.isDirty(previousId)
+      || previous.body !== editor.value || previous.title !== titleInput.value)) {
+      forceFlushDraftMirror(previousId);
+      setSaveStatusNotice("完全削除と編集中の原稿を確認しています。原稿の状態が確定してからメモを切り替えてください。");
+      return;
+    }
+  }
   if (typeof setMobileWritingMode === "function"
       && typeof mobileWritingModeNoteId !== "undefined"
       && mobileWritingModeNoteId

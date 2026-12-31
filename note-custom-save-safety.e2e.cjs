@@ -202,6 +202,24 @@ test("pagehide preserves a later draft during terminal deletion even after the s
   assert.equal(mirror, body);
 });
 
+test("switching waits for a terminal deletion when the editor still has newer text", { timeout: 30000 }, async (t) => {
+  const open = await isolated(t), page = await open();
+  const observed = await page.evaluate(async (body) => {
+    const id = currentId;
+    const other = await createNote("fictional other note", "other");
+    const notice = { memoIds: [id], deletionId: "fictional-delete" };
+    await handleMemoSyncMessage({ ...notice, type: "memo-permanent-delete-started" });
+    editor.value = body;
+    openNote(other.id);
+    const retained = currentId === id && editor.value === body;
+    const mirror = JSON.parse(localStorage.getItem(DRAFT_STORAGE_KEY))?.body;
+    await handleMemoSyncMessage({ ...notice, type: "memo-permanent-delete-aborted" });
+    openNote(other.id);
+    return { retained, mirror, switched: currentId === other.id };
+  }, body);
+  assert.deepEqual(observed, { retained: true, mirror: body, switched: true });
+});
+
 async function assertExport(page, id) {
   const list = page.locator("#noteConflictHost details");
   if (!await page.locator("[data-conflict-draft-body]").isVisible()) {
